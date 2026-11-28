@@ -65,8 +65,12 @@ export function parseSlots(reply: ChunkReply): ChunkSlot[] {
       const bool = (key: string) => { const value = required(key); if (value.type !== "boolean") return malformed(`${key} is not boolean`); return value.value; };
       slot.filters = { area, columns, columnIds, noBefore: bool("no_before"), chunks: bool("chunks") };
       if (filters.has("areas")) {
-        const areas = list("areas", readArea);
-        if (areas !== null && (areas.length === 0 || areas.length > 64 || areas.some((bounds) => bounds.length !== areas[0].length))) {
+        const wire = required("areas");
+        if (wire.type !== "null" && (wire.type !== "array" || wire.items.length === 0 || wire.items.length > 64)) {
+          return malformed("invalid area list");
+        }
+        const areas = wire.type === "array" ? wire.items.map(readArea) : null;
+        if (areas !== null && areas.some((bounds) => bounds.length !== areas[0].length)) {
           return malformed("invalid area list");
         }
         const only = areas?.length === 1 ? areas[0] : null;

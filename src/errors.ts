@@ -54,13 +54,27 @@ const CLOSING_REPLIES = new Map<string, readonly string[]>([
   ["slot_takeover", ["KILLED"]],
 ]);
 
-export function closesConnection(reply: ErrorReply, command: string, reason: string | undefined): boolean {
+export function closesConnection(reply: ErrorReply, command: string, fields: ReturnType<typeof parseErrorFields>): boolean {
+  const { keys: { reason }, message } = fields;
   if (reason === "auth_failure_limit") return true; // The code is that of the failed login.
   if (reason !== undefined && CLOSING_REPLIES.get(reason)?.includes(reply.code)) return true;
   // Servers predating the dedicated reasons use the generic code as a reason.
   if (reason !== undefined && reason !== reply.code.toLowerCase()) return false;
-  return reply.code === "BAD_REQUEST" || reply.code === "KILLED" ||
-    (reply.code === "PROTOCOL" && command !== "HELLO");
+  switch (reply.code) {
+    case "BAD_REQUEST":
+    case "KILLED":
+      return true;
+    case "PROTOCOL":
+      return command !== "HELLO";
+    case "BUSY":
+      return message === "aggregate request line byte bound reached";
+    case "INVALID_ARGUMENT":
+      return /^the parameters of one statement take at most [0-9]+ bytes together$/.test(message);
+    case "CANCELLED":
+      return message === "connection killed before the statement commit decision";
+    default:
+      return false;
+  }
 }
 
 export interface ChunkErrorOptions {

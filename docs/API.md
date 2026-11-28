@@ -95,7 +95,7 @@ The [change feed](CHANGE_FEED.md) describes events.
 
 The pool exposes data, aggregate, table, user, transaction, watch, slot, backup, standalone execute, ping, flush, metrics and schema methods.
 It also has `withClient(fn)` and `close()`.
-Use a leased client for `migrate`, `serverInfo`, `uri`, `defaultTable`, `setBlock3DReturning` or `deleteBlock3DReturning`.
+Use a leased client for `serverInfo`, `uri`, `defaultTable`, `setBlock3DReturning` or `deleteBlock3DReturning`. For `migrate`, request an exclusive lease with `withClient(fn, { schemaChanges: true })`.
 Use a dedicated client for `rotatePassword` so subsequent connections use the updated credentials.
 [Connections](CONNECTIONS.md) documents `ChunkClientOptions`.
 

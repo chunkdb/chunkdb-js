@@ -1,6 +1,6 @@
 import type { ChunkClient } from "./client.js";
 import { ChunkConnectionError, ChunkProtocolError } from "./errors.js";
-import { isWatchPushKind, type ChunkReply, type PushReply } from "./protocol.js";
+import { isWatchPushKind, watchMessageIndex, type ChunkReply, type PushReply } from "./protocol.js";
 import { epochOf, int64Of, integerOf, isInt64, mapOf, parseColumns, parseDescribe, schemaVersionOf, textOf, uint64Of, type TableLayout } from "./schema.js";
 import { slotName } from "./slots.js";
 import type {
@@ -22,6 +22,7 @@ import { ChunkBits, checkCoordinate, checkInt64Coordinate, checkName, requestErr
 export const kWatchStream = Symbol("watchStream");
 export const kWatchPause = Symbol("watchPause");
 export const kWatchAck = Symbol("watchAck");
+export const kWatchCleanup = Symbol("watchCleanup");
 export const kWatchArea = Symbol("watchArea");
 export const kWatchProjection = Symbol("watchProjection");
 
@@ -50,7 +51,7 @@ function messagesOf(reply: ChunkReply): ChunkWatchMessage[] {
     if (item.type !== "array" || item.items.length < 2) throw malformed("invalid message entry");
     const [channel, payload] = item.items;
     if (payload.type !== "bulk") throw malformed("message payload is not bytes");
-    return { channel: textOf(channel, "message channel", "WATCH"), payload: Buffer.from(payload.value) };
+    return { channel: textOf(channel, "message channel", "WATCH"), payload: payload.value };
   });
 }
 
@@ -163,6 +164,7 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
   private closing = false;
   private ended = false;
   private closePromise: Promise<void> | null = null;
+  private ackRequested = false;
   private nextTurn: Promise<void> = Promise.resolve();
   private description: ChunkClient | null = null;
   private available: bigint | null;
@@ -176,6 +178,7 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
     version: ChunkSchemaVersion,
     columns: ChunkColumn[],
     private readonly slot: boolean,
+    private readonly receivesMessages: boolean,
     dims = 2,
     chunkColumns: ChunkColumn[] = [],
     schemaEpoch = start.epoch,
@@ -229,8 +232,9 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
         if (index === -1) throw malformed(`projected column ${name} is unavailable; re-read state before resuming`);
         return layout.ids[index];
       });
+      const receivesMessages = stream.serverInfo()?.features?.includes("messages") ?? false;
       watch = new ChunkWatch(stream, createClient, table, start, schema.version, projectedColumns(layout, columnIds),
-        options.slot !== undefined, schema.dims ?? 2, schema.chunkColumns ?? [], schema.epoch ?? start.epoch,
+        options.slot !== undefined, receivesMessages, schema.dims ?? 2, schema.chunkColumns ?? [], schema.epoch ?? start.epoch,
         columnIds === undefined ? undefined : { epoch: schema.epoch ?? start.epoch, names: columnNames!, ids: columnIds });
       for (const push of early) watch.receive(push);
       if (earlyFailure !== null) watch.fail(earlyFailure);
@@ -278,6 +282,7 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
     if (this.available === null || revision > this.available) {
       return Promise.reject(requestError("ACK exceeds the last returned change, chunks, progress or starting position", "ACK"));
     }
+    this.ackRequested = true;
     applied?.();
     return this.stream[kWatchAck](revision).catch((error: Error) => {
       this.fail(error);
@@ -320,6 +325,15 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
    * Discards queued ACK rejections and those received while closing.
    */
   close(): Promise<void> {
+    return this.finishClose(true);
+  }
+
+  /** @internal Releases a failed stream before the resumable watch reattaches. */
+  [kWatchCleanup](): Promise<void> {
+    return this.finishClose(false);
+  }
+
+  private finishClose(confirmAck: boolean): Promise<void> {
     if (this.closePromise !== null) return this.closePromise;
     this.closing = true;
     this.queued.length = 0;
@@ -328,7 +342,13 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
     this.stream[kWatchPause](false);
     this.closePromise = (async () => {
       try {
-        if (this.failure === null && !this.ended) {
+        if (this.failure !== null) {
+          if (confirmAck && this.ackRequested) {
+            throw new ChunkConnectionError("UNWATCH could not confirm the slot acknowledgment", {
+              phase: "response", command: "UNWATCH", cause: this.failure,
+            });
+          }
+        } else if (!this.ended) {
           const reply = await this.stream.execute("UNWATCH");
           if (reply.type !== "simple" || reply.value !== "OK") throw malformed("UNWATCH did not answer +OK");
         }
@@ -448,9 +468,9 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
       });
       return { kind, position, commitTimeMs: unsigned(items[3], "commit time"), user: nullableText(items[4], "user"), events, txn: txn(items[6]) };
     }
-    const messageIndex = kind === "chunks" ? 9 : 10;
+    const messageIndex = watchMessageIndex(kind)!;
     if (items.length < messageIndex || items[6].type !== "array") throw malformed("incorrect event length");
-    const messages = items[messageIndex] === undefined ? undefined : messagesOf(items[messageIndex]);
+    const messages = this.receivesMessages && items[messageIndex] !== undefined ? messagesOf(items[messageIndex]) : undefined;
     const commitTimeMs = unsigned(items[3], "commit time");
     const user = nullableText(items[4], "user");
     const schemaVersion = schemaVersionOf(items[5], "WATCH");

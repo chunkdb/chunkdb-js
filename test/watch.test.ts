@@ -11,6 +11,7 @@ import { testTlsPem } from "./tls-cert";
 
 const EPOCH = "0123456789abcdef0123456789abcdef";
 const bulk = (text: string) => `$${Buffer.byteLength(text)}\r\n${text}\r\n`;
+const messagesHello = FAKE_HELLO.replace("%8\r\n", "%9\r\n") + bulk("features") + "*1\r\n" + bulk("messages");
 const resync = (revision = 2) => `>5\r\n${bulk("resync")}${bulk(EPOCH)}:${revision}\r\n_\r\n_\r\n`;
 const change = (revision = 2, version = 1, value = ":7\r\n", coordinate = ":-1\r\n") =>
   `>10\r\n${bulk("change")}${bulk(EPOCH)}:${revision}\r\n:1234\r\n_\r\n:${version}\r\n*1\r\n*4\r\n${coordinate}:2\r\n_\r\n*2\r\n:3\r\n${value}_\r\n_\r\n*0\r\n`;
@@ -92,16 +93,16 @@ for (const kind of ["change", "chunks"] as const) {
   test(`WATCH delivers binary messages on a message-only ${kind} push`, async () => {
     const payload = Buffer.from([0x00, 0x0a, 0xff]);
     const prefix = kind === "change" ? ">11" : ">10";
-    const push = `${prefix}\r\n${bulk(kind)}${bulk(EPOCH)}:2\r\n:1234\r\n_\r\n:1\r\n*0\r\n_\r\n_\r\n` +
+    const push = (revision: number) => `${prefix}\r\n${bulk(kind)}${bulk(EPOCH)}:${revision}\r\n:1234\r\n_\r\n:1\r\n*0\r\n_\r\n_\r\n` +
       (kind === "change" ? "*0\r\n" : "");
     const watched = kind === "chunks" ? "WATCH t CHUNKS" : "WATCH t";
     const server = await startFakeServer(({ line }) => {
-      if (line === "HELLO 3") return FAKE_HELLO;
+      if (line === "HELLO 3") return messagesHello;
       if (line === "DESCRIBE t") return describeReply("u8");
       if (line === watched) return Buffer.concat([
-        Buffer.from(watchPosition(EPOCH, 1) + push + `*2\r\n*2\r\n${bulk("jobs.ready")}$3\r\n`),
+        Buffer.from(watchPosition(EPOCH, 1) + push(2) + `*1\r\n*2\r\n${bulk("jobs.ready")}$3\r\n`),
         payload,
-        Buffer.from(`\r\n*2\r\n${bulk("jobs.empty")}${bulk("")}`),
+        Buffer.from("\r\n" + push(3) + `*1\r\n*2\r\n${bulk("jobs.empty")}${bulk("")}`),
       ]);
       if (line === "UNWATCH") return "+OK\r\n";
       throw new Error(line);
@@ -114,13 +115,30 @@ for (const kind of ["change", "chunks"] as const) {
       assert.equal(value.kind, kind);
       assert.equal(value.position.revision, 2n);
       assert.deepEqual(value.kind === "change" ? value.blocks : value.chunks, []);
-      assert.deepEqual(value.messages, [
-        { channel: "jobs.ready", payload }, { channel: "jobs.empty", payload: Buffer.alloc(0) },
-      ]);
+      assert.deepEqual(value.messages, [{ channel: "jobs.ready", payload }]);
+      const empty = await watch.next();
+      assert.equal(empty.done, false);
+      assert.equal(empty.value.position.revision, 3n);
+      assert.deepEqual(empty.value.messages, [{ channel: "jobs.empty", payload: Buffer.alloc(0) }]);
       await watch.close();
     } finally { await client.close(); await server.close(); }
   });
 }
+
+test("the negotiated WATCH message limit rejects an oversized bulk header before its body arrives", () => {
+  const wire = Buffer.from(change().replace(">10", ">11") + `*1\r\n*2\r\n${bulk("topic")}$16385\r\n`);
+  const legacy = new ReplyReader();
+  legacy.push(wire);
+  assert.equal(legacy.next(), null);
+  const negotiated = new ReplyReader();
+  negotiated.push(wire);
+  assert.throws(() => negotiated.next(undefined, true), /WATCH message payload exceeds 16384 bytes/);
+  const bounded = new ReplyReader();
+  bounded.push(Buffer.concat([
+    wire.subarray(0, -7), Buffer.from("16384\r\n"), Buffer.alloc(16384), Buffer.from("\r\n"),
+  ]));
+  assert.equal(bounded.next(undefined, true)?.type, "push");
+});
 
 test("WATCH caches schemas by version and preserves overflow coordinates", async () => {
   const server = await startFakeServer(({ line }) => {
@@ -466,7 +484,7 @@ test("WATCH fails malformed event rows, message payloads and unsolicited replies
   for (const frame of [change().replace("*2\r\n:3\r\n:7\r\n", "*1\r\n:3\r\n"), nullPayload, "+PONG\r\n"]) {
     const ready = deferred<Socket>();
     const server = await startFakeServer(({ line }, socket) => {
-      if (line === "HELLO 3") return FAKE_HELLO;
+      if (line === "HELLO 3") return messagesHello;
       if (line === "DESCRIBE t") return describeReply("u8");
       if (line === "WATCH t") { ready.resolve(socket); return watchPosition(EPOCH, 1); }
       throw new Error(line);
@@ -677,6 +695,28 @@ test("a silent ACK cannot make an unconfirmed UNWATCH succeed", { timeout: 3000 
     await watch.ack(1n);
     await assert.rejects(watch.close(), (error: unknown) => error instanceof ChunkTimeoutError && error.command === "UNWATCH");
     assert.deepEqual(server.requests.slice(-2).map(({ line }) => line), ["ACK 1", "UNWATCH"]);
+  } finally { await client.close(); await server.close(); }
+});
+
+test("slot close reports a disconnect after a written ACK and before UNWATCH", async () => {
+  const received = deferred<Socket>();
+  const server = await startFakeServer(({ line }, socket) => {
+    if (line === "HELLO 3") return FAKE_HELLO;
+    if (line === "DESCRIBE t") return describeReply("u8");
+    if (line === "WATCH t SLOT 'consumer'") return watchPosition(EPOCH, 1) + change(2);
+    if (line === "ACK 2") { received.resolve(socket); return null; }
+    throw new Error(line);
+  });
+  const client = new ChunkClient({ port: server.port });
+  try {
+    const watch = await client.watch("t", { slot: "consumer" });
+    assert.equal((await watch.next()).value.position.revision, 2n);
+    await watch.ack(2n);
+    (await received.promise).end();
+    await assert.rejects(watch.next(), ChunkConnectionError);
+    await assert.rejects(watch.close(), (error: unknown) => error instanceof ChunkConnectionError &&
+      error.command === "UNWATCH" && error.cause instanceof ChunkConnectionError);
+    assert.equal(server.requests.some(({ line }) => line === "UNWATCH"), false);
   } finally { await client.close(); await server.close(); }
 });
 

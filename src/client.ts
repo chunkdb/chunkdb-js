@@ -64,9 +64,11 @@ import {
   parseMigrations,
   parseRestore,
   parseTableStats,
+  RAW_BACKUP_STREAM,
   RAW_SESSION_STATEMENT,
   revisionOf,
   schemaChanges,
+  unsupportedBackupStream,
   userLimitsClause,
 } from "./statements.js";
 import {
@@ -261,6 +263,7 @@ const DEFAULT_PIPELINE_BYTES = 256 * 1024 * 1024;
 
 const RAW_TRANSACTION_END = /^[ \t]*(?:COMMIT|ROLLBACK)[ \t]*$/i;
 const RAW_KILL = /^[ \t]*KILL\b/i;
+export const kPoolSchemaChanges = Symbol("poolSchemaChanges");
 const RIGHTS: readonly ChunkRight[] = ["READ", "WRITE", "ADMIN", "MONITOR", "BACKUP", "REPLICATION"];
 const SERVER_RIGHTS: readonly ChunkRight[] = ["MONITOR", "BACKUP", "REPLICATION"];
 const CHANNEL_BINDINGS: readonly ChunkChannelBinding[] = ["auto", "off", "require"];
@@ -500,6 +503,18 @@ function pointClause(point: GridPoint): string {
 // Connection errors for statements known to have been left unexecuted.
 const unsent = new WeakSet<Error>();
 
+function requestNotExecuted(cause: Error, command?: string): ChunkConnectionError {
+  const error = new ChunkConnectionError(`request was not executed: connection closed after ${cause.message}`, {
+    phase: "response", command, cause,
+  });
+  unsent.add(error);
+  return error;
+}
+
+function connectionFailureFor(error: Error, command: string): Error {
+  return unsent.has(error) && error.cause instanceof Error ? requestNotExecuted(error.cause, command) : error;
+}
+
 function transactionLost(command: string): ChunkConnectionError {
   const error = new ChunkConnectionError(
     `the connection closed during the transaction, before ${command}; the server rolled the transaction back`,
@@ -643,11 +658,13 @@ export class ChunkClient {
   private connectPromise: Promise<this> | null = null;
   private connectAbort: (() => void) | null = null;
   private readonly reader = new ReplyReader();
+  private schemaChangesAllowed = true;
   private connected = false;
   private disposed = false;
   private info: ChunkServerInfo | null = null;
   private watchReceiver: ((reply: PushReply) => void) | null = null;
   private watchAckError: ((error: Error) => void) | null = null;
+  private watchMessages = false;
   private unconfirmedWatchAcks = 0;
   private watchAreaReply: ((reply: ChunkReply) => void) | null = null;
   private watchFailure: ((error: Error) => void) | null = null;
@@ -757,7 +774,9 @@ export class ChunkClient {
    * rejects with `ChunkServerError`. Schema statements invalidate affected caches.
    */
   execute(statement: string, parameters: readonly ChunkParameter[] = []): Promise<ChunkReply> {
+    if (RAW_BACKUP_STREAM.test(statement)) return Promise.reject(unsupportedBackupStream());
     const changed = schemaChanges(statement);
+    if (changed !== null && !this.schemaChangesAllowed) return Promise.reject(this.schemaLeaseError(commandOf(statement)));
     return this.enqueue(async () => {
       try {
         return await this.run(statement, parameters, commandOf(statement));
@@ -765,6 +784,20 @@ export class ChunkClient {
         if (changed !== null) this.clearSchemaCache(changed === "*" ? undefined : changed);
       }
     }, changed !== null || RAW_SESSION_STATEMENT.test(statement) || RAW_KILL.test(statement));
+  }
+
+  /** @internal The pool reserves schema mutations for its exclusive lease. */
+  [kPoolSchemaChanges](allowed: boolean): void {
+    this.schemaChangesAllowed = allowed;
+  }
+
+  private schemaLeaseError(command: string): ChunkProtocolError {
+    return requestError("schema changes require a pool schema method or withClient(fn, { schemaChanges: true })", command);
+  }
+
+  private enqueueSchema<T>(command: string, operation: () => Promise<T>): Promise<T> {
+    if (!this.schemaChangesAllowed) return Promise.reject(this.schemaLeaseError(command));
+    return this.enqueue(operation, true);
   }
 
   /**
@@ -835,6 +868,7 @@ export class ChunkClient {
     this.watchReceiver = receive;
     this.watchFailure = failed;
     this.watchAckError = rejectedAck ?? null;
+    this.watchMessages = this.info?.features?.includes("messages") ?? false;
     return this.execute(statement);
   }
 
@@ -958,7 +992,7 @@ export class ChunkClient {
 
   /** `CREATE TABLE`. The chunk and large-chunk sizes are fixed once created. */
   createTable(name: string, definition: ChunkTableDefinition): Promise<void> {
-    return this.enqueue(async () => {
+    return this.enqueueSchema("CREATE TABLE", async () => {
       checkName(name, "a table name");
       if (definition.columns.length === 0) {
         throw requestError("a table needs at least one column", "CREATE TABLE");
@@ -993,12 +1027,12 @@ export class ChunkClient {
           options.map(([key, value]) => optionAssignment(key as keyof ChunkTableOptions, value as string | number)).join(", ");
       }
       await this.tableStatement(name, statement, "CREATE TABLE");
-    }, true);
+    });
   }
 
   /** `ALTER TABLE`: one column change or option. */
   alterTable(name: string, change: ChunkTableChange): Promise<void> {
-    return this.enqueue(async () => {
+    return this.enqueueSchema("ALTER TABLE", async () => {
       checkName(name, "a table name");
       let clause: string;
       switch (change.kind) {
@@ -1060,28 +1094,28 @@ export class ChunkClient {
           throw requestError("unknown table change", "ALTER TABLE");
       }
       await this.tableStatement(name, `ALTER TABLE ${name} ${clause}`, "ALTER TABLE");
-    }, true);
+    });
   }
 
   /** `DROP TABLE`: deletes the table and its data. Irreversible. */
   dropTable(name: string): Promise<void> {
-    return this.enqueue(async () => {
+    return this.enqueueSchema("DROP TABLE", async () => {
       checkName(name, "a table name");
       await this.tableStatement(name, `DROP TABLE ${name}`, "DROP TABLE");
-    }, true);
+    });
   }
 
   /** `RECOVER TABLE`: serves a fenced table again once its state is checked. */
   recoverTable(name: string): Promise<void> {
-    return this.enqueue(async () => {
+    return this.enqueueSchema("RECOVER TABLE", async () => {
       checkName(name, "a table name");
       await this.tableStatement(name, `RECOVER TABLE ${name}`, "RECOVER TABLE");
-    }, true);
+    });
   }
 
   /** `SWAP TABLES`: each name serves the other table from then on. */
   swapTables(first: string, second: string): Promise<void> {
-    return this.enqueue(async () => {
+    return this.enqueueSchema("SWAP TABLES", async () => {
       checkName(first, "a table name");
       checkName(second, "a table name");
       try {
@@ -1089,7 +1123,7 @@ export class ChunkClient {
       } finally {
         this.forget(second);
       }
-    }, true);
+    });
   }
 
   /** `SHOW TABLE STATS`: the table's epoch, completed revision, retained tombstones and deletion floor. */
@@ -1477,7 +1511,7 @@ export class ChunkClient {
 
   /** `RESTORE TABLE`: restores `table` from a backup as a new table, named `options.as` or `table`. */
   restoreTable(table: string, backup: string, options: { as?: string } = {}): Promise<ChunkRestoreResult> {
-    return this.enqueue(async () => {
+    return this.enqueueSchema("RESTORE TABLE", async () => {
       const command = "RESTORE TABLE";
       const as = options.as === undefined ? "" : ` AS ${checkName(options.as, "a table name")}`;
       const statement = `${command} ${checkName(table, "a table name")} FROM ${backupPath(backup, command)}${as}`;
@@ -1486,7 +1520,7 @@ export class ChunkClient {
       } finally {
         this.forget(options.as ?? table);
       }
-    }, true);
+    });
   }
 
   /** `RELOAD TLS`: new connections use the certificate and key read again from the server's files. */
@@ -2196,7 +2230,7 @@ export class ChunkClient {
   private async refreshLayout(table: string): Promise<TableLayout> {
     const turn = this.sendTurns.getStore();
     await turn?.previous;
-    if (turn?.connection?.failure !== undefined) throw turn.connection.failure;
+    if (turn?.connection?.failure !== undefined) throw connectionFailureFor(turn.connection.failure, "DESCRIBE");
     const fetch = this.run(`DESCRIBE ${table}`, [], "DESCRIBE", false).then(parseDescribe);
     this.schemaFetches.set(table, fetch);
     // A table statement sent meanwhile drops the fetch: its reply is not cached.
@@ -2605,7 +2639,9 @@ export class ChunkClient {
       (command === "COMMIT" || command === "ROLLBACK") && RAW_TRANSACTION_END.test(statement);
     const socket = await this.ensureConnected(command, endsRawTransaction);
     if (this.socket !== socket) {
-      throw turn?.connection?.failure ?? (tx === undefined
+      const failure = turn?.connection?.failure;
+      if (failure !== undefined) throw connectionFailureFor(failure, command);
+      throw (tx === undefined
         ? new ChunkConnectionError("connection closed before the request was written", { phase: "request", command })
         : transactionLost(command));
     }
@@ -2634,7 +2670,9 @@ export class ChunkClient {
       }
       await this.capacityWait.ready;
       if (this.socket !== socket) {
-        throw turn?.connection?.failure ?? new ChunkConnectionError("connection closed before the request was written", { phase: "request", command });
+        const failure = turn?.connection?.failure;
+        if (failure !== undefined) throw connectionFailureFor(failure, command);
+        throw new ChunkConnectionError("connection closed before the request was written", { phase: "request", command });
       }
     }
 
@@ -2706,7 +2744,7 @@ export class ChunkClient {
     while (!this.watchPaused || (this.pendingQueue.length > 0 && this.watchAreaReply === null)) {
       let reply: ChunkReply | null;
       try {
-        reply = this.reader.next(this.pendingQueue[0]?.replyLimits);
+        reply = this.reader.next(this.pendingQueue[0]?.replyLimits, this.watchMessages);
       } catch (error) {
         // The stream cannot be read further.
         const socket = this.socket;
@@ -2731,8 +2769,9 @@ export class ChunkClient {
         this.watchReceiver(reply);
         continue;
       }
-      const reason = reply.type === "error" ? parseErrorFields(reply.message).keys.reason : undefined;
-      const terminal = reply.type === "error" && closesConnection(reply, this.pendingQueue[0]?.command ?? "WATCH", reason);
+      const fields = reply.type === "error" ? parseErrorFields(reply.message) : undefined;
+      const reason = fields?.keys.reason;
+      const terminal = reply.type === "error" && fields !== undefined && closesConnection(reply, this.pendingQueue[0]?.command ?? "WATCH", fields);
       if (reply.type === "error" && !terminal && this.unconfirmedWatchAcks > 0 && this.watchAckError !== null &&
           (reply.code === "INVALID_ARGUMENT" || (reply.code === "RATE_LIMITED" &&
           (reason === undefined || reason === "rate_limited" || reason === "statements_per_sec")))) {
@@ -2783,17 +2822,17 @@ export class ChunkClient {
         value.type === "boolean" && value.value);
       if ((terminal && this.connected) || killedSelf || rawEndFailed) {
         const socket = this.socket;
-        const detail = reply.type === "error" ? `${reply.code} ${reply.message}` : pending.command;
-        const notExecuted = terminal || killedSelf;
-        const message = `connection closed after ${detail}`;
-        const failure = new ChunkConnectionError(notExecuted ? `request was not executed: ${message}` : message, {
-          phase: "response", command: pending.command,
-        });
-        if (notExecuted) unsent.add(failure);
+        const rejected = reply.type === "error" ? this.serverError(reply, pending.command) : undefined;
+        const failure = terminal || killedSelf
+          ? requestNotExecuted(rejected ?? new ChunkConnectionError(pending.command, { phase: "response", command: pending.command }))
+          : new ChunkConnectionError(`connection closed after ${pending.command}`, {
+            phase: "response", command: pending.command, cause: rejected,
+          });
         // Retire the stream before waking anyone waiting for send capacity.
         this.clearConnectionState(failure);
         socket?.destroy();
-        pending.resolve(reply);
+        if (rejected !== undefined) pending.reject(rejected);
+        else pending.resolve(reply);
         return;
       }
       this.notifyCapacity();
@@ -2868,7 +2907,7 @@ export class ChunkClient {
       if (this.socket !== turn.tx.socket) throw transactionLost(command);
       return turn.tx.socket;
     }
-    if (turn?.connection?.failure !== undefined) throw turn.connection.failure;
+    if (turn?.connection?.failure !== undefined) throw connectionFailureFor(turn.connection.failure, command);
     if (this.rawTransaction === "lost") {
       if (endsRawTransaction) this.rawTransaction = null;
       throw transactionLost(command);
@@ -2876,7 +2915,7 @@ export class ChunkClient {
     // Connecting (HELLO) is not one of the operations being ordered, and an
     // earlier operation may be waiting for it.
     if (!this.connected) await this.sendTurns.exit(() => this.connect());
-    if (turn?.connection?.failure !== undefined) throw turn.connection.failure;
+    if (turn?.connection?.failure !== undefined) throw connectionFailureFor(turn.connection.failure, command);
     if (this.socket === null) {
       throw new ChunkConnectionError("connection is not available", { phase: "connect", command });
     }
@@ -2899,7 +2938,8 @@ export class ChunkClient {
     const outcomeUncertain = !unsent.has(error) && (isTransportError(error) || error instanceof ChunkProtocolError);
     for (const pending of queue) {
       clearTimeout(pending.timer);
-      pending.reject(pending.mayApply && outcomeUncertain ? outcomeUnknown(error, pending.command) : error);
+      pending.reject(pending.mayApply && outcomeUncertain
+        ? outcomeUnknown(error, pending.command) : connectionFailureFor(error, pending.command));
     }
     this.notifyCapacity();
   }
@@ -2911,6 +2951,7 @@ export class ChunkClient {
     this.watchReceiver = null;
     this.watchFailure = null;
     this.watchAckError = null;
+    this.watchMessages = false;
     this.unconfirmedWatchAcks = 0;
     this.watchAreaReply = null;
     this.watchPaused = false;

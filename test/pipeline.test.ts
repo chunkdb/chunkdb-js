@@ -108,16 +108,21 @@ for (const [code, detail] of [
   ["BUSY", "reason=request_line_budget updated wording"],
   ["INVALID_ARGUMENT", "reason=statement_parameter_limit updated wording"],
   ["CANCELLED", "reason=connection_killed applied=false updated wording"],
+  ["BUSY", "reason=busy aggregate request line byte bound reached"],
+  ["BUSY", "aggregate request line byte bound reached"],
+  ["INVALID_ARGUMENT", "reason=invalid_argument the parameters of one statement take at most 67117056 bytes together"],
+  ["CANCELLED", "applied=false reason=cancelled connection killed before the statement commit decision"],
 ] as const) {
   test(`a closing ${code} reply (${detail}) rejects written, byte-blocked and queued tails before reconnect`, { timeout: 5000 }, async (t) => {
     const entered = gate(), release = gate();
-    const server = await startFakeServer(async ({ line }) => {
+    const server = await startFakeServer(async ({ line }, socket) => {
       if (line === "HELLO 3") return FAKE_HELLO;
       if (line === "FIRST") {
         entered.open();
         await release.wait;
-        return `:1\r\n-ERR ${code} ${detail}\r\n:999\r\n`;
+        return null;
       }
+      if (line === "FAIL") { socket.end(`:1\r\n-ERR ${code} ${detail}\r\n`); return null; }
       return line === "PING" ? "+PONG\r\n" : null;
     });
     const client = new ChunkClient({ port: server.port, pipelineDepth: 4, pipelineBytes: 19 });
@@ -141,7 +146,12 @@ for (const [code, detail] of [
         assert.ok(result.reason instanceof ChunkConnectionError);
         assert.equal(result.reason.retryClass, undefined);
         assert.match(result.reason.message, /request was not executed/);
+        assert.equal(result.reason.cause, failed.reason);
       }
+      assert.equal(tail.status, "rejected");
+      assert.equal(tail.reason.command, "TAIL");
+      assert.equal(byteBlocked.status, "rejected");
+      assert.equal(byteBlocked.reason.command, "HOLD_LONG_CREDIT");
       assert.equal(server.connections, 1);
       assert.equal(await client.ping(), "PONG");
       assert.equal(server.connections, 2);
@@ -154,8 +164,9 @@ test("ordinary error codes and former closing text leave the pipeline usable", a
   const errors = [
     "-ERR BUSY reason=reply_budget aggregate request line byte bound reached",
     "-ERR CANCELLED reason=cancelled connection killed before the statement commit decision",
-    "-ERR INVALID_ARGUMENT reason=invalid_argument the parameters of one statement take at most 10 bytes together",
-    "-ERR BUSY aggregate request line byte bound reached",
+    "-ERR INVALID_ARGUMENT reason=parameter_width the parameters of one statement take at most 10 bytes together",
+    "-ERR BUSY reason=busy ordinary resource contention",
+    "-ERR CANCELLED applied=false reason=cancelled statement cancelled before its commit decision",
   ];
   const server = await startFakeServer(({ line }) => {
     if (line === "HELLO 3") return FAKE_HELLO;

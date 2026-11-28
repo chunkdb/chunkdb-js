@@ -132,3 +132,13 @@ test("SHOW SLOTS distinguishes several areas, one area and the whole table", asy
     while (replies.length > 0) await assert.rejects(client.listSlots(), ChunkProtocolError);
   } finally { await client.close(); await server.close(); }
 });
+
+test("SHOW SLOTS refuses an oversized area count before decoding its entries", async () => {
+  const filters = `%6\r\n${bulk("area")}_\r\n${bulk("areas")}*65\r\n${"_\r\n".repeat(65)}` +
+    `${bulk("columns")}_\r\n${bulk("column_ids")}_\r\n${bulk("no_before")}#f\r\n${bulk("chunks")}#f\r\n`;
+  const server = await startFakeServer(({ line }) => line === "HELLO 3" ? FAKE_HELLO : slot({ filters }));
+  const client = new ChunkClient({ port: server.port });
+  try {
+    await assert.rejects(client.listSlots(), (error: unknown) => error instanceof ChunkProtocolError && error.message.includes("invalid area list"));
+  } finally { await client.close(); await server.close(); }
+});

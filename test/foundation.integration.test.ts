@@ -84,6 +84,8 @@ for (const tls of [false, true]) {
       await assert.rejects(client.watch("foundation", { slot: "quiet" }), ChunkSlotBusyError);
       watch = await client.watch("foundation", { slot: "quiet", takeover: true });
       await assert.rejects(async () => { for await (const _event of old!) { /* Drain queued events; takeover must eventually fail this owner. */ } }, (error: unknown) => error instanceof ChunkKilledError || error instanceof ChunkConnectionError);
+      await assert.rejects(old.close(), { command: "UNWATCH" });
+      old = undefined;
       await watch.close(); watch = undefined;
     } finally { await watch?.close(); await old?.close(); await client.close(); await server.stop(); }
   });

@@ -1,5 +1,6 @@
 import { createHash, createHmac, pbkdf2Sync, randomBytes } from "node:crypto";
 import net, { type Socket } from "node:net";
+import { countParameters } from "../src/protocol";
 
 // The HELLO 3 reply; `signature` is the SCRAM server-final message, null
 // without a user.
@@ -121,7 +122,7 @@ export async function startFakeServer(
           return;
         }
         const line = buffer.subarray(0, newline).toString("utf8").replace(/\r$/, "");
-        const count = (line.replace(/'(?:[^']|'')*'/g, "").match(/\$[0-9]+/g) ?? []).length;
+        const count = countParameters(line);
         let at = newline + 1;
         const frames: Array<Buffer | null> = [];
         for (let i = 0; i < count; i += 1) {

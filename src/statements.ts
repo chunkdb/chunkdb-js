@@ -19,7 +19,13 @@ import { checkInt64Coordinate, checkName, formatLiteral, requestError } from "./
 const AGGREGATE = "AGGREGATE";
 const AGGREGATE_FUNCTIONS = new Set(["count", "sum", "min", "max", "avg"]);
 
-export const RAW_SESSION_STATEMENT = /^[ \t]*(?:BEGIN|COMMIT|ROLLBACK|WATCH|UNWATCH|ACK|HELLO|AUTH|BACKUP[ \t]+STREAM)\b/i;
+export const RAW_SESSION_STATEMENT = /^[ \t]*(?:BEGIN|COMMIT|ROLLBACK|WATCH|UNWATCH|ACK|HELLO|AUTH)\b/i;
+export const RAW_BACKUP_STREAM = /^[ \t]*BACKUP[ \t]+STREAM\b/i;
+
+export function unsupportedBackupStream(): ChunkProtocolError {
+  return requestError("BACKUP STREAM is unsupported by execute(). Use backup(destination) for server-side backup", "BACKUP STREAM");
+}
+
 const TABLE_STATEMENT = /^[ \t]*(?:CREATE[ \t]+TABLE[ \t]+(?:IF[ \t]+NOT[ \t]+EXISTS[ \t]+)?|ALTER[ \t]+TABLE[ \t]+|DROP[ \t]+TABLE[ \t]+(?:IF[ \t]+EXISTS[ \t]+)?|RECOVER[ \t]+TABLE[ \t]+)([a-z_][a-z0-9_]*)/i;
 const MULTI_TABLE_DDL = /^[ \t]*(?:RESTORE[ \t]+TABLE|SWAP[ \t]+TABLES|MIGRATE|ALTER[ \t]+TABLE[ \t]+[a-z_][a-z0-9_]*[ \t]+RENAME[ \t]+TO)\b/i;
 

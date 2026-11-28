@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import type { Socket } from "node:net";
 import test from "node:test";
-import { ChunkClient, ChunkSlotBusyError, ChunkSlotLostError, type ChunkResumableWatch, type ChunkWatchEvent } from "../src/index";
+import { ChunkClient, ChunkConnectionError, ChunkSlotBusyError, ChunkSlotLostError, type ChunkResumableWatch, type ChunkWatchEvent } from "../src/index";
 import { describeReply, FAKE_HELLO, startFakeServer } from "./fake-server";
 
 const epoch = "a".repeat(32), nextEpoch = "b".repeat(32);
@@ -122,6 +122,28 @@ test("slot reattaches at the server cut, redrives an applied ACK and replays an 
     assert.deepEqual((await next(watch)).position, position(3));
     assert.equal(server.requests.filter(({ line }) => line === "ACK 2").length, 2);
   } finally { await watch.close(); await client.close(); await server.close(); }
+});
+
+test("a resumable slot cannot confirm close after losing a written ACK and exhausting reconnects", { timeout: 5000 }, async () => {
+  const received = deferred();
+  let stream!: Socket;
+  const server = await startFakeServer(({ line }, socket) => {
+    if (line === "HELLO 3") return FAKE_HELLO;
+    if (line === "DESCRIBE t") return describeReply("u8");
+    if (line === "WATCH t SLOT 's'") { stream = socket; return replyPosition(1) + change(2); }
+    if (line === "ACK 2") { received.resolve(); return null; }
+    throw new Error(line);
+  });
+  const client = new ChunkClient({ port: server.port });
+  try {
+    const watch = await client.watchResumable("t", { slot: "s", maxReconnectAttempts: 0 });
+    await watch.ack((await next(watch)).position);
+    await received.promise;
+    stream.end();
+    await assert.rejects(watch.next(), ChunkConnectionError);
+    await assert.rejects(watch.close(), { command: "UNWATCH" });
+    assert.equal(server.requests.some(({ line }) => line === "UNWATCH"), false);
+  } finally { await client.close(); await server.close(); }
 });
 
 test("slot replay removes applied chunk versions from a merged push", { timeout: 5000 }, async () => {

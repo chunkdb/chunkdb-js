@@ -3,7 +3,7 @@ import type { ChunkClient } from "./client.js";
 import { ChunkBusyError, ChunkConnectionError, ChunkInvalidArgumentError, ChunkRateLimitedError, ChunkSlotBusyError, ChunkStatementTimeoutError, ChunkTimeoutError, ChunkTlsError } from "./errors.js";
 import type { ChunkPosition, ChunkResumableWatchOptions, ChunkWatchAreas, ChunkWatchEvent, ChunkWatchOptions } from "./types.js";
 import { requestError } from "./values.js";
-import { ChunkWatch, copyWatchAreas, kWatchAck, kWatchArea, kWatchProjection } from "./watch.js";
+import { ChunkWatch, copyWatchAreas, kWatchAck, kWatchArea, kWatchCleanup, kWatchProjection } from "./watch.js";
 
 interface ReconnectPolicy { attempts: number; initialMs: number; maxMs: number }
 
@@ -112,7 +112,14 @@ export class ChunkResumableWatch implements AsyncIterableIterator<ChunkWatchEven
     this.stop.abort();
     const stream = this.current;
     this.closePromise = (async () => {
-      try { await stream?.close(); }
+      try {
+        await stream?.close();
+        if (this.applied !== null && (stream === null || this.applied.epoch !== stream.start.epoch || this.applied.revision > this.sentAck)) {
+          throw new ChunkConnectionError("UNWATCH could not confirm the slot acknowledgment on a replacement connection", {
+            phase: "response", command: "UNWATCH", cause: this.failure?.error,
+          });
+        }
+      }
       finally { await this.nextTurn; }
     })();
     return this.closePromise;
@@ -178,7 +185,7 @@ export class ChunkResumableWatch implements AsyncIterableIterator<ChunkWatchEven
         if (watch !== null) {
           this.projection = this.options.slot === undefined ? watch[kWatchProjection]() : undefined;
           this.current = null;
-          await watch.close();
+          await watch[kWatchCleanup]();
         }
       }
     }

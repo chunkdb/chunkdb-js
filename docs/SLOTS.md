@@ -56,6 +56,7 @@ Acknowledging alone cannot make external output atomic.
 
 `close()` sends `UNWATCH`, waits for acknowledgment and persists accepted slot acknowledgments.
 It discards queued acknowledgment rejections while closing.
+If the connection drops after an ACK was requested and before UNWATCH confirms, `close()` rejects. A resumable watch can still reconnect from the saved slot position and reissue the ACK before closing.
 If the server sends an indistinguishable ACK or UNWATCH rate-limit refusal and never confirms UNWATCH, `close()` fails at the command timeout.
 Breaking out of `for await` also closes the watch.
 After a crash, skip changes you already applied using your stored position.

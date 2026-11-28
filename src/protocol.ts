@@ -145,8 +145,36 @@ export interface ReplyLimits {
   shape?: "rows" | "page" | "schemaRows" | "schemaPage";
 }
 
-type ReplyShape = ReplyLimits["shape"];
+type ReplyShape = ReplyLimits["shape"] | "watch" | "messages" | "message" | "messageChannel" | "messagePayload";
 interface ScanBudget { limits: ReplyLimits; slots: number }
+
+const MAX_WATCH_MESSAGE_CHANNEL_BYTES = 63;
+const MAX_WATCH_MESSAGE_BYTES = 16 * 1024;
+
+export function watchMessageIndex(kind: string): number | undefined {
+  if (kind === "change") return 10;
+  if (kind === "chunks") return 9;
+  return undefined;
+}
+
+function scanWatchMessageIndex(buffer: Buffer, start: number, end: number): number | undefined {
+  const prefix = buffer[start];
+  if (prefix !== 0x2b && prefix !== 0x24) return undefined;
+  const from = prefix === 0x2b ? start + 1 : lineEnd(buffer, start) + 2;
+  return end - 2 - from === 6 ? watchMessageIndex(buffer.toString("latin1", from, end - 2)) : undefined;
+}
+
+function childReplyShape(shape: ReplyShape, index: number, key: string | undefined, messageIndex: number | undefined): ReplyShape {
+  switch (shape) {
+    case "watch": return index === messageIndex ? "messages" : undefined;
+    case "messages": return "message";
+    case "message": return index === 0 ? "messageChannel" : index === 1 ? "messagePayload" : undefined;
+    case "schemaRows": return index === 1 ? "rows" : undefined;
+    case "schemaPage": return index === 1 ? "page" : undefined;
+    case "page": return index % 2 === 1 && key === "chunks" ? "rows" : undefined;
+    default: return undefined;
+  }
+}
 
 function replyLimit(): never { throw protocolError("GET AREA reply exceeds its negotiated limit"); }
 
@@ -196,6 +224,14 @@ function scanReply(buffer: Buffer, start: number, depth = 0, budget?: ScanBudget
     return { need: buffer.length + 1 };
   }
   const prefix = buffer[start];
+  if (shape !== undefined) {
+    if ((shape === "messages" || shape === "message") && prefix !== 0x2a) {
+      throw protocolError("WATCH messages must be arrays of pairs");
+    }
+    if ((shape === "messagePayload" || shape === "messageChannel") && prefix !== 0x24) {
+      throw protocolError("WATCH message channel and payload must be bulk strings");
+    }
+  }
   if (prefix === 0x3e && depth !== 0) {
     throw protocolError("push inside an aggregate reply");
   }
@@ -217,10 +253,16 @@ function scanReply(buffer: Buffer, start: number, depth = 0, budget?: ScanBudget
       return next;
     case 0x24: {
       // $
-      if (text === "-1") {
+      if (text === "-1" && shape !== "messageChannel" && shape !== "messagePayload") {
         return next;
       }
       const length = lengthOf(text, "bulk");
+      if (shape === "messagePayload" && length > MAX_WATCH_MESSAGE_BYTES) {
+        throw protocolError("WATCH message payload exceeds 16384 bytes");
+      }
+      if (shape === "messageChannel" && (length === 0 || length > MAX_WATCH_MESSAGE_CHANNEL_BYTES)) {
+        throw protocolError("WATCH message channel must take 1 through 63 bytes");
+      }
       const after = next + length + 2;
       checkReplyEnd(after, budget);
       return buffer.length < after ? { need: after } : after;
@@ -229,11 +271,13 @@ function scanReply(buffer: Buffer, start: number, depth = 0, budget?: ScanBudget
     case 0x3e: // >
     case 0x25: {
       // %
-      if (prefix === 0x2a && text === "-1") {
+      if (prefix === 0x2a && text === "-1" && shape !== "messages" && shape !== "message") {
         return next;
       }
       const count = lengthOf(text, prefix === 0x25 ? "map" : prefix === 0x3e ? "push" : "array") * (prefix === 0x25 ? 2 : 1);
       if (!Number.isSafeInteger(count)) throw protocolError("aggregate length exceeds the safe integer range");
+      if (shape === "messages" && count > 1) throw protocolError("a WATCH commit can publish at most one message");
+      if (shape === "message" && count < 2) throw protocolError("WATCH message needs a channel and payload");
       if (budget !== undefined) {
         if (shape === "rows" && count > budget.limits.maxAreaChunks) replyLimit();
         // Every child needs at least a three-byte frame and a retained reply slot.
@@ -243,14 +287,14 @@ function scanReply(buffer: Buffer, start: number, depth = 0, budget?: ScanBudget
       }
       let at = next;
       let key: string | undefined;
+      let messageIndex: number | undefined;
       for (let i = 0; i < count; i += 1) {
-        const childShape = (shape === "schemaRows" || shape === "schemaPage") && i === 1
-          ? shape === "schemaRows" ? "rows" : "page"
-          : shape === "page" && i % 2 === 1 && key === "chunks" ? "rows" : undefined;
+        const childShape = shape === undefined ? undefined : childReplyShape(shape, i, key, messageIndex);
         const scanned = scanReply(buffer, at, depth + 1, budget, childShape);
         if (typeof scanned !== "number") {
           return scanned;
         }
+        if (shape === "watch" && i === 0) messageIndex = scanWatchMessageIndex(buffer, at, scanned);
         if (shape === "page" && i % 2 === 0) {
           const keyEnd = lineEnd(buffer, at);
           const keyStart = buffer[at] === 0x2b ? at + 1 : keyEnd + 2;
@@ -412,7 +456,7 @@ export class ReplyReader {
   }
 
   /** The next complete reply, or null. */
-  next(limits?: ReplyLimits): ChunkReply | null {
+  next(limits?: ReplyLimits, watchMessages = false): ChunkReply | null {
     if (limits !== undefined && (!Number.isSafeInteger(limits.maxBytes) || limits.maxBytes <= 0 || !Number.isSafeInteger(limits.maxAreaChunks) || limits.maxAreaChunks <= 0)) {
       throw protocolError("invalid GET AREA reply limits");
     }
@@ -421,7 +465,8 @@ export class ReplyReader {
     }
     const view = this.data.subarray(this.start, this.end);
     const bounded = limits !== undefined && view[0] !== 0x2d && view[0] !== 0x3e;
-    const scanned = scanReply(view, 0, 0, bounded ? { limits, slots: 0 } : undefined, bounded ? limits.shape : undefined);
+    const shape = watchMessages && view[0] === 0x3e ? "watch" : bounded ? limits.shape : undefined;
+    const scanned = scanReply(view, 0, 0, bounded ? { limits, slots: 0 } : undefined, shape);
     if (typeof scanned !== "number") {
       this.need = scanned.need;
       return null;

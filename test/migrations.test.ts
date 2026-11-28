@@ -108,10 +108,12 @@ test("migration transport failures retain their cause and do not retry or send l
 
 test("migration framing ignores parameter-like text inside quoted literals and identifiers", async () => {
   const name = "a".repeat(63);
+  // This fixture exercises parameter framing. The fake peer does not parse CQL expressions.
   const statement = `ALTER TABLE t ADD COLUMN label text(32) DEFAULT '$1'; ALTER TABLE t ADD CHECK check_label ("$2" = 'it''s $3')`;
-  const server = await startFakeServer(({ line }) => {
+  const server = await startFakeServer(({ line, frames }) => {
     if (line === "HELLO 3") return FAKE_HELLO;
     assert.equal(line, `MIGRATE '${name}' ${statement}`);
+    assert.deepEqual(frames, []);
     return "+applied\r\n";
   });
   const client = new ChunkClient({ port: server.port });
