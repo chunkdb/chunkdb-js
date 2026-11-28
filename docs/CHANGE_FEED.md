@@ -7,7 +7,7 @@ Save both as a position when you need to resume.
 Run this inside the [first write and read](../README.md#first-write-and-read) example's `try` block, after creating `world_js`:
 
 ```ts docs-check
-const watch = await client.watch("world_js");
+const watch = await client.watchResumable("world_js");
 try {
   await client.setBlock(0, 0, { id: 7, light: 9 });
   for await (const event of watch) {
@@ -33,7 +33,7 @@ Pass `areas` (or `areas3D`) with up to 64 inclusive chunk boxes to keep changes 
 - Registration finishes before `watch` resolves, so a later update is observable.
 - Ordinary client calls keep working while you watch.
 - Revisions can have gaps; timestamps do not order commits.
-- The client does not reconnect watches or acknowledge changes automatically.
+- `watch` leaves reconnects and acknowledgments to the caller. `watchResumable` reconnects as you consume it.
 
 Change events contain `position: { epoch, revision: bigint }`, `commitTimeMs: bigint`, `user`, `schemaVersion` and typed before/after `blocks`.
 `user` is null for anonymous writes.
@@ -54,10 +54,18 @@ Close watches separately from their originating client or pool.
 
 ## Resume
 
-The public watch start remains the initial reply, even when an ordinary watch receives a resync into the table's actual epoch.
-Only a validated resync permits that epoch change; later events use schema layouts belonging to the new epoch.
+`start` reports the first attachment. Each connection checks event epochs against its own start and accepts an ordinary `resync` into the table's current epoch.
 
-Save positions with your consumer state and pass `{ after: savedPosition }` when watching again.
-Without a slot, retained history depends on active watches; resuming can require rebuilding state.
-Follow the [server resume guide](https://github.com/chunkdb/chunkdb/blob/main/docs/FEED_RESUME.md) after a resync event or unavailable schema error.
-See [durable slots](SLOTS.md) to retain history across disconnects.
+Use `client.watchResumable(table, { after: savedPosition })` or `pool.watchResumable(...)` to reconnect a plain watch from the most recent delivered change, chunks, progress or resync position. Start without `after` to watch from the current frontier. When you restart your application, pass the position you saved with its output.
+
+The first attach returns connection and server errors directly. After an established stream loses its connection, each `next()` that needs to reconnect tries up to `maxReconnectAttempts` times (default 8). The delay starts at `initialReconnectDelayMs` (default 50) and doubles up to `maxReconnectDelayMs` (default 2000). A busy server or slot during reattach uses the same budget. A delivered event gives the next read a fresh budget. Closing the iterator cancels pending reconnects.
+
+Pass `{ slot: "consumer" }` to resume the slot from the server's saved position. Call `watch.ack(event.position)` after persisting the applied position with your output. [Durable slots](SLOTS.md#acknowledgments)
+
+A plain watch can exhaust its retained history between connections. The iterator delivers `resync` events so you can rebuild the watched state and apply later changes above the versions you read. [Server resume guide](https://github.com/chunkdb/chunkdb/blob/main/docs/FEED_RESUME.md)
+
+## Replace watched areas
+
+Both watch iterators accept `replaceAreas({ area })`, `replaceAreas({ area3D })`, `replaceAreas({ areas })` or `replaceAreas({ areas3D })` on an ordinary watch when the server advertises `watch_area_replace`. Keep consuming while the replacement is pending so earlier pushes can drain. The promise returns the cut `{ epoch, revision }` between the old and new filters. Earlier pushes may still be in the iterator's queue. Read newly watched areas after the reply and apply pushes above the chunk versions you read. [WATCH AREA reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/FEED.md)
+
+If the connection drops before confirming a replacement, `watchResumable` reattaches with the previous confirmed areas. After confirmation it drains the queued old-filter pushes through the cut before reattaching with the new areas. If a connection loss prevents decoding an earlier push, the iterator returns `resync` at the cut so the application can rebuild state.

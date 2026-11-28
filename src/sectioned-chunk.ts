@@ -91,6 +91,14 @@ const REDUCTIONS: readonly ChunkReduction[] = ["MAX", "MIN", "MODE", "FIRST", "A
 /** The scale and reduction a downsampled area read requested. */
 export interface FormScale { scale: number; reduction: ChunkReduction }
 
+export function checkScale(scale: number | undefined, reduction: ChunkReduction | undefined): FormScale {
+  if (scale === undefined || !Number.isSafeInteger(scale) || scale < 1 || scale > 0xffff_ffff ||
+    reduction === undefined || !REDUCTIONS.includes(reduction)) {
+    throw requestError("scale needs a positive integer and a reduction of MAX, MIN, MODE, FIRST or ANY", "GET AREA");
+  }
+  return { scale, reduction };
+}
+
 /**
  * Decodes a form. Section 7 marks a downsampled form; only a read that
  * requested `scale` accepts it, with the same factor and reduction.

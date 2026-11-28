@@ -1,6 +1,8 @@
 export { ChunkClient, connect, connectUri } from "./client.js";
 export { ChunkPool, connectPool } from "./pool.js";
 export { ChunkWatch } from "./watch.js";
+export { ChunkResumableWatch } from "./resumable-watch.js";
+export { ChunkRowMapper, type ChunkMapFormOptions, type ChunkMappedChunk, type ChunkMappedRow, type ChunkRowColumns, type ChunkRowColumnType, type ChunkRowDescription } from "./row-mapper.js";
 export { ChunkExpr, expr } from "./conditions.js";
 export { emptyChunk } from "./chunk-form.js";
 export {
@@ -107,6 +109,8 @@ export type {
   ChunkChunksEvent,
   ChunkCatalogEvent,
   ChunkSlotOptions,
+  ChunkWatchAreas,
+  ChunkResumableWatchOptions,
   ChunkSchemaEvent,
   ChunkResyncEvent,
   ChunkPosition,

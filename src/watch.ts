@@ -8,6 +8,7 @@ import type {
   ChunkPosition,
   ChunkRow,
   ChunkWatchCoordinate,
+  ChunkWatchAreas,
   ChunkWatchEvent,
   ChunkWatchOptions,
   ChunkSchemaVersion,
@@ -18,6 +19,10 @@ import { ChunkBits, checkCoordinate, checkInt64Coordinate, checkName, requestErr
 export const kWatchStream = Symbol("watchStream");
 export const kWatchPause = Symbol("watchPause");
 export const kWatchAck = Symbol("watchAck");
+export const kWatchArea = Symbol("watchArea");
+export const kWatchProjection = Symbol("watchProjection");
+
+interface WatchProjection { epoch: string; names: readonly string[]; ids: readonly number[] }
 
 const MAX_UINT64 = (1n << 64n) - 1n;
 const MIN_INT64 = -(1n << 63n);
@@ -40,6 +45,22 @@ function epochOf(reply: ChunkReply): string {
     throw malformed("epoch is not 32 hex digits");
   }
   return epoch.toLowerCase();
+}
+
+function positionOf(reply: ChunkReply): ChunkPosition {
+  const fields = mapOf(reply, "WATCH");
+  const epoch = fields.get("epoch"), revision = fields.get("revision");
+  if (epoch === undefined || revision === undefined) throw malformed("missing WATCH position");
+  return { epoch: epochOf(epoch), revision: unsigned(revision, "revision") };
+}
+
+export function copyWatchAreas(options: ChunkWatchAreas): ChunkWatchAreas {
+  return {
+    area: options.area === undefined ? undefined : { ...options.area },
+    area3D: options.area3D === undefined ? undefined : { ...options.area3D },
+    areas: options.areas?.map((area) => ({ ...area })),
+    areas3D: options.areas3D?.map((area) => ({ ...area })),
+  };
 }
 
 function copyColumns(columns: readonly ChunkColumn[]): ChunkColumn[] {
@@ -135,7 +156,8 @@ export function filterClause(options: Pick<ChunkWatchOptions, "area" | "area3D" 
 export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
   readonly start: ChunkPosition;
   private readonly schemas = new Map<string, { columns: ChunkColumn[]; chunkColumns: ChunkColumn[]; dims: number }>();
-  private readonly queued: Array<PushReply | Error> = [];
+  private readonly queued: Array<PushReply | Error | (() => void)> = [];
+  private queuedAreaCuts = 0;
   private wake: (() => void) | null = null;
   private failure: Error | null = null;
   private closing = false;
@@ -158,7 +180,7 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
     dims = 2,
     chunkColumns: ChunkColumn[] = [],
     schemaEpoch = start.epoch,
-    private projection?: { epoch: string; names: readonly string[]; ids: readonly number[] },
+    private projection?: WatchProjection,
   ) {
     this.start = start;
     this.available = start.revision;
@@ -166,17 +188,25 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
     this.schemas.set(this.schemaKey(schemaEpoch, version), { columns, chunkColumns, dims });
   }
 
-  static async open(createClient: () => ChunkClient, table: string, options: ChunkWatchOptions): Promise<ChunkWatch> {
-    const statement = statementOf(table, options);
-    const columnNames = options.columns === undefined ? undefined : [...options.columns];
+  static async open(createClient: () => ChunkClient, table: string, options: ChunkWatchOptions,
+    resume?: { signal: AbortSignal; projection?: WatchProjection }): Promise<ChunkWatch> {
+    let statement = statementOf(table, options);
+    let columnNames = options.columns === undefined ? undefined : [...options.columns];
     const stream = createClient();
     const descriptions = createClient();
     let watch: ChunkWatch | null = null;
     const early: Array<PushReply | Error> = [];
     let earlyFailure: Error | null = null;
+    const abort = () => { void Promise.all([stream.close(), descriptions.close()]); };
+    resume?.signal.addEventListener("abort", abort, { once: true });
     try {
+      resume?.signal.throwIfAborted();
       const layout = parseDescribe(await descriptions.execute(`DESCRIBE ${checkName(table, "a table name")}`));
       const schema = layout.schema;
+      if (resume?.projection !== undefined && resume.projection.epoch === schema.epoch) {
+        columnNames = projectedColumns(layout, resume.projection.ids).map((column) => column.name);
+        statement = statementOf(table, { ...options, columns: columnNames });
+      }
       // Ordinary connections occupy statement workers; release this one before WATCH.
       await descriptions.close();
       const reply = await stream[kWatchStream](statement, (push) => {
@@ -195,10 +225,7 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
       });
       let start: ChunkPosition;
       if (reply.type === "map") {
-        const fields = mapOf(reply, "WATCH");
-        const epoch = fields.get("epoch"), revision = fields.get("revision");
-        if (epoch === undefined || revision === undefined) throw malformed("missing WATCH start position");
-        start = { epoch: epochOf(epoch), revision: unsigned(revision, "revision") };
+        start = positionOf(reply);
       } else {
         if (reply.type !== "simple") throw malformed("WATCH did not answer a position map");
         const match = /^OK ([0-9a-f]{32}) (0|[1-9][0-9]*)$/i.exec(reply.value);
@@ -220,6 +247,8 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
     } catch (error) {
       await Promise.all([stream.close(), descriptions.close()]);
       throw error;
+    } finally {
+      resume?.signal.removeEventListener("abort", abort);
     }
   }
 
@@ -244,6 +273,11 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
    * The server validates ACK order; rejections are reported by next().
    */
   ack(revision: bigint): Promise<void> {
+    return this[kWatchAck](revision);
+  }
+
+  /** @internal */
+  [kWatchAck](revision: bigint, applied?: () => void): Promise<void> {
     if (this.failure !== null) return Promise.reject(this.failure);
     if (this.closing || this.ended) return Promise.reject(new ChunkConnectionError("watch is closed", { phase: "request", command: "ACK" }));
     if (!this.slot) return Promise.reject(requestError("ACK requires a slot watch", "ACK"));
@@ -253,11 +287,42 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
     if (this.available === null || revision > this.available) {
       return Promise.reject(requestError("ACK exceeds the last returned change, chunks, progress or starting position", "ACK"));
     }
+    applied?.();
     return this.stream[kWatchAck](revision).catch((error: Error) => {
       this.fail(error);
       throw error;
     });
   }
+
+  /** Replaces an ordinary watch's areas and returns the cut between the filters. */
+  replaceAreas(areas: ChunkWatchAreas): Promise<ChunkPosition> {
+    return this[kWatchArea](copyWatchAreas(areas));
+  }
+
+  /** @internal */
+  async [kWatchArea](areas: ChunkWatchAreas, accepted?: (position: ChunkPosition) => () => void): Promise<ChunkPosition> {
+    if (this.failure !== null) throw this.failure;
+    if (this.closing || this.ended) throw new ChunkConnectionError("watch is closed", { phase: "request", command: "WATCH AREA" });
+    if (this.slot) throw requestError("a slot watch keeps the areas of its slot", "WATCH AREA");
+    const clause = filterClause(areas);
+    if (clause === "") throw requestError("WATCH AREA needs at least one area", "WATCH AREA");
+    if (!this.stream.serverInfo()?.features?.includes("watch_area_replace")) {
+      throw requestError("the server does not support watch_area_replace", "WATCH AREA");
+    }
+    let cut: ChunkPosition | undefined;
+    await this.stream[kWatchArea](`WATCH${clause}`, (reply) => {
+      cut = positionOf(reply);
+      if (accepted !== undefined && !this.closing && !this.ended) {
+        const deliver = accepted(cut);
+        this.queuedAreaCuts += 1;
+        this.receive(() => { this.queuedAreaCuts -= 1; deliver(); });
+      }
+    });
+    return cut!;
+  }
+
+  /** @internal */
+  [kWatchProjection](): WatchProjection | undefined { return this.projection; }
 
   /**
    * Drains earlier pushes; for slots, UNWATCH persists accepted ACKs before OK.
@@ -267,6 +332,7 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
     if (this.closePromise !== null) return this.closePromise;
     this.closing = true;
     this.queued.length = 0;
+    this.queuedAreaCuts = 0;
     this.wake?.();
     this.stream[kWatchPause](false);
     this.closePromise = (async () => {
@@ -284,7 +350,7 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
     return this.closePromise;
   }
 
-  private receive(push: PushReply | Error): void {
+  private receive(push: PushReply | Error | (() => void)): void {
     if (this.closing || this.ended) return;
     this.queued.push(push);
     // Leave subsequent frames in the reader/socket when the consumer is slow.
@@ -302,11 +368,14 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
 
   private async readNext(): Promise<IteratorResult<ChunkWatchEvent>> {
     while (true) {
-      if (this.failure !== null) throw this.failure;
+      // When the server confirmed a replacement, the queue already contains
+      // the old-filter prefix. Deliver it through the cut before reconnecting.
+      if (this.failure !== null && this.queuedAreaCuts === 0) throw this.failure;
       if (this.closing || this.ended) return { done: true, value: undefined };
       const push = this.queued.shift();
       if (push !== undefined) {
         this.stream[kWatchPause](false);
+        if (typeof push === "function") { push(); continue; }
         // A server-rejected ACK does not end a slot stream. It has no success
         // reply, so rejection is reported by next(), which may be called again.
         if (push instanceof Error) throw push;

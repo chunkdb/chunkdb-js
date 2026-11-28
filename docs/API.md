@@ -33,6 +33,7 @@ A chunk version identifies committed state and orders writes within the same tab
 | `createTable(name, definition)` | create schema/geometry/options |
 | `alterTable(name, change)`, `dropTable(name)` | change schema/options or drop table |
 | `listTables()`, `describe(table?)` | visible names / `ChunkTableSchema` |
+| `rowMapper(table, description)` | `ChunkRowMapper`, checked against `DESCRIBE` |
 | `swapTables(first, second)`, `recoverTable(name)` | exchange two table names / serve a fenced table again |
 | `tableStats(name)` | `{ epoch, revision, dims, tombstones, retainedDeletionFloor, chunks, loadedChunks, files, diskBytes, slots, watches }` |
 | `compactTombstones(name, before)` | retained-deletion floor (`bigint`) |
@@ -46,6 +47,7 @@ A chunk version identifies committed state and orders writes within the same tab
 | `migrate(steps)` | ordered `ChunkMigrationResult[]` |
 | `listMigrations()` | `{ name, appliedMs, user, statement }[]` in applied order |
 | `watch(table, watchOptions?)` | `ChunkWatch` async iterator |
+| `watchResumable(table, watchOptions?)` | `ChunkResumableWatch` async iterator with bounded reconnects |
 | `createSlot(table, name, slotOptions?)`, `dropSlot(table, name)`, `listSlots(table?, prefix?)` | slot administration / `ChunkSlot[]` |
 | `enableFeature(name)`, `showStatus()` | explicit feature activation, with ADMIN on `*` / protected feature masks, with MONITOR or ADMIN on `*` |
 | `execute(statement, parameters?)` | `ChunkReply` |
@@ -61,6 +63,9 @@ A chunk version identifies committed state and orders writes within the same tab
 `writeOptions` is `{ table?, ifVersion?: bigint, ifAbsent?: boolean, condition?: string, args?: ChunkArg[] }`; `ifVersion`, `ifAbsent` and `condition` exclude each other, `ifAbsent` applies only to chunk writes, and `condition` and `args` only to block writes.
 A block value may be `expr(text)`, a value the server computes from the block; see [conditional writes](VALUES.md#conditions-and-computed-values).
 `watchOptions` accepts `slot`, `area`, `area3D`, `areas`, `areas3D`, `after`, `columns`, `noBefore`, `chunks`, `ackTimeoutMs` and `takeover`.
+`watchResumable` also accepts `maxReconnectAttempts`, `initialReconnectDelayMs` and `maxReconnectDelayMs`.
+Both watch iterators expose `start`, `replaceAreas(areas)` and `close()`.
+For a slot, `ChunkWatch.ack(revision)` takes a bigint and `ChunkResumableWatch.ack(position)` takes the event's epoch and revision.
 `slotOptions` accepts `area`, `area3D`, `columns`, `noBefore`, `chunks`, `ifNotExists` and `owner`.
 
 See [slots](SLOTS.md) for persisted filter identity.
@@ -70,7 +75,7 @@ Read metadata methods always return schema versions as bigint.
 The transaction and pool expose these metadata methods too.
 
 `ChunkRow` maps column names to `ChunkValue`.
-See [values](VALUES.md) for encoding and chunk state.
+`ChunkRowMapper` infers each value type and exposes `getBlock(point, columns?)`, `mapBlock(row, columns?)`, `decodeChunk(form, options?)` and `schemaVersion`. [Typed rows](VALUES.md#typed-rows)
 `ChunkArea` is `{ cx0, cy0, cx1, cy1 }` or `{ cx, cy, radius }`.
 `ChunkTableDefinition` is `{ columns, chunkColumns?, chunk, large?, options? }`.
 Geometry supports an optional `depth` axis.

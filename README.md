@@ -93,6 +93,12 @@ change { id: 2, light: 9 }
 
 A rerun skips the migration and prints the same lines; the program is also in [examples/world.ts](https://github.com/chunkdb/chunkdb-js/blob/main/examples/world.ts).
 
+## Resumable watches and typed rows
+
+Use `watchResumable("world_js", { after: savedPosition })` to reconnect a plain watch from the last position delivered to your application. Pass `{ slot: "consumer" }` to resume a durable slot, and acknowledge each position after applying it. Use `resync` events to rebuild your state. [Change feed guide](https://github.com/chunkdb/chunkdb-js/blob/main/docs/CHANGE_FEED.md#resume)
+
+Bind `rowMapper("world_js", { dims: 2, columns: { id: "u16", light: "u4" } })` to infer the TypeScript type of each column from a description checked against `DESCRIBE`. Use the mapper's `getBlock` for typed reads and `decodeChunk` for raw forms. Row mappers support three-axis tables, projections, chunk metadata and scaled area forms. [Typed row guide](https://github.com/chunkdb/chunkdb-js/blob/main/docs/VALUES.md#typed-rows)
+
 ## Guides and reference
 
 - [Connections and errors](https://github.com/chunkdb/chunkdb-js/blob/main/docs/CONNECTIONS.md): login, pools, TLS and channel binding.

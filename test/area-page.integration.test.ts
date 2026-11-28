@@ -70,3 +70,55 @@ test("downsampled area pages read section 7 forms", async () => {
     await assert.rejects(client.setChunk(0, 0, first), /downsampled/);
   } finally { await client.close(); await server.stop(); }
 });
+
+test("row mappers read full and projected 2D and 3D forms, including scaled samples and chunk columns", async () => {
+  const server = await startServer();
+  const client = await connectUri(server.uri);
+  const wide = 9007199254740993n;
+  try {
+    for (const dims of [2, 3] as const) {
+      const table = `terrain_${dims}d`;
+      await client.createTable(table, {
+        columns: [{ name: "h", type: "u64" }, { name: "kind", type: "u8", nullable: true }],
+        chunkColumns: [{ name: "zone", type: "text(16)", default: "north" }],
+        chunk: { width: 4, height: 4, ...(dims === 3 ? { depth: 4 } : {}) },
+      });
+      const mapper = await client.rowMapper(table, {
+        dims, columns: { h: "u64", kind: { type: "u8", nullable: true } }, chunkColumns: { zone: "text(16)" },
+      });
+      const scale = { scale: 2, reduction: "MAX", columns: ["h"] } as const;
+      const box = { cx0: 0, cy0: 0, cx1: 0, cy1: 0 };
+      const values = { h: wide, kind: null };
+      let full: Buffer | null, partial: Buffer | null, scaled: Buffer;
+      if (dims === 2) {
+        await client.setBlock(1, 1, values, { table });
+        assert.deepEqual(await mapper.getBlock([1, 1]), values);
+        full = await client.getChunkRaw(0, 0, { table });
+        partial = await client.getChunkRaw(0, 0, { table, columns: ["kind"] });
+        scaled = (await client.getAreaRawPage(box, { table, ...scale })).chunks[0].chunk;
+      } else {
+        await client.setBlock3D(1, 1, 1n, values, { table });
+        assert.deepEqual(await mapper.getBlock([1, 1, 1n]), values);
+        full = await client.getChunkRaw3D(0, 0, 0, { table });
+        partial = await client.getChunkRaw3D(0, 0, 0, { table, columns: ["kind"] });
+        scaled = (await client.getAreaRawPage3D({ ...box, cz0: 0, cz1: 0 }, { table, ...scale })).chunks[0].chunk;
+      }
+      const sourceIndex = dims === 2 ? 5 : 21;
+      const complete = mapper.decodeChunk(full)!;
+      assert.deepEqual(complete.row(sourceIndex), values);
+      assert.equal(complete.row(0), null);
+      assert.throws(() => complete.row(-1), RangeError);
+      assert.throws(() => complete.row(4 ** dims), RangeError);
+      const projected = mapper.decodeChunk(partial, { columns: ["kind"] })!;
+      assert.deepEqual(projected.row(sourceIndex), { kind: null });
+      assert.equal(projected.projected, true);
+      assert.equal(projected.metadata.zone, "north");
+      const samples = mapper.decodeChunk(scaled, scale)!;
+      assert.deepEqual([samples.width, samples.height, samples.depth, samples.scale, samples.reduction], [2, 2, dims === 2 ? 1 : 2, 2, "MAX"]);
+      assert.deepEqual(samples.row(0), { h: wide });
+      assert.equal(samples.row(1), null);
+      assert.equal(samples.metadata.zone, "north");
+      assert.throws(() => mapper.decodeChunk(scaled, { ...scale, reduction: "MIN" }), /scale section differs/);
+    }
+  } finally { await client.close(); await server.stop(); }
+});

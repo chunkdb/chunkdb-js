@@ -6,7 +6,10 @@ import {
 import { ChunkClient, tableOfStatement } from "./client.js";
 import { copyAreaPageArguments } from "./area-page.js";
 import type { ChunkWatch } from "./watch.js";
+import type { ChunkResumableWatch } from "./resumable-watch.js";
+import { ChunkRowMapper, kRowLayout, type ChunkRowDescription } from "./row-mapper.js";
 import type { ChunkParameter, ChunkReply } from "./protocol.js";
+import type { TableLayout } from "./schema.js";
 import type { ChunkExpr } from "./conditions.js";
 import type {
   ChunkAggregateFunction,
@@ -67,6 +70,7 @@ import type {
   ChunkValue,
   ChunkWriteOptions,
   ChunkWatchOptions,
+  ChunkResumableWatchOptions,
 } from "./types.js";
 
 interface ResolvedPoolOptions {
@@ -247,10 +251,25 @@ export class ChunkPool {
     return this.withClient(async (client) => await client.describe(table));
   }
 
+  rowMapper<const S extends ChunkRowDescription>(table: string, description: S): Promise<ChunkRowMapper<S>> {
+    return ChunkRowMapper.open(this, table, description);
+  }
+
+  /** @internal */
+  [kRowLayout](table: string): Promise<TableLayout> {
+    return this.withClient((client) => client[kRowLayout](table));
+  }
+
   /** A dedicated watch, independent of pooled leases; close it separately. */
   watch(table: string, options: ChunkWatchOptions = {}): Promise<ChunkWatch> {
     if (this.closing) return Promise.reject(new ChunkConnectionError("pool is closing", { phase: "connect" }));
     return new ChunkClient(this.clientOptions).watch(table, options);
+  }
+
+  /** A dedicated resumable watch, independent of pooled leases; close it separately. */
+  watchResumable(table: string, options: ChunkResumableWatchOptions = {}): Promise<ChunkResumableWatch> {
+    if (this.closing) return Promise.reject(new ChunkConnectionError("pool is closing", { phase: "connect" }));
+    return new ChunkClient(this.clientOptions).watchResumable(table, options);
   }
 
   /** Forgets cached schemas on every pooled connection. */

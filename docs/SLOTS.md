@@ -8,7 +8,7 @@ Run this inside the [first write and read](../README.md#first-write-and-read) ex
 
 ```ts docs-check
 await client.createSlot("world_js", "consumer");
-const watch = await client.watch("world_js", { slot: "consumer" });
+const watch = await client.watchResumable("world_js", { slot: "consumer" });
 try {
   await client.setBlock(1, 0, { id: 8, light: 10 });
   while (true) {
@@ -18,7 +18,7 @@ try {
     if (next.value.kind === "resync") throw new Error("rebuild state before continuing");
     console.log(next.value.blocks[0].after);
     // Persist consumer output and next.value.position together before ACK.
-    await watch.ack(next.value.position.revision);
+    await watch.ack(next.value.position);
     break;
   }
 } finally {
@@ -43,10 +43,10 @@ Area coordinates and column IDs are bigint; a dropped column keeps its ID with a
 `owner` is shown to that user, to users with MANAGES USERS and to everyone on a server started with `--auth none`, and is null otherwise.
 
 `acked` and `retainedBytes` are `bigint`.
-`ack` accepts a uint64 revision through the starting position or last application-delivered change, chunks or progress event.
+`ChunkWatch.ack(revision)` accepts a uint64 revision through the starting position or last application-delivered change, chunks or progress event. `ChunkResumableWatch.ack(position)` also checks the epoch.
 Fully parsed but queued events cannot advance this bound.
 Schema, resync, catalog and unknown pushes do not advance it.
-Its promise means written to the socket, rather than accepted or durable.
+The promise resolves when the write to the socket completes. The server accepts and publishes ACKs asynchronously.
 
 Persist consumer output and its position atomically before acknowledging.
 After disconnects, resume from that stored position.
@@ -57,6 +57,8 @@ Acknowledging alone cannot make external output atomic.
 It discards queued acknowledgment rejections while closing.
 Breaking out of `for await` also closes the watch.
 After a crash, skip changes you already applied using your stored position.
+
+`watchResumable(table, { slot })` inherits the slot's filters and uses its server position on every reattach. An explicit `after` or `takeover` applies to the first attach only. `ack(position)` marks the position as applied for that iterator and sends an ACK. If the server replays through that position before the ACK is saved, the iterator skips the covered mutations and resends the requested ACK once the replay makes it eligible. For a merged CHUNKS push it keeps the chunk versions above the applied position. Changes the application has yet to acknowledge can replay. Use the position saved with your output when starting a new iterator after a process restart.
 
 ## Filters and deadlines
 
