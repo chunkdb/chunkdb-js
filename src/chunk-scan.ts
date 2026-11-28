@@ -1,8 +1,8 @@
 import { ChunkProtocolError } from "./errors.js";
 import type { ChunkReply } from "./protocol.js";
-import { epochOf, mapOf, uint64Of } from "./schema.js";
+import { epochOf, isInt64, mapOf, uint64Of } from "./schema.js";
 import type { TableLayout } from "./schema.js";
-import type { ChunkScanEntry3D, ChunkScanPage3D } from "./types.js";
+import type { ChunkCoord, ChunkCoord3D, ChunkScanEntry3D, ChunkScanOptions, ChunkScanOptions3D, ChunkScanPage, ChunkScanPage3D } from "./types.js";
 import { decodeSectionedChunk } from "./sectioned-chunk.js";
 
 export interface ScanDecodeOptions {
@@ -20,7 +20,7 @@ export interface ScanDecodeOptions {
 function bad(message: string): never { throw new ChunkProtocolError(message, { phase: "protocol", command: "SCAN CHUNKS" }); }
 
 function axis(reply: ChunkReply): bigint {
-  if (reply.type !== "integer" || reply.value < -(1n << 63n) || reply.value > (1n << 63n) - 1n) bad("invalid scan coordinate");
+  if (reply.type !== "integer" || !isInt64(reply.value)) bad("invalid scan coordinate");
   return reply.value;
 }
 
@@ -78,4 +78,26 @@ export function decodeChunkScanPage(layout: TableLayout, reply: ChunkReply, opti
   }
   if (more.value && chunks.length === 0) bad("empty scan page reports more");
   return page;
+}
+
+export async function* scanAllChunks(source: { scanChunks(options: ChunkScanOptions): Promise<ChunkScanPage> },
+  options: Omit<ChunkScanOptions, "after">): AsyncGenerator<ChunkCoord, void, undefined> {
+  let after: ChunkCoord | undefined;
+  while (true) {
+    const page = await source.scanChunks({ ...options, after });
+    for (const { cx, cy } of page.chunks) { after = { cx, cy }; yield { cx, cy }; }
+    if (!page.more || page.chunks.length === 0) return;
+  }
+}
+
+export async function* scanAllChunks3D(source: { scanChunks3D(options: ChunkScanOptions3D): Promise<ChunkScanPage3D> },
+  options: Omit<ChunkScanOptions3D, "after" | "since" | "withData" | "columns" | "where">): AsyncGenerator<ChunkCoord3D, void, undefined> {
+  let after: ChunkCoord3D | undefined;
+  let epoch = options.epoch;
+  while (true) {
+    const page = await source.scanChunks3D({ table: options.table, limit: options.limit, epoch, after });
+    epoch ??= page.epoch;
+    for (const { cx, cy, cz } of page.chunks) { after = { cx, cy, cz }; yield { cx, cy, cz }; }
+    if (!page.more) return;
+  }
 }

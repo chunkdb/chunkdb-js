@@ -9,7 +9,7 @@ import { parseFormBlockSpans, parseSectionedForm } from "../src/chunk-sections";
 import { encodeSectionedChunk } from "../src/sectioned-chunk";
 import { decodeChunkScanPage } from "../src/chunk-scan";
 import { ChunkServerError } from "../src/errors";
-import { FAKE_HELLO, startFakeServer } from "./fake-server";
+import { FAKE_HELLO, startFakeServer, watchPosition } from "./fake-server";
 
 const epoch = "a".repeat(32);
 const bulk = (value: string | Buffer) => { const bytes = Buffer.isBuffer(value) ? value : Buffer.from(value); return Buffer.concat([Buffer.from(`$${bytes.length}\r\n`), bytes, Buffer.from("\r\n")]); };
@@ -237,7 +237,7 @@ test("3D WATCH and slot filters retain all six bounds and reject ambiguous arity
   const server = await startFakeServer(({ line }) => {
     if (line === "HELLO 3") return FAKE_HELLO;
     if (line.startsWith("DESCRIBE")) return description();
-    if (line.startsWith("WATCH")) return `+OK ${epoch} 0\r\n`;
+    if (line.startsWith("WATCH")) return watchPosition(epoch, 0);
     return "+OK\r\n";
   });
   const client = await connect({ port: server.port });

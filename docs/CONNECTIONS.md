@@ -70,6 +70,8 @@ try {
 `pool.withClient(fn)` lends one connection for several operations.
 `pipelineDepth` and `pipelineBytes` apply to each leased connection.
 `pool.transaction(fn)` keeps one connection throughout the callback.
+`pool.execute()` accepts standalone statements. Use `pool.transaction()` and `pool.watch()` for those sessions, or open a dedicated client for raw session control.
+Raw schema changes through `pool.execute()` invalidate cached schemas across pooled connections before the lease is returned.
 Closing a client or pool is final; create a new instance afterward.
 
 ## Timeouts and TLS
@@ -83,7 +85,7 @@ The client does not replay operations after connection loss.
 A request whose connection is lost or times out after it was written fails with `ChunkConnectionError`, `ChunkTlsError` or `ChunkTimeoutError` whose `retryClass` is `"unknown_outcome"`: it may have applied, so check before you repeat it.
 Inside a transaction only `COMMIT` fails that way; the server rolls back the statements before it when the connection closes.
 A request that was not written yet fails without a `retryClass`.
-An error reply that closes the connection is delivered to its matching request. The client fails the rest of that pipeline and discards requests still waiting to be written. A later call can open a new connection.
+When a reply identifies that the server closed the connection, the matching request receives its server error. Later requests in that pipeline fail as unexecuted, with no `retryClass`, even if their bytes were already written. A later call can open a new connection.
 A malformed wire reply closes the connection. Sent requests whose outcome is uncertain can also report `retryClass` `"unknown_outcome"` on a `ChunkProtocolError`.
 
 Set `helloOptions.statement_timeout_ms` to an integer from 0 through 86400000 to bound server statement execution.
@@ -122,7 +124,7 @@ On TLS 1.2 a server certificate signed with Ed25519 or Ed448 defines no binding,
 | Error | Meaning and action |
 |---|---|
 | `ChunkAuthError` | Check the user and password; for `reason` `channel_binding` see [channel binding](#channel-binding). |
-| `ChunkPermissionError` | Inspect `serverMessage` for the required right and table. |
+| `ChunkPermissionError` | Inspect `rights` and `rightsOn` for the required grants and their scope. |
 | `ChunkVersionMismatchError` | Re-read the chunk; `currentVersion` identifies its current state. |
 | `ChunkSchemaMismatchError` | Re-read the schema; `currentSchemaVersion` identifies its current layout. |
 | `ChunkConflictError` | The transaction helper reruns its callback; inspect `reason`. |

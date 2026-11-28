@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { ChunkClient, ChunkMigrationMismatchError, ChunkConnectionError, ChunkMigrationError, ChunkProtocolError, ChunkServerError } from "../src/index";
-import { tableOfStatement, trimSpacesAndTabs } from "../src/client";
+import { trimSpacesAndTabs } from "../src/client";
+import { schemaChanges } from "../src/statements";
 import { FAKE_HELLO, startFakeServer } from "./fake-server";
 
 test("migrations send steps in order, preserve statement identity and accept applied/skipped", async () => {
@@ -81,14 +82,11 @@ test("malformed migration replies stop later steps and preserve the protocol cau
 });
 
 test("migration table statements participate in schema cache invalidation", () => {
-  for (const verb of ["CREATE", "ALTER", "DROP"]) {
-    assert.equal(tableOfStatement(`MIGRATE 'step' ${verb} TABLE world`), "world");
-  }
-  assert.equal(tableOfStatement("MIGRATE 'step' CREATE SLOT 'consumer' ON world"), null);
-  assert.equal(tableOfStatement("MIGRATE 'step' CREATE TABLE IF NOT EXISTS world (v u8)"), "world");
-  assert.equal(tableOfStatement("drop table if exists world"), "world");
-  assert.equal(tableOfStatement("DROP\tTABLE  IF  EXISTS world"), "world");
-  assert.equal(tableOfStatement("CREATE\tTABLE  IF\tNOT  EXISTS world (v u8)"), "world");
+  assert.equal(schemaChanges("MIGRATE 'steps' ALTER TABLE world ADD COLUMN v u8; DROP TABLE old"), "*");
+  assert.equal(schemaChanges("drop table if exists world"), "world");
+  assert.equal(schemaChanges("DROP\tTABLE  IF  EXISTS world"), "world");
+  assert.equal(schemaChanges("CREATE\tTABLE  IF\tNOT  EXISTS world (v u8)"), "world");
+  assert.equal(schemaChanges("SHOW TABLE STATS world"), null);
 });
 
 test("migration transport failures retain their cause and do not retry or send later steps", async () => {
@@ -108,9 +106,9 @@ test("migration transport failures retain their cause and do not retry or send l
   } finally { await client.close(); await server.close(); }
 });
 
-test("a 63-byte name and parameter-like text inside a quoted literal remain valid", async () => {
+test("migration framing ignores parameter-like text inside quoted literals and identifiers", async () => {
   const name = "a".repeat(63);
-  const statement = "ALTER TABLE t ADD COLUMN label text(32) DEFAULT '$1'";
+  const statement = `ALTER TABLE t ADD COLUMN label text(32) DEFAULT '$1'; ALTER TABLE t ADD CHECK check_label ("$2" = 'it''s $3')`;
   const server = await startFakeServer(({ line }) => {
     if (line === "HELLO 3") return FAKE_HELLO;
     assert.equal(line, `MIGRATE '${name}' ${statement}`);

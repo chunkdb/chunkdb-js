@@ -193,10 +193,23 @@ export function parseDescribe(reply: ChunkReply): TableLayout {
   };
 }
 
+const MAX_UINT64 = (1n << 64n) - 1n;
+const MIN_INT64 = -(1n << 63n);
+const MAX_INT64 = (1n << 63n) - 1n;
+
 export function uint64Of(reply: ChunkReply, what: string, command: string, zero = true): bigint {
-  if (reply.type !== "integer" || reply.value < (zero ? 0n : 1n) || reply.value > (1n << 64n) - 1n) {
+  if (reply.type !== "integer" || reply.value < (zero ? 0n : 1n) || reply.value > MAX_UINT64) {
     throw malformed(`${what} is not uint64`, command);
   }
+  return reply.value;
+}
+
+export function isInt64(value: bigint): boolean {
+  return value >= MIN_INT64 && value <= MAX_INT64;
+}
+
+export function int64Of(reply: ChunkReply, what: string, command: string): bigint {
+  if (reply.type !== "integer" || !isInt64(reply.value)) throw malformed(`${what} is not int64`, command);
   return reply.value;
 }
 

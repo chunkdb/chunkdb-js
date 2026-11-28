@@ -181,7 +181,7 @@ const schemaPush = (dims = 2) => {
 const changePush = (dims = 2, transaction: ChunkReply = integer((1n << 64n) - 1n)) => push(
   bulk("change"), bulk(EPOCH), integer(2n), integer(123n), nullReply, integer(1n),
   array(array(integer(-1n), integer(2n), ...(dims === 3 ? [integer(3n)] : []), nullReply, array(integer(7n), integer(8n), bulk("trailing row")), bulk("trailing entry"))),
-  bulk("tag"), transaction, array(), map({ ignored: bulk("trailing event") }),
+  bulk("tag"), transaction, array(), array(array(bulk("topic"), bulk("payload"))), map({ ignored: bulk("trailing event") }),
 );
 
 test("foundation: new WATCH maps, longer envelopes, 3D prefix, bytes tag and nullable u64 transaction", { timeout: 5000 }, async () => {
@@ -202,6 +202,7 @@ test("foundation: new WATCH maps, longer envelopes, 3D prefix, bytes tag and nul
     assert.equal(event.kind, "change");
     assert.equal(event.blocks[0].z, 3n); assert.deepEqual(event.blocks[0].after, { id: 7, h: 8 });
     assert.deepEqual(event.tag, Buffer.from("tag")); assert.equal(event.txn, (1n << 64n) - 1n);
+    assert.deepEqual(event.messages, [{ channel: "topic", payload: Buffer.from("payload") }]);
     const resync = (await watch.next()).value;
     assert.equal(resync.kind, "resync"); assert.equal(resync.parentEpoch, EPOCH); assert.equal(resync.forkRevision, 2n);
   } finally { await watch?.close(); await client.close(); await server.close(); }

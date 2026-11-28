@@ -1,16 +1,19 @@
 import {
   ChunkConnectionError,
   ChunkTimeoutError,
-  ChunkTlsError,
+  isTransportError,
 } from "./errors.js";
-import { ChunkClient, tableOfStatement } from "./client.js";
+import { ChunkClient } from "./client.js";
 import { copyAreaPageArguments } from "./area-page.js";
+import { scanAllChunks, scanAllChunks3D } from "./chunk-scan.js";
 import type { ChunkWatch } from "./watch.js";
 import type { ChunkResumableWatch } from "./resumable-watch.js";
 import { ChunkRowMapper, kRowLayout, type ChunkRowDescription } from "./row-mapper.js";
 import type { ChunkParameter, ChunkReply } from "./protocol.js";
 import type { TableLayout } from "./schema.js";
 import type { ChunkExpr } from "./conditions.js";
+import { RAW_SESSION_STATEMENT, schemaChanges } from "./statements.js";
+import { requestError } from "./values.js";
 import type {
   ChunkAggregateFunction,
   ChunkAggregateResult,
@@ -137,14 +140,6 @@ function toClientOptions(options: ChunkPoolOptions): ChunkClientOptions {
   };
 }
 
-function isTransportFailure(error: unknown): boolean {
-  return (
-    error instanceof ChunkConnectionError ||
-    error instanceof ChunkTimeoutError ||
-    error instanceof ChunkTlsError
-  );
-}
-
 export class ChunkPool {
   private readonly options: ResolvedPoolOptions;
   private readonly clientOptions: ChunkClientOptions;
@@ -228,23 +223,26 @@ export class ChunkPool {
     try {
       return await fn(client);
     } catch (error) {
-      discard = isTransportFailure(error);
+      discard = isTransportError(error);
       throw error;
     } finally {
       await this.release(client, discard);
     }
   }
 
-  /** `ChunkClient.execute` on a pooled connection. */
+  /** Executes one statement that can run on a shared connection. */
   async execute(statement: string, parameters: readonly ChunkParameter[] = []): Promise<ChunkReply> {
-    const table = tableOfStatement(statement);
-    try {
-      return await this.withClient(async (client) => await client.execute(statement, parameters));
-    } finally {
-      if (table !== null) {
-        this.clearSchemaCache(table.toLowerCase());
-      }
+    if (RAW_SESSION_STATEMENT.test(statement)) {
+      throw requestError("pool.execute requires a standalone statement; use a dedicated client for session statements", "EXECUTE");
     }
+    const changed = schemaChanges(statement);
+    return await this.withClient(async (client) => {
+      try {
+        return await client.execute(statement, parameters);
+      } finally {
+        if (changed !== null) this.clearSchemaCache(changed === "*" ? undefined : changed);
+      }
+    });
   }
 
   describe(table?: string): Promise<ChunkTableSchema> {
@@ -499,25 +497,13 @@ export class ChunkPool {
     return this.withClient(async (client) => client.scanChunks3D(options));
   }
 
-  async *scanAllChunks3D(options: Omit<ChunkScanOptions3D, "after" | "since" | "withData" | "columns" | "where"> = {}): AsyncGenerator<ChunkCoord3D, void, undefined> {
-    let after: ChunkCoord3D | undefined;
-    let epoch = options.epoch;
-    while (true) {
-      const page = await this.scanChunks3D({ table: options.table, limit: options.limit, epoch, after });
-      epoch ??= page.epoch;
-      for (const { cx, cy, cz } of page.chunks) { after = { cx, cy, cz }; yield { cx, cy, cz }; }
-      if (!page.more) return;
-    }
+  scanAllChunks3D(options: Omit<ChunkScanOptions3D, "after" | "since" | "withData" | "columns" | "where"> = {}): AsyncGenerator<ChunkCoord3D, void, undefined> {
+    return scanAllChunks3D(this, options);
   }
 
   /** Every chunk that has a present block, one pooled call per page. */
-  async *scanAllChunks(options: Omit<ChunkScanOptions, "after"> = {}): AsyncGenerator<ChunkCoord, void, undefined> {
-    let after: ChunkCoord | undefined;
-    while (true) {
-      const page = await this.scanChunks({ ...options, after });
-      for (const { cx, cy } of page.chunks) { after = { cx, cy }; yield { cx, cy }; }
-      if (!page.more || page.chunks.length === 0) return;
-    }
+  scanAllChunks(options: Omit<ChunkScanOptions, "after"> = {}): AsyncGenerator<ChunkCoord, void, undefined> {
+    return scanAllChunks(this, options);
   }
 
   ping(): Promise<"PONG"> {

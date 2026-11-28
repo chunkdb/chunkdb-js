@@ -51,6 +51,13 @@ export interface PushReply {
   items: ChunkReply[];
 }
 
+const WATCH_PUSH_KINDS = ["schema", "change", "progress", "resync", "chunks", "catalog"] as const;
+const watchPushKinds: ReadonlySet<string> = new Set(WATCH_PUSH_KINDS);
+
+export function isWatchPushKind(kind: string): kind is (typeof WATCH_PUSH_KINDS)[number] {
+  return watchPushKinds.has(kind);
+}
+
 export interface MapReply {
   type: "map";
   entries: Array<[ChunkReply, ChunkReply]>;

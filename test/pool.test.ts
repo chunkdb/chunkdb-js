@@ -5,11 +5,12 @@ import net, { type Socket } from "node:net";
 import {
   ChunkClient,
   ChunkConnectionError,
+  ChunkProtocolError,
   ChunkTimeoutError,
   ChunkPool,
   connectPool,
 } from "../src/index";
-import { FAKE_HELLO } from "./fake-server";
+import { describeReply, FAKE_HELLO, startFakeServer } from "./fake-server";
 
 function wait(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -202,6 +203,61 @@ test("ChunkPool reuses one socket for sequential work", async () => {
     await server.close();
   }
 });
+
+test("pool.execute rejects session and streaming statements before acquiring a connection", async () => {
+  const server = await startFakeServer(({ line }) => line === "HELLO 3" ? FAKE_HELLO : "+PONG\r\n");
+  const pool = new ChunkPool({ port: server.port, maxConnections: 1 });
+  try {
+    for (const statement of ["BEGIN", " \tbegin read only", "COMMIT", "ROLLBACK", "WATCH t",
+      "WATCH CATALOG", "UNWATCH", "ACK 1", "HELLO 3", "AUTH $1", "BACKUP\tSTREAM"]) {
+      await assert.rejects(pool.execute(statement), (error: unknown) => error instanceof ChunkProtocolError &&
+        error.phase === "request");
+    }
+    assert.equal(server.connections, 0);
+    assert.deepEqual(await pool.execute("PING"), { type: "simple", value: "PONG" });
+    assert.deepEqual(server.requests.map(({ line }) => line), ["HELLO 3", "PING"]);
+  } finally { await pool.close(); await server.close(); }
+});
+
+for (const [statement, tables, changes, reply] of [
+  ["ALTER TABLE t RENAME TO other", ["t", "other"], ["t", "other"], "+OK\r\n"],
+  ["SWAP TABLES t, other", ["t", "other"], ["t", "other"], "+OK\r\n"],
+  ["RESTORE TABLE source FROM 'backup AS literal' AS t", ["t"], ["t"], "+OK\r\n"],
+  ["RECOVER TABLE t", ["t", "other"], ["t"], "+OK\r\n"],
+  ["MIGRATE 'both' ALTER TABLE t ADD COLUMN v u8; ALTER TABLE other ADD COLUMN v u8",
+    ["t", "other"], ["t", "other"], "+applied\r\n"],
+  ["RESTORE TABLE t FROM 'backup'", ["t"], ["t"], "-ERR OUTCOME_UNKNOWN reason=outcome_unknown stage=directory_sync\r\n"],
+] as const) {
+  test(`pool.execute invalidates cached schemas on every lease after ${statement}`, async () => {
+    const descriptions = new Map<string, number>();
+    const server = await startFakeServer(({ line }) => {
+      if (line === "HELLO 3") return FAKE_HELLO;
+      if (line.startsWith("DESCRIBE ")) {
+        const table = line.slice("DESCRIBE ".length);
+        descriptions.set(table, (descriptions.get(table) ?? 0) + 1);
+        return describeReply("u8").replace("$1\r\nt\r\n", `$${table.length}\r\n${table}\r\n`);
+      }
+      if (line.startsWith("GET BLOCK ")) return "_\r\n";
+      if (line === statement) return reply;
+      throw new Error(line);
+    });
+    const pool = new ChunkPool({ port: server.port, maxConnections: 2 });
+    const readBoth = () => pool.withClient((first) => pool.withClient(async (second) => {
+      for (const table of tables) {
+        assert.deepEqual(await Promise.all([first.getBlock(0, 0, { table }), second.getBlock(0, 0, { table })]), [null, null]);
+      }
+    }));
+    try {
+      await readBoth();
+      for (const table of tables) assert.equal(descriptions.get(table), 2);
+      if (reply.startsWith("-ERR")) await assert.rejects(pool.execute(statement), { serverCode: "OUTCOME_UNKNOWN" });
+      else await pool.execute(statement);
+      await readBoth();
+      for (const table of tables) assert.equal(descriptions.get(table), changes.some((changed) => changed === table) ? 4 : 2);
+      assert.equal(server.connections, 2);
+    } finally { await pool.close(); await server.close(); }
+  });
+}
 
 test("ChunkPool caps concurrent sockets at maxConnections", async () => {
   const server = await startPingServer();

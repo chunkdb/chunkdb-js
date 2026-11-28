@@ -26,6 +26,8 @@ import {
   ChunkSlotLostError,
   ChunkResyncRequiredError,
   ChunkInternalError,
+  closesConnection,
+  isTransportError,
   parseErrorFields,
   ChunkConflictError,
   ChunkConnectionError,
@@ -45,9 +47,9 @@ import { connectionId, controlAcknowledgment, parseConnections } from "./connect
 import { AreaDecodeLimitError, checkAreaDecodedCells, checkScale, decodeSectionedChunk, encodeSectionedChunk } from "./sectioned-chunk.js";
 import { captureAreaPage, decodeAreaPage, rawAreaReplyOptions, type AreaPageRequest } from "./area-page.js";
 import { parseSectionedForm } from "./chunk-sections.js";
-import { decodeChunkScanPage } from "./chunk-scan.js";
+import { decodeChunkScanPage, scanAllChunks, scanAllChunks3D } from "./chunk-scan.js";
 import { ChunkExpr, encodeArgs, whereClause } from "./conditions.js";
-import { encodeStatement, ReplyReader, type ChunkParameter, type ChunkReply, type ErrorReply, type PushReply, type ReplyLimits } from "./protocol.js";
+import { countParameters, encodeStatement, isWatchPushKind, ReplyReader, type ChunkParameter, type ChunkReply, type ErrorReply, type PushReply, type ReplyLimits } from "./protocol.js";
 import { filterClause, ChunkWatch, kWatchAck, kWatchArea, kWatchPause, kWatchStream } from "./watch.js";
 import { ChunkResumableWatch } from "./resumable-watch.js";
 import { ChunkRowMapper, kRowLayout, type ChunkRowDescription } from "./row-mapper.js";
@@ -62,7 +64,9 @@ import {
   parseMigrations,
   parseRestore,
   parseTableStats,
+  RAW_SESSION_STATEMENT,
   revisionOf,
+  schemaChanges,
   userLimitsClause,
 } from "./statements.js";
 import {
@@ -74,7 +78,7 @@ import {
   type ScramFinal,
   type ScramLogin,
 } from "./scram.js";
-import { integerOf, mapOf, parseDescribe, parseServerInfo, parseStatus, uint64Of, textOf, type TableLayout } from "./schema.js";
+import { int64Of, integerOf, isInt64, mapOf, parseDescribe, parseServerInfo, parseStatus, uint64Of, textOf, type TableLayout } from "./schema.js";
 import { formatChunkUri, parseChunkUri, tableFromUriPath } from "./uri.js";
 import type {
   ChunkAggregateFunction,
@@ -255,18 +259,13 @@ const DEFAULT_TRANSACTION_RETRIES = 5;
 const DEFAULT_PIPELINE_DEPTH = 8;
 const DEFAULT_PIPELINE_BYTES = 256 * 1024 * 1024;
 
-// The name follows the guard in `CREATE TABLE IF NOT EXISTS` and `DROP TABLE IF EXISTS`.
-const TABLE_STATEMENT =
-  /^\s*(?:migrate\s+'[a-z_][a-z0-9_]{0,62}'\s+)?(?:create\s+table\s+(?:if\s+not\s+exists\s+)?|alter\s+table\s+|drop\s+table\s+(?:if\s+exists\s+)?)([a-z_][a-z0-9_]*)/i;
-const RAW_SCHEMA_STATEMENT = /^[ \t]*(?:(?:CREATE|ALTER|DROP|RECOVER|RESTORE)[ \t]+TABLE|SWAP[ \t]+TABLES|MIGRATE)\b/i;
-const RAW_SESSION_STATEMENT = /^[ \t]*(?:BEGIN|COMMIT|ROLLBACK|WATCH|UNWATCH|ACK|HELLO|AUTH|KILL)\b/i;
 const RAW_TRANSACTION_END = /^[ \t]*(?:COMMIT|ROLLBACK)[ \t]*$/i;
+const RAW_KILL = /^[ \t]*KILL\b/i;
 const RIGHTS: readonly ChunkRight[] = ["READ", "WRITE", "ADMIN", "MONITOR", "BACKUP", "REPLICATION"];
 const SERVER_RIGHTS: readonly ChunkRight[] = ["MONITOR", "BACKUP", "REPLICATION"];
 const CHANNEL_BINDINGS: readonly ChunkChannelBinding[] = ["auto", "off", "require"];
 // The statements of the login, sent while connecting.
 const HANDSHAKE = new Set(["HELLO", "AUTH"]);
-const PUSH_KINDS = new Set(["schema", "change", "progress", "resync", "chunks", "catalog"]);
 
 const TABLE_OPTION_NAMES: Record<keyof ChunkTableOptions, string> = {
   durabilityMode: "durability_mode",
@@ -278,33 +277,6 @@ const TABLE_OPTION_NAMES: Record<keyof ChunkTableOptions, string> = {
   feedBufferBytes: "feed_buffer_bytes",
   slotMaxBytes: "slot_max_bytes",
 };
-
-// These replies can precede EOF with unread requests still in the pipeline.
-function closesConnection(reply: ErrorReply): boolean {
-  switch (reply.code) {
-    case "BAD_REQUEST":
-    case "PROTOCOL":
-    case "KILLED":
-      return true;
-    case "AUTH_REQUIRED":
-      return parseErrorFields(reply.message).keys.reason === "user_dropped";
-    case "BUSY": {
-      const { keys, message } = parseErrorFields(reply.message);
-      return keys.reason === "input_budget" || message === "aggregate request line byte bound reached";
-    }
-    case "INVALID_ARGUMENT":
-      return /^the parameters of one statement take at most [0-9]+ bytes together$/.test(parseErrorFields(reply.message).message);
-    case "CANCELLED":
-      return parseErrorFields(reply.message).message === "connection killed before the statement commit decision";
-    default:
-      return false;
-  }
-}
-
-/** The table a `CREATE` / `ALTER` / `DROP TABLE` statement names, or null. */
-export function tableOfStatement(statement: string): string | null {
-  return TABLE_STATEMENT.exec(statement)?.[1] ?? null;
-}
 
 /** `text` without leading and trailing spaces and tabs; other whitespace stays. Linear in the length. */
 export function trimSpacesAndTabs(text: string): string {
@@ -525,17 +497,7 @@ function pointClause(point: GridPoint): string {
     point.map((value, i) => axis3D(value, ["x", "y", "z"][i]).toString()).join(" ");
 }
 
-function axisReply(reply: ChunkReply, name: string, command: string): bigint {
-  if (reply.type !== "integer" || reply.value < -(1n << 63n) || reply.value > (1n << 63n) - 1n) throw new ChunkProtocolError(`invalid ${name} coordinate`, { phase: "protocol", command });
-  return reply.value;
-}
-
-function isTransportError(error: unknown): error is ChunkError {
-  return error instanceof ChunkConnectionError || error instanceof ChunkTimeoutError || error instanceof ChunkTlsError;
-}
-
-// Errors of statements a transaction did not send because its connection
-// had closed, which rolled the transaction back.
+// Connection errors for statements known to have been left unexecuted.
 const unsent = new WeakSet<Error>();
 
 function transactionLost(command: string): ChunkConnectionError {
@@ -686,6 +648,7 @@ export class ChunkClient {
   private info: ChunkServerInfo | null = null;
   private watchReceiver: ((reply: PushReply) => void) | null = null;
   private watchAckError: ((error: Error) => void) | null = null;
+  private unconfirmedWatchAcks = 0;
   private watchAreaReply: ((reply: ChunkReply) => void) | null = null;
   private watchFailure: ((error: Error) => void) | null = null;
   private watchPaused = false;
@@ -791,26 +754,17 @@ export class ChunkClient {
   /**
    * Sends one statement with its parameter frames (`$1` ... `$n`, each the
    * value's bytes or null for NULL) and resolves the reply. An error reply
-   * rejects with `ChunkServerError`. A statement that creates, alters or
-   * drops a table clears that table's cached schema.
+   * rejects with `ChunkServerError`. Schema statements invalidate affected caches.
    */
   execute(statement: string, parameters: readonly ChunkParameter[] = []): Promise<ChunkReply> {
-    const changesSchema = RAW_SCHEMA_STATEMENT.test(statement);
+    const changed = schemaChanges(statement);
     return this.enqueue(async () => {
       try {
         return await this.run(statement, parameters, commandOf(statement));
       } finally {
-        if (changesSchema) {
-          const table = tableOfStatement(statement);
-          // Raw RENAME TO also changes the destination name.
-          if (table === null || /^[ \t]*ALTER[ \t]+TABLE[ \t]+\w+[ \t]+RENAME[ \t]+TO\b/i.test(statement)) {
-            this.clearSchemaCache();
-          } else {
-            this.forget(table.toLowerCase());
-          }
-        }
+        if (changed !== null) this.clearSchemaCache(changed === "*" ? undefined : changed);
       }
-    }, changesSchema || RAW_SESSION_STATEMENT.test(statement));
+    }, changed !== null || RAW_SESSION_STATEMENT.test(statement) || RAW_KILL.test(statement));
   }
 
   /**
@@ -829,7 +783,7 @@ export class ChunkClient {
         }
         const statement = trimSpacesAndTabs(migration.statement);
         if (statement === "") throw requestError("a migration needs one statement", "MIGRATE");
-        if (/\$[0-9]+/.test(statement.replace(/'(?:[^']|'')*'/g, ""))) {
+        if (countParameters(statement) !== 0) {
           throw requestError("a migration statement cannot take parameters", "MIGRATE");
         }
         const reply = await this.execute(`MIGRATE '${migration.name}' ${statement}`);
@@ -905,10 +859,15 @@ export class ChunkClient {
           this.clearConnectionState(error); socket.destroy(); finish(error);
         }, this.options.commandTimeoutMs);
         socket.once("close", closed);
+        this.unconfirmedWatchAcks += 1;
         socket.write(encodeStatement(`ACK ${revision}`, []), (cause) => {
           if (cause) {
             const error = this.wrapTransportError(cause, "request", "ACK");
-            this.clearConnectionState(error); socket.destroy(); finish(error);
+            if (this.socket === socket) {
+              this.clearConnectionState(error);
+              socket.destroy();
+            }
+            finish(error);
           } else finish();
         });
       });
@@ -1448,15 +1407,8 @@ export class ChunkClient {
     });
   }
 
-  async *scanAllChunks3D(options: Omit<ChunkScanOptions3D, "after" | "since" | "withData" | "columns" | "where"> = {}): AsyncGenerator<ChunkCoord3D, void, undefined> {
-    let after: ChunkCoord3D | undefined;
-    let epoch = options.epoch;
-    while (true) {
-      const page = await this.scanChunks3D({ table: options.table, limit: options.limit, epoch, after });
-      epoch ??= page.epoch;
-      for (const { cx, cy, cz } of page.chunks) { after = { cx, cy, cz }; yield { cx, cy, cz }; }
-      if (!page.more) return;
-    }
+  scanAllChunks3D(options: Omit<ChunkScanOptions3D, "after" | "since" | "withData" | "columns" | "where"> = {}): AsyncGenerator<ChunkCoord3D, void, undefined> {
+    return scanAllChunks3D(this, options);
   }
 
   private async scanChunksDataOp(options: Omit<ChunkScanDataOptions, "after">, dims: 2 | 3, after: readonly bigint[] | undefined): Promise<ChunkScanPage3D> {
@@ -1469,7 +1421,7 @@ export class ChunkClient {
     const filter = whereClause(options.where, command);
     if (options.where !== undefined && options.since !== undefined && options.withData !== true) throw requestError("where with since needs withData", command);
     const epoch = options.epoch?.toLowerCase();
-    return this.withLayout(table, false, async (layout) => {
+    return this.withLayout(table, async (layout) => {
       if ((layout.schema.dims ?? 2) !== dims) throw requestError(`table ${table} needs ${layout.schema.dims ?? 2} coordinates`, command);
       if (epoch !== undefined && layout.schema.epoch?.toLowerCase() !== epoch) throw requestError("scan position belongs to another table epoch", command);
       const indexes = columnIndexes(layout, options.columns);
@@ -1485,13 +1437,8 @@ export class ChunkClient {
   }
 
   /** Every chunk that has a present block, page by page (`limit` per page). */
-  async *scanAllChunks(options: Omit<ChunkScanOptions, "after"> = {}): AsyncGenerator<ChunkCoord, void, undefined> {
-    let after: ChunkCoord | undefined;
-    while (true) {
-      const page = await this.scanChunks({ ...options, after });
-      for (const { cx, cy } of page.chunks) { after = { cx, cy }; yield { cx, cy }; }
-      if (!page.more || page.chunks.length === 0) return;
-    }
+  scanAllChunks(options: Omit<ChunkScanOptions, "after"> = {}): AsyncGenerator<ChunkCoord, void, undefined> {
+    return scanAllChunks(this, options);
   }
 
   ping(): Promise<"PONG"> {
@@ -1700,7 +1647,7 @@ export class ChunkClient {
   private async getBlockOp(point: GridPoint, options: ChunkReadOptions): Promise<ChunkRow | null> {
     const table = this.tableOf(options);
     const at = pointClause(point);
-    return await this.withLayout(table, false, async (layout) => {
+    return await this.withLayout(table, async (layout) => {
       const indexes = columnIndexes(layout, options.columns);
       const names = indexes.map((index) => layout.schema.columns[index].name);
       const reply = await this.run(`GET BLOCK ${at} FROM ${table}${columnsClause(names)}`, [], "GET BLOCK");
@@ -1722,7 +1669,7 @@ export class ChunkClient {
 
   private async getBlockWithMetadataOp(point: GridPoint, options: ChunkReadOptions): Promise<ChunkBlockMetadata> {
     const table = this.tableOf(options);
-    return this.withLayout(table, false, async (layout) => {
+    return this.withLayout(table, async (layout) => {
       const indexes = columnIndexes(layout, options.columns);
       const names = indexes.map((index) => layout.schema.columns[index].name);
       const statement = `GET BLOCK ${pointClause(point)} FROM ${table}${columnsClause(names)} WITH VERSION WITH SCHEMA`;
@@ -1757,7 +1704,7 @@ export class ChunkClient {
     if (names.length === 0) {
       throw requestError("setBlock needs at least one column", "SET BLOCK");
     }
-    return await this.withLayout(table, true, async (layout) => {
+    return await this.withLayout(table, async (layout) => {
       const indexes = columnIndexes(layout, names);
       const parameters = encodeArgs(layout, options.args, "SET BLOCK");
       const assignments = names.map((name, i) => {
@@ -1779,7 +1726,7 @@ export class ChunkClient {
     const names = returning.columns === undefined || returning.columns.length === 0 ? undefined : returning.columns.map((name) => checkName(name, "a column name"));
     const suffix = ` RETURNING ${returning.old === true ? "OLD " : ""}${names === undefined ? "*" : names.join(", ")}`;
     const reply = values === null ? await this.deleteBlockOp(point, options, suffix) : await this.setBlockOp(point, values, options, suffix);
-    return await this.withLayout(this.tableOf(options), false, async (layout) => parseWriteResult(layout, names, reply, command));
+    return await this.withLayout(this.tableOf(options), async (layout) => parseWriteResult(layout, names, reply, command));
   }
 
   private async deleteBlockOp(point: GridPoint, options: ChunkWriteOptions, suffix = ""): Promise<ChunkReply> {
@@ -1787,13 +1734,13 @@ export class ChunkClient {
     const statement =
       `DELETE BLOCK ${pointClause(point)} FROM ${table}` + writeClause(options, "DELETE BLOCK") + suffix;
     if (options.args === undefined) return await this.run(statement, [], "DELETE BLOCK");
-    return await this.withLayout(table, true, async (layout) => await this.run(statement, encodeArgs(layout, options.args, "DELETE BLOCK"), "DELETE BLOCK"));
+    return await this.withLayout(table, async (layout) => await this.run(statement, encodeArgs(layout, options.args, "DELETE BLOCK"), "DELETE BLOCK"));
   }
 
   private async getChunkOp(point: GridPoint, options: ChunkReadOptions): Promise<ChunkState | null> {
     const table = this.tableOf(options);
     const at = pointClause(point);
-    return await this.withLayout(table, false, async (layout) => {
+    return await this.withLayout(table, async (layout) => {
       const indexes = columnIndexes(layout, options.columns);
       const names = indexes.map((index) => layout.schema.columns[index].name);
       const reply = await this.run(`GET CHUNK ${at} FROM ${table}${columnsClause(names)}`, [], "GET CHUNK");
@@ -1813,11 +1760,11 @@ export class ChunkClient {
     const table = this.tableOf(options);
     const statement =
       `SET CHUNK ${pointClause(point)} IN ${table} $1` + writeClause(options, "SET CHUNK", true);
-    return await this.withLayout(table, true, async (layout) => {
+    return await this.withLayout(table, async (layout) => {
       const writeLayout = { ...layout, schema: { ...layout.schema, options: { ...layout.schema.options, varMaxChunkBytes: 64 * 1024 * 1024 } } };
       const form = encodeChunkForm(writeLayout, state);
       return await this.run(statement, [form], "SET CHUNK");
-    }, true);
+    });
   }
 
   private async setChunkRawOp(point: GridPoint, form: Uint8Array, options: ChunkWriteOptions): Promise<ChunkReply> {
@@ -1828,7 +1775,7 @@ export class ChunkClient {
       throw requestError("setChunkRaw takes the chunk form as a Uint8Array", "SET CHUNK");
     }
     // A longer frame than the table takes closes the connection.
-    return await this.withLayout(table, true, async (layout) => {
+    return await this.withLayout(table, async (layout) => {
       const limit = chunkFormLimit(layout);
       if (form.length > limit) {
         throw new StaleSchemaError(`a chunk form of ${table} takes at most ${limit} bytes, got ${form.length}`, {
@@ -1844,13 +1791,13 @@ export class ChunkClient {
   private async setChunkColumnsOp(point: GridPoint, columns: readonly string[], state: ChunkStateInput, options: ChunkWriteOptions): Promise<ChunkReply> {
     const table = this.tableOf(options), at = pointClause(point), condition = writeClause(options, "SET CHUNK", true);
     if (columns.length === 0) throw requestError("a block-column mutation needs columns", "SET CHUNK");
-    return this.withLayout(table, true, async (layout) => {
+    return this.withLayout(table, async (layout) => {
       const indexes = columnIndexes(layout, columns);
       const names = indexes.map((index) => layout.schema.columns[index].name);
       const writeLayout = { ...layout, schema: { ...layout.schema, options: { ...layout.schema.options, varMaxChunkBytes: 64 * 1024 * 1024 } } };
       const form = encodeSectionedChunk(writeLayout, state, indexes, {}, "preserve");
       return this.run(`SET CHUNK ${at} IN ${table}${columnsClause(names)} $1${condition}`, [form], "SET CHUNK");
-    }, true);
+    });
   }
 
   private async setChunkMetadataOp(point: GridPoint, values: Readonly<ChunkRow>, options: ChunkWriteOptions): Promise<ChunkReply> {
@@ -1858,7 +1805,7 @@ export class ChunkClient {
     const names = Object.keys(values);
     if (names.length === 0) throw requestError("META needs at least one chunk column", "SET CHUNK");
     names.forEach((name) => checkName(name, "a chunk column name"));
-    return this.withLayout(table, true, async (layout) => {
+    return this.withLayout(table, async (layout) => {
       const parameters = names.map((name) => {
         const column = layout.schema.chunkColumns?.find((column) => column.name === name);
         if (column === undefined) throw new StaleSchemaError(`table ${table} has no chunk column ${name}; DESCRIBE ${table} lists its columns`, { phase: "request", command: "SET CHUNK" });
@@ -1866,7 +1813,7 @@ export class ChunkClient {
       });
       const assignments = names.map((name, i) => `${name} = $${i + 1}`).join(", ");
       return this.run(`SET CHUNK ${at} IN ${table} META ${assignments}${condition}`, parameters, "SET CHUNK");
-    }, true);
+    });
   }
 
   private areaPageCall<T>(area: ChunkArea2D | ChunkArea3D, options: ChunkAreaPageOptions | ChunkAreaPageOptions3D, dims: 2 | 3, raw: boolean, schedule: (operation: () => Promise<T>) => Promise<T>): Promise<T> {
@@ -1911,7 +1858,7 @@ export class ChunkClient {
     const areaLimits = this.areaReplyLimits();
     if (request.limit !== undefined && request.limit > areaLimits.maxAreaChunks) throw requestError("GET AREA limit exceeds maxAreaChunks", "GET AREA");
     const table = this.tableOf(request.options);
-    return this.withLayout(table, false, async (layout) => {
+    return this.withLayout(table, async (layout) => {
       if (layout.schema.dims !== request.dims) throw requestError("GET AREA selector has the wrong table dimensionality", "GET AREA");
       const indexes = columnIndexes(layout, request.options.columns), names = indexes.map((index) => layout.schema.columns[index].name);
       const limit = request.limit ?? areaLimits.maxAreaChunks;
@@ -1927,8 +1874,8 @@ export class ChunkClient {
         const chunks = page.rows.map((row) => {
           checkpoint();
           const fields = itemsOf(row, "GET AREA"), form = bulkOf(fields[request.dims], "GET AREA");
-          return { cx: axisReply(fields[0], "cx", "GET AREA"), cy: axisReply(fields[1], "cy", "GET AREA"),
-            ...(request.dims === 3 ? { cz: axisReply(fields[2], "cz", "GET AREA") } : {}), chunk: raw ? form : decodeSectionedChunk(layout, form, indexes, scaled) };
+          return { cx: int64Of(fields[0], "cx", "GET AREA"), cy: int64Of(fields[1], "cy", "GET AREA"),
+            ...(request.dims === 3 ? { cz: int64Of(fields[2], "cz", "GET AREA") } : {}), chunk: raw ? form : decodeSectionedChunk(layout, form, indexes, scaled) };
         });
         const after = page.after === null ? null : { cx: page.after[0], cy: page.after[1], ...(request.dims === 3 ? { cz: page.after[2] } : {}) };
         return { chunks, more: page.more, after, schemaVersion } as ChunkAreaPage | ChunkAreaRawPage | ChunkAreaPage3D | ChunkAreaRawPage3D;
@@ -1942,7 +1889,7 @@ export class ChunkClient {
   private getArea3DOp(area: ChunkArea3D, options: ChunkReadOptions, raw: true, withSchema: true): Promise<ChunkAreaMetadata<ChunkAreaRawEntry3D>>;
   private async getArea3DOp(area: ChunkArea3D, options: ChunkReadOptions, raw: boolean, withSchema: boolean): Promise<{ entries: Array<ChunkAreaEntry3D | ChunkAreaRawEntry3D>; schemaVersion?: bigint }> {
     const table = this.tableOf(options), clause = areaClause3D(area);
-    return this.withLayout(table, false, async (layout) => {
+    return this.withLayout(table, async (layout) => {
       if (layout.schema.dims !== 3) throw requestError(`table ${table} is not three-dimensional`, "GET AREA");
       const indexes = columnIndexes(layout, options.columns), names = indexes.map((index) => layout.schema.columns[index].name);
       const response = await this.runArea(`GET AREA ${clause} FROM ${table}${columnsClause(names)}${withSchema ? " WITH SCHEMA" : ""}`, withSchema ? "schemaRows" : "rows");
@@ -1962,7 +1909,7 @@ export class ChunkClient {
           checkpoint();
           const fields = itemsOf(item, "GET AREA");
           if (fields.length < 4) throw new ChunkProtocolError("GET AREA entry needs three coordinates and a form", { phase: "protocol", command: "GET AREA" });
-          const point = { cx: axisReply(fields[0], "cx", "GET AREA"), cy: axisReply(fields[1], "cy", "GET AREA"), cz: axisReply(fields[2], "cz", "GET AREA") };
+          const point = { cx: int64Of(fields[0], "cx", "GET AREA"), cy: int64Of(fields[1], "cy", "GET AREA"), cz: int64Of(fields[2], "cz", "GET AREA") };
           const form = bulkOf(fields[3], "GET AREA");
           return raw ? { ...point, chunk: form } : { ...point, chunk: decodeSectionedChunk(layout, form, indexes) };
         });
@@ -1982,14 +1929,14 @@ export class ChunkClient {
     const args = options.where?.args;
     const reply = args === undefined || args.length === 0
       ? await this.run(statement, [], "AGGREGATE")
-      : await this.withLayout(table, false, async (layout) => await this.run(statement, encodeArgs(layout, args, "AGGREGATE"), "AGGREGATE"));
+      : await this.withLayout(table, async (layout) => await this.run(statement, encodeArgs(layout, args, "AGGREGATE"), "AGGREGATE"));
     return byChunk ? parseAggregateRows(reply, functions.length) : parseAggregate(reply, functions.length);
   }
 
   private async getAreaOp(area: ChunkArea, options: ChunkReadOptions): Promise<ChunkAreaEntry[]> {
     const table = this.tableOf(options);
     const clause = areaClause(area);
-    return await this.withLayout(table, false, async (layout) => {
+    return await this.withLayout(table, async (layout) => {
       const indexes = columnIndexes(layout, options.columns);
       const names = indexes.map((index) => layout.schema.columns[index].name);
       const response = await this.runArea(`GET AREA ${clause} FROM ${table}${columnsClause(names)}`, "rows");
@@ -2008,7 +1955,7 @@ export class ChunkClient {
   private getAreaWithSchemaOp(area: ChunkArea, options: ChunkReadOptions, raw: true): Promise<ChunkAreaMetadata<ChunkAreaRawEntry>>;
   private async getAreaWithSchemaOp(area: ChunkArea, options: ChunkReadOptions, raw: boolean): Promise<ChunkAreaMetadata<ChunkAreaEntry | ChunkAreaRawEntry>> {
     const table = this.tableOf(options);
-    return this.withLayout(table, false, async (layout) => {
+    return this.withLayout(table, async (layout) => {
       const indexes = columnIndexes(layout, options.columns);
       const names = indexes.map((index) => layout.schema.columns[index].name);
       const response = await this.runArea(`GET AREA ${areaClause(area)} FROM ${table}${columnsClause(names)} WITH SCHEMA`, "schemaRows");
@@ -2026,7 +1973,7 @@ export class ChunkClient {
 
   private async getAreaRawOp(area: ChunkArea, options: ChunkReadOptions): Promise<ChunkAreaRawEntry[]> {
     const table = this.tableOf(options);
-    return this.withLayout(table, false, async (layout) => {
+    return this.withLayout(table, async (layout) => {
       const names = (options.columns ?? []).map((name) => checkName(name, "a column name"));
       const response = await this.runArea(`GET AREA ${areaClause(area)} FROM ${table}${columnsClause(names)}`, "rows");
       return this.decodeAreaResponse(response, (reply, checkpoint) => this.areaEntries(reply, layout.schema.dims, checkpoint));
@@ -2241,7 +2188,7 @@ export class ChunkClient {
         throw new ChunkProtocolError("malformed GET AREA entry", { phase: "protocol", command });
       }
       const z = dims === 3 ? item.items[2] : undefined;
-      if (z !== undefined && (z.type !== "integer" || z.value < -(1n << 63n) || z.value >= (1n << 63n))) throw new ChunkProtocolError("invalid GET AREA z coordinate", { phase: "protocol", command });
+      if (z !== undefined && (z.type !== "integer" || !isInt64(z.value))) throw new ChunkProtocolError("invalid GET AREA z coordinate", { phase: "protocol", command });
       return { ...coordOf(item, command), ...(z?.type === "integer" ? { cz: z.value } : {}), chunk: bulkOf(item.items[dims], command) };
     });
   }
@@ -2285,20 +2232,16 @@ export class ChunkClient {
   // Runs `operation` with the table's cached schema (fetched if there is
   // none). When the reply shows the schema is out of date, it refreshes the
   // schema once and runs `operation` again.
-  // `encodes` is true when `operation` encodes a chunk form from the
-  // schema: SCHEMA_MISMATCH then means the schema changed.
   private async withLayout<T>(
     table: string,
-    write: boolean,
     operation: (layout: TableLayout) => Promise<T>,
-    encodes = false,
   ): Promise<T> {
     const layout = await this.layoutOf(table);
     try {
       return await operation(layout);
     } catch (error) {
-      if (!this.isStaleSchema(error, write) && !(encodes && error instanceof ChunkSchemaMismatchError)) {
-        this.forgetAfter(table, error, write);
+      if (!(error instanceof StaleSchemaError || error instanceof ChunkSchemaMismatchError)) {
+        this.forgetAfter(table, error);
         throw error;
       }
     }
@@ -2306,7 +2249,7 @@ export class ChunkClient {
     try {
       return await operation(fresh);
     } catch (error) {
-      this.forgetAfter(table, error, write);
+      this.forgetAfter(table, error);
       // The fresh schema has no such column: a request error, not a stale cache.
       if (error instanceof StaleSchemaError && error.phase === "request") {
         throw requestError(error.message, error.command);
@@ -2315,11 +2258,7 @@ export class ChunkClient {
     }
   }
 
-  private isStaleSchema(error: unknown, _write: boolean): boolean {
-    return error instanceof StaleSchemaError || error instanceof ChunkSchemaMismatchError;
-  }
-
-  private forgetAfter(table: string, error: unknown, write: boolean): void {
+  private forgetAfter(table: string, error: unknown): void {
     if (
       error instanceof ChunkServerError &&
       error.serverCode === "NO_TABLE"
@@ -2637,7 +2576,7 @@ export class ChunkClient {
   private async send(
     statement: string,
     parameters: readonly ChunkParameter[],
-    command = "HELLO",
+    command: string,
     main = true,
     areaShape?: ReplyLimits["shape"],
     areaLimit?: number,
@@ -2781,7 +2720,7 @@ export class ChunkClient {
       if (reply.type === "push") {
         const head = reply.items[0];
         const kind = head?.type === "bulk" ? head.value.toString("utf8") : head?.type === "simple" ? head.value : null;
-        if (kind !== null && !PUSH_KINDS.has(kind)) continue;
+        if (kind !== null && !isWatchPushKind(kind)) continue;
         if (this.watchReceiver === null) continue;
         if (!this.watchStarted) {
           const socket = this.socket;
@@ -2792,7 +2731,13 @@ export class ChunkClient {
         this.watchReceiver(reply);
         continue;
       }
-      if (reply.type === "error" && reply.code === "INVALID_ARGUMENT" && this.watchStarted && this.watchAckError !== null) {
+      const reason = reply.type === "error" ? parseErrorFields(reply.message).keys.reason : undefined;
+      const terminal = reply.type === "error" && closesConnection(reply, this.pendingQueue[0]?.command ?? "WATCH", reason);
+      if (reply.type === "error" && !terminal && this.unconfirmedWatchAcks > 0 && this.watchAckError !== null &&
+          (reply.code === "INVALID_ARGUMENT" || (reply.code === "RATE_LIMITED" &&
+          (reason === undefined || reason === "rate_limited" || reason === "statements_per_sec")))) {
+        // ACK success is silent. UNWATCH +OK delimits the outstanding ACKs.
+        this.unconfirmedWatchAcks -= 1;
         this.watchAckError(this.serverError(reply, "ACK"));
         continue;
       }
@@ -2810,7 +2755,8 @@ export class ChunkClient {
       if (this.watchAreaReply !== null && pending.command === "WATCH AREA") {
         try {
           if (reply.type !== "error") this.watchAreaReply(reply);
-          else if (closesConnection(reply) || reply.code === "NO_TABLE" || reply.code === "INTERNAL") {
+          else if (terminal || (reply.code === "NO_TABLE" && (reason === undefined || reason === "no_table")) ||
+              (reply.code === "INTERNAL" && (reason === undefined || reason === "internal"))) {
             throw this.serverError(reply, "WATCH");
           }
         } catch (error) {
@@ -2824,7 +2770,10 @@ export class ChunkClient {
       }
       const ok = reply.type === "simple" && reply.value === "OK";
       if (pending.command === "WATCH" && reply.type !== "error") this.watchStarted = true;
-      if (pending.command === "UNWATCH" && ok) this.watchStarted = false;
+      if (pending.command === "UNWATCH" && ok) {
+        this.watchStarted = false;
+        this.unconfirmedWatchAcks = 0;
+      }
       if (pending.command === "BEGIN" && ok && this.holder === null) this.rawTransaction = "open";
       const rawEndFailed = pending.endsRawTransaction && reply.type === "error" &&
         !(pending.command === "COMMIT" && (reply.code === "CONFLICT" || reply.code === "OUTCOME_UNKNOWN"));
@@ -2832,13 +2781,17 @@ export class ChunkClient {
       const killedSelf = pending.killsSelf && reply.type === "map" && reply.entries.some(([key, value]) =>
         (key.type === "bulk" ? key.value.toString("utf8") : key.type === "simple" ? key.value : null) === "killed" &&
         value.type === "boolean" && value.value);
-      if ((reply.type === "error" && this.connected && closesConnection(reply)) || killedSelf || rawEndFailed) {
+      if ((terminal && this.connected) || killedSelf || rawEndFailed) {
         const socket = this.socket;
         const detail = reply.type === "error" ? `${reply.code} ${reply.message}` : pending.command;
-        // Retire the stream before waking anyone waiting for send capacity.
-        this.clearConnectionState(new ChunkConnectionError(`connection closed after ${detail}`, {
+        const notExecuted = terminal || killedSelf;
+        const message = `connection closed after ${detail}`;
+        const failure = new ChunkConnectionError(notExecuted ? `request was not executed: ${message}` : message, {
           phase: "response", command: pending.command,
-        }));
+        });
+        if (notExecuted) unsent.add(failure);
+        // Retire the stream before waking anyone waiting for send capacity.
+        this.clearConnectionState(failure);
         socket?.destroy();
         pending.resolve(reply);
         return;
@@ -2938,15 +2891,15 @@ export class ChunkClient {
     }
   }
 
-  // Fails the requests waiting for a reply. They were written, so a lost
-  // connection leaves the outcome of each one that may apply unknown.
+  // A transport loss leaves written requests uncertain unless the server
+  // confirmed that the pipeline stopped ahead of them.
   private failAllPending(error: Error): void {
     const queue = this.pendingQueue.splice(0);
     this.pendingBytes = 0;
+    const outcomeUncertain = !unsent.has(error) && (isTransportError(error) || error instanceof ChunkProtocolError);
     for (const pending of queue) {
       clearTimeout(pending.timer);
-      const unknown = pending.mayApply && (isTransportError(error) || error instanceof ChunkProtocolError);
-      pending.reject(unknown ? outcomeUnknown(error, pending.command) : error);
+      pending.reject(pending.mayApply && outcomeUncertain ? outcomeUnknown(error, pending.command) : error);
     }
     this.notifyCapacity();
   }
@@ -2958,6 +2911,7 @@ export class ChunkClient {
     this.watchReceiver = null;
     this.watchFailure = null;
     this.watchAckError = null;
+    this.unconfirmedWatchAcks = 0;
     this.watchAreaReply = null;
     this.watchPaused = false;
     this.watchStarted = false;
@@ -3030,7 +2984,7 @@ function parseWriteResult(layout: TableLayout, names: readonly string[] | undefi
     rows: rows.items.map((row) => {
       const items = itemsOf(row, command);
       if (items.length !== dims + columns.length) return bad("a row does not match the columns");
-      const axis = (i: number) => axisReply(items[i], ["x", "y", "z"][i], command);
+      const axis = (i: number) => int64Of(items[i], ["x", "y", "z"][i], command);
       return {
         x: axis(0), y: axis(1), ...(dims === 3 ? { z: axis(2) } : {}),
         values: Object.fromEntries(columns.map((column, i) => [column.name, valueFromReply(column, items[dims + i])])),

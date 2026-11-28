@@ -10,6 +10,7 @@ This client uses CQL protocol 3 with chunkdb 2.x; see the server's [compatibilit
 - Ordinary calls pipeline by default, with up to eight requests and 256 MiB of framed requests awaiting replies per connection. Set `pipelineDepth: 1` for sequential operation or use `pipelineBytes` to change the wire-size limit. Transactions and WATCH transitions remain sequential. ([chunkdb#151](https://github.com/chunkdb/chunkdb/issues/151))
 
 ### Added
+- WATCH change and CHUNKS events expose binary PUBLISH messages. Slot listings expose all filter areas, the active peer and the age of its last accepted ACK. ([chunkdb#353](https://github.com/chunkdb/chunkdb/issues/353))
 - `watchResumable` reconnects dedicated watches with bounded backoff, resumes ordinary watches by position and resumes slots from their saved position. Ordinary watches can replace their areas with `replaceAreas`. ([chunkdb#151](https://github.com/chunkdb/chunkdb/issues/151))
 - `rowMapper` checks a TypeScript row description against DESCRIBE and maps block rows and full, projected and scaled chunk forms in two or three dimensions. ([chunkdb#151](https://github.com/chunkdb/chunkdb/issues/151))
 - `rotatePassword(newPassword)` adds a second password for the logged-in user with the salt of its current verifier and logs in with it from then on. ([chunkdb#151](https://github.com/chunkdb/chunkdb/issues/151))
@@ -32,6 +33,9 @@ This client uses CQL protocol 3 with chunkdb 2.x; see the server's [compatibilit
 - Generic `BACKUP TO` integration coverage checks summaries and copied data over plain TCP and TLS
 
 ### Fixed
+- Rate-limited slot ACKs surface through the watch iterator without ending the stream. UNWATCH waits for confirmation before close succeeds. ([chunkdb#353](https://github.com/chunkdb/chunkdb/issues/353))
+- Connection-closing replies use structured reasons to report later pipelined requests as unexecuted. Permission errors prefer the server's grant and table keys. ([chunkdb#353](https://github.com/chunkdb/chunkdb/issues/353))
+- Raw schema changes invalidate caches across the pool. `pool.execute()` refuses session and streaming statements before leasing a connection. ([chunkdb#353](https://github.com/chunkdb/chunkdb/issues/353))
 - A closing error reaches its matching request and fails the rest of the pipeline. Waiting calls stay off the failed connection and are never replayed. ([chunkdb#151](https://github.com/chunkdb/chunkdb/issues/151))
 - The guides follow the server: `statement_timeout_ms` is applied, `showStatus()` needs MONITOR or ADMIN on `*`, backups take `BACKUP` or `MANAGES USERS` and `restoreTable` its own rights, `SHOW MIGRATIONS` lists the records within your rights, MONITOR lists every connection and REPLICATION gates no statement, `RATE_LIMITED` also names `auth_ban`, and tables cannot be named `catalog`. ([chunkdb#151](https://github.com/chunkdb/chunkdb/issues/151))
 - A request whose connection is lost or times out after it was written fails with an unknown outcome: the `ChunkConnectionError`, `ChunkTlsError` or `ChunkTimeoutError` has `retryClass` `"unknown_outcome"` and says the outcome is unknown, since the write may have applied. Inside a transaction only `COMMIT` does; the statements before it roll back. `ChunkError` gains the optional `retryClass`. (#47)

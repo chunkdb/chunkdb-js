@@ -252,7 +252,15 @@ export interface ChunkSlot {
   acked: bigint;
   retainedBytes: bigint;
   lost: boolean;
-  filters?: { area: bigint[] | null; columns: Array<string | null> | null; columnIds: bigint[] | null; noBefore: boolean; chunks: boolean };
+  filters?: {
+    area: bigint[] | null;
+    /** All inclusive areas, null for the whole table, or absent if the server omits them. */
+    areas?: bigint[][] | null;
+    columns: Array<string | null> | null;
+    columnIds: bigint[] | null;
+    noBefore: boolean;
+    chunks: boolean;
+  };
   lostReason?: string | null;
   /** Shown to the owner and to users with MANAGES USERS; null otherwise or when no owner is recorded. */
   owner?: string | null;
@@ -262,6 +270,16 @@ export interface ChunkSlot {
   lagRevisions?: bigint;
   /** True while a watch holds the slot. */
   attached?: boolean;
+  /** The active watch's peer address, or null when inactive or hidden. */
+  peer?: string | null;
+  /** Milliseconds since the active watch's last accepted ACK, or null before any ACK or with no watch. */
+  lastAckMs?: bigint | null;
+}
+
+/** An application message published with a commit. */
+export interface ChunkWatchMessage {
+  channel: string;
+  payload: Buffer;
 }
 
 export interface ChunkChangeEvent {
@@ -280,6 +298,7 @@ export interface ChunkChangeEvent {
   tag?: Buffer | null;
   txn?: bigint | null;
   chunkChanges?: Array<{ cx: bigint; cy: bigint; cz?: bigint; before: ChunkRow | null; after: ChunkRow | null }>;
+  messages?: ChunkWatchMessage[];
 }
 
 export interface ChunkSchemaEvent {
@@ -308,6 +327,7 @@ export interface ChunkChunksEvent {
   chunks: Array<{ cx: bigint; cy: bigint; cz?: bigint; version: bigint; form: Buffer | null }>;
   tag: Buffer | null;
   txn: bigint | null;
+  messages?: ChunkWatchMessage[];
 }
 export interface ChunkCatalogEvent {
   kind: "catalog";
@@ -678,7 +698,7 @@ export interface ChunkAggregateOptions extends ChunkTableOption {
 export interface ChunkTransactionOptions {
   /** How many times a transaction that ends with `CONFLICT` runs again; 5 by default. */
   retries?: number;
-  /** `BEGIN READ ONLY`: one snapshot without a read set, which cannot conflict; the server refuses writes. */
+  /** `BEGIN READ ONLY`: a snapshot without a read set. Writes are refused; duration, history pressure or table changes can still cause conflict. */
   readOnly?: boolean;
 }
 

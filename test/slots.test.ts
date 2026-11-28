@@ -97,3 +97,38 @@ test("SHOW SLOTS parses a shown, hidden or absent owner and rejects a malformed 
     await assert.rejects(client.listSlots(), ChunkProtocolError);
   } finally { await client.close(); await server.close(); }
 });
+
+test("SHOW SLOTS distinguishes several areas, one area and the whole table", async () => {
+  const filters = (area: string, areas: string) => `%6\r\n${bulk("area")}${area}${bulk("areas")}${areas}` +
+    `${bulk("columns")}_\r\n${bulk("column_ids")}_\r\n${bulk("no_before")}#f\r\n${bulk("chunks")}#t\r\n`;
+  const first = "*6\r\n:-9223372036854775808\r\n:0\r\n:1\r\n:-1\r\n:2\r\n:3\r\n";
+  const second = "*6\r\n:4\r\n:5\r\n:6\r\n:7\r\n:8\r\n:9223372036854775807\r\n";
+  const one = [-9223372036854775808n, 0n, 1n, -1n, 2n, 3n];
+  const replies = [
+    slot({ filters: filters("_\r\n", "*2\r\n" + first + second), peer: bulk("[::1]:4242"), last_ack_ms: ":9007199254740993\r\n" }),
+    slot({ filters: filters(first, "*1\r\n" + first), peer: "_\r\n", last_ack_ms: "_\r\n" }),
+    slot({ filters: filters("_\r\n", "_\r\n"), peer: "_\r\n", last_ack_ms: "_\r\n" }),
+    slot({ filters: filters(first, "*1\r\n" + second) }),
+    slot({ filters: filters("_\r\n", "*2\r\n" + first + "*4\r\n:0\r\n:0\r\n:0\r\n:0\r\n") }),
+    slot({ last_ack_ms: ":-1\r\n" }),
+    slot({ peer: ":1\r\n" }),
+  ];
+  const server = await startFakeServer(({ line }) => line === "HELLO 3" ? FAKE_HELLO : replies.shift()!);
+  const client = new ChunkClient({ port: server.port });
+  try {
+    const [multi] = await client.listSlots();
+    assert.equal(multi.filters?.area, null);
+    assert.deepEqual(multi.filters?.areas, [one, [4n, 5n, 6n, 7n, 8n, 9223372036854775807n]]);
+    assert.equal(multi.peer, "[::1]:4242");
+    assert.equal(multi.lastAckMs, 9007199254740993n);
+    const [single] = await client.listSlots();
+    assert.deepEqual(single.filters?.area, one);
+    assert.deepEqual(single.filters?.areas, [one]);
+    assert.equal(single.peer, null);
+    assert.equal(single.lastAckMs, null);
+    const [whole] = await client.listSlots();
+    assert.equal(whole.filters?.area, null);
+    assert.equal(whole.filters?.areas, null);
+    while (replies.length > 0) await assert.rejects(client.listSlots(), ChunkProtocolError);
+  } finally { await client.close(); await server.close(); }
+});

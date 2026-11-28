@@ -19,6 +19,10 @@ export function helloReply(signature: string | null): string {
 
 export const FAKE_HELLO = helloReply(null);
 
+export function watchPosition(epoch: string, revision: number): string {
+  return `%2\r\n$5\r\nepoch\r\n$32\r\n${epoch}\r\n$8\r\nrevision\r\n:${revision}\r\n`;
+}
+
 // DESCRIBE of `t (id u10 REQUIRED, h <hType>)`, 4 x 4 blocks.
 export function describeReply(hType: string): string {
   const bulk = (text: string) => `$${Buffer.byteLength(text)}\r\n${text}\r\n`;

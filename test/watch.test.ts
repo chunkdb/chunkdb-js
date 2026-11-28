@@ -4,16 +4,16 @@ import type { Socket } from "node:net";
 import net from "node:net";
 import tls from "node:tls";
 
-import { ChunkClient, ChunkConnectionError, ChunkPool, ChunkProtocolError, ChunkServerError, ChunkTimeoutError, parseReply, type ChunkReply } from "../src/index";
+import { ChunkClient, ChunkConnectionError, ChunkPool, ChunkProtocolError, ChunkRateLimitedError, ChunkServerError, ChunkTimeoutError, parseReply, type ChunkReply } from "../src/index";
 import { ReplyReader } from "../src/protocol";
-import { describeReply, FAKE_HELLO, startFakeServer } from "./fake-server";
+import { describeReply, FAKE_HELLO, startFakeServer, watchPosition } from "./fake-server";
 import { testTlsPem } from "./tls-cert";
 
 const EPOCH = "0123456789abcdef0123456789abcdef";
 const bulk = (text: string) => `$${Buffer.byteLength(text)}\r\n${text}\r\n`;
-const resync = (revision = 2) => `>3\r\n${bulk("resync")}${bulk(EPOCH)}:${revision}\r\n`;
+const resync = (revision = 2) => `>5\r\n${bulk("resync")}${bulk(EPOCH)}:${revision}\r\n_\r\n_\r\n`;
 const change = (revision = 2, version = 1, value = ":7\r\n", coordinate = ":-1\r\n") =>
-  `>7\r\n${bulk("change")}${bulk(EPOCH)}:${revision}\r\n:1234\r\n_\r\n:${version}\r\n*1\r\n*4\r\n${coordinate}:2\r\n_\r\n*2\r\n:3\r\n${value}`;
+  `>10\r\n${bulk("change")}${bulk(EPOCH)}:${revision}\r\n:1234\r\n_\r\n:${version}\r\n*1\r\n*4\r\n${coordinate}:2\r\n_\r\n*2\r\n:3\r\n${value}_\r\n_\r\n*0\r\n`;
 
 function encode(reply: ChunkReply): string {
   switch (reply.type) {
@@ -34,7 +34,8 @@ function schema(version: number, type: string, edit: (columns: ChunkReply) => vo
   assert.equal(reply.type, "map");
   const columns = reply.entries.find(([key]) => key.type === "bulk" && key.value.toString() === "columns")![1];
   edit(columns);
-  return `>5\r\n${bulk("schema")}${bulk(EPOCH)}:3\r\n:${version}\r\n${encode(columns)}`;
+  return `>2\r\n${bulk("schema")}%6\r\n${bulk("epoch")}${bulk(EPOCH)}${bulk("revision")}:3\r\n` +
+    `${bulk("schema_version")}:${version}\r\n${bulk("dims")}:2\r\n${bulk("columns")}${encode(columns)}${bulk("chunk_columns")}*0\r\n`;
 }
 
 function deferred<T = void>() {
@@ -68,7 +69,7 @@ test("WATCH has a dedicated socket, start and typed values", async () => {
   const server = await startFakeServer(({ line }) => {
     if (line === "HELLO 3") return FAKE_HELLO;
     if (line === "DESCRIBE t") return describeReply("u64");
-    if (line === "WATCH t AREA -2 -1 TO 3 4 AFTER " + EPOCH + " 1") return `+OK ${EPOCH} 1\r\n` + change(2, 1, ":18446744073709551615\r\n");
+    if (line === "WATCH t AREA -2 -1 TO 3 4 AFTER " + EPOCH + " 1") return watchPosition(EPOCH, 1) + change(2, 1, ":18446744073709551615\r\n");
     if (line === "PING") return "+PONG\r\n";
     if (line === "UNWATCH") return "+OK\r\n";
     throw new Error(line);
@@ -81,17 +82,51 @@ test("WATCH has a dedicated socket, start and typed values", async () => {
     assert.equal(await client.ping(), "PONG");
     assert.equal(server.connections, 3);
     assert.deepEqual(await watch.next(), { done: false, value: { kind: "change", position: { epoch: EPOCH, revision: 2n }, commitTimeMs: 1234n, user: null, schemaVersion: 1,
-      blocks: [{ x: -1n, y: 2n, before: null, after: { id: 3, h: 18446744073709551615n } }] } });
+      blocks: [{ x: -1n, y: 2n, before: null, after: { id: 3, h: 18446744073709551615n } }], tag: null, txn: null, chunkChanges: [] } });
     await watch.close();
     assert.equal(await client.ping(), "PONG");
   } finally { await client.close(); await server.close(); }
 });
 
+for (const kind of ["change", "chunks"] as const) {
+  test(`WATCH delivers binary messages on a message-only ${kind} push`, async () => {
+    const payload = Buffer.from([0x00, 0x0a, 0xff]);
+    const prefix = kind === "change" ? ">11" : ">10";
+    const push = `${prefix}\r\n${bulk(kind)}${bulk(EPOCH)}:2\r\n:1234\r\n_\r\n:1\r\n*0\r\n_\r\n_\r\n` +
+      (kind === "change" ? "*0\r\n" : "");
+    const watched = kind === "chunks" ? "WATCH t CHUNKS" : "WATCH t";
+    const server = await startFakeServer(({ line }) => {
+      if (line === "HELLO 3") return FAKE_HELLO;
+      if (line === "DESCRIBE t") return describeReply("u8");
+      if (line === watched) return Buffer.concat([
+        Buffer.from(watchPosition(EPOCH, 1) + push + `*2\r\n*2\r\n${bulk("jobs.ready")}$3\r\n`),
+        payload,
+        Buffer.from(`\r\n*2\r\n${bulk("jobs.empty")}${bulk("")}`),
+      ]);
+      if (line === "UNWATCH") return "+OK\r\n";
+      throw new Error(line);
+    });
+    const client = new ChunkClient({ port: server.port });
+    try {
+      const watch = await client.watch("t", { chunks: kind === "chunks" });
+      const { value, done } = await watch.next();
+      assert.equal(done, false);
+      assert.equal(value.kind, kind);
+      assert.equal(value.position.revision, 2n);
+      assert.deepEqual(value.kind === "change" ? value.blocks : value.chunks, []);
+      assert.deepEqual(value.messages, [
+        { channel: "jobs.ready", payload }, { channel: "jobs.empty", payload: Buffer.alloc(0) },
+      ]);
+      await watch.close();
+    } finally { await client.close(); await server.close(); }
+  });
+}
+
 test("WATCH caches schemas by version and preserves overflow coordinates", async () => {
   const server = await startFakeServer(({ line }) => {
     if (line === "HELLO 3") return FAKE_HELLO;
     if (line === "DESCRIBE t") return describeReply("u8");
-    if (line === "WATCH t") return `+OK ${EPOCH} 1\r\n` + schema(2, "u64") + change(4, 2, ":9007199254740993\r\n", "*2\r\n:9223372036854775807\r\n:3\r\n") + change(5, 1) + resync(6);
+    if (line === "WATCH t") return watchPosition(EPOCH, 1) + schema(2, "u64") + change(4, 2, ":9007199254740993\r\n", "*2\r\n:9223372036854775807\r\n:3\r\n") + change(5, 1) + resync(6);
     if (line === "UNWATCH") return "+OK\r\n";
     throw new Error(line);
   });
@@ -113,7 +148,7 @@ test("WATCH caches schemas by version and preserves overflow coordinates", async
     const older = (await watch.next()).value;
     assert.equal(older.kind, "change");
     assert.equal(older.blocks[0].after!.h, 7);
-    assert.deepEqual((await watch.next()).value, { kind: "resync", position: { epoch: EPOCH, revision: 6n } });
+    assert.deepEqual((await watch.next()).value, { kind: "resync", position: { epoch: EPOCH, revision: 6n }, parentEpoch: null, forkRevision: null });
     assert.equal(server.requests.filter(({ line }) => line === "DESCRIBE t").length, 1);
     await watch.close();
   } finally { await client.close(); await server.close(); }
@@ -127,7 +162,7 @@ test("WATCH fetches an uncached event schema on another socket", async () => {
       descriptions += 1;
       return descriptions === 1 ? describeReply("u8") : describeReply("u64").replace(`${bulk("version")}:1`, `${bulk("version")}:2`);
     }
-    if (line === "WATCH t") return `+OK ${EPOCH} 1\r\n` + change(2, 2, ":9007199254740993\r\n");
+    if (line === "WATCH t") return watchPosition(EPOCH, 1) + change(2, 2, ":9007199254740993\r\n");
     if (line === "UNWATCH") return "+OK\r\n";
     throw new Error(line);
   });
@@ -151,8 +186,8 @@ test("WATCH fallback keeps projected column IDs and order after a rename", async
       return ++descriptions === 1 ? describeReply("u8") : describeReply("u64")
         .replace(`${bulk("version")}:1`, `${bulk("version")}:2`).replace(bulk("h"), bulk("renamed"));
     }
-    if (line === "WATCH t COLUMNS h, id") return `+OK ${EPOCH} 1\r\n` +
-      `>7\r\n${bulk("change")}${bulk(EPOCH)}:2\r\n:1234\r\n_\r\n:2\r\n*1\r\n*4\r\n:-1\r\n:2\r\n_\r\n*2\r\n:9007199254740993\r\n:3\r\n`;
+    if (line === "WATCH t COLUMNS h, id") return watchPosition(EPOCH, 1) +
+      `>10\r\n${bulk("change")}${bulk(EPOCH)}:2\r\n:1234\r\n_\r\n:2\r\n*1\r\n*4\r\n:-1\r\n:2\r\n_\r\n*2\r\n:9007199254740993\r\n:3\r\n_\r\n_\r\n*0\r\n`;
     if (line === "UNWATCH") return "+OK\r\n";
     throw new Error(line);
   });
@@ -187,7 +222,7 @@ test("WATCH refuses a projected column added after its description", async () =>
   const server = await startFakeServer(({ line }) => {
     if (line === "HELLO 3") return FAKE_HELLO;
     if (line === "DESCRIBE t") return describeReply("u8");
-    if (line === "WATCH t COLUMNS added, id") return `+OK ${EPOCH} 1\r\n`;
+    if (line === "WATCH t COLUMNS added, id") return watchPosition(EPOCH, 1);
     if (line === "UNWATCH") return "+OK\r\n";
     throw new Error(line);
   });
@@ -202,7 +237,7 @@ test("WATCH refuses to decode an unavailable historical schema", async () => {
   const server = await startFakeServer(({ line }) => {
     if (line === "HELLO 3") return FAKE_HELLO;
     if (line === "DESCRIBE t") return describeReply("u8");
-    if (line === "WATCH t") return `+OK ${EPOCH} 1\r\n` + change(2, 9);
+    if (line === "WATCH t") return watchPosition(EPOCH, 1) + change(2, 9);
     throw new Error(line);
   });
   const client = new ChunkClient({ port: server.port });
@@ -220,7 +255,7 @@ test("WATCH close drains pushes and waits for UNWATCH acknowledgment", async () 
     if (line === "HELLO 3") return FAKE_HELLO;
     if (line === "DESCRIBE t") return describeReply("u8");
     // More than the receive queue: close must resume and drain it.
-    if (line === "WATCH t") return `+OK ${EPOCH} 1\r\n` + resync().repeat(128);
+    if (line === "WATCH t") return watchPosition(EPOCH, 1) + resync().repeat(128);
     if (line === "UNWATCH") { unwatch.resolve(); await acknowledge.promise; return resync(3) + "+OK\r\n"; }
     throw new Error(line);
   });
@@ -243,7 +278,7 @@ test("WATCH close wakes idle and concurrent next calls", async () => {
   const server = await startFakeServer(({ line }) => {
     if (line === "HELLO 3") return FAKE_HELLO;
     if (line === "DESCRIBE t") return describeReply("u8");
-    if (line === "WATCH t") return `+OK ${EPOCH} 1\r\n`;
+    if (line === "WATCH t") return watchPosition(EPOCH, 1);
     if (line === "UNWATCH") return "+OK\r\n";
     throw new Error(line);
   });
@@ -278,7 +313,7 @@ test("WATCH close aborts a schema connection stalled during TLS setup", { timeou
         buffer = buffer.slice(at + 1);
         if (line === "HELLO 3") secure.write(FAKE_HELLO);
         else if (line === "DESCRIBE t") secure.write(describeReply("u8"));
-        else if (line === "WATCH t") secure.write(`+OK ${EPOCH} 1\r\n` + change(2, 9));
+        else if (line === "WATCH t") secure.write(watchPosition(EPOCH, 1) + change(2, 9));
         else if (line === "UNWATCH") secure.write("+OK\r\n");
         else throw new Error(line);
       }
@@ -306,7 +341,7 @@ test("WATCH transport loss ends iteration without reconnecting", async () => {
   const server = await startFakeServer(({ line }, socket) => {
     if (line === "HELLO 3") return FAKE_HELLO;
     if (line === "DESCRIBE t") return describeReply("u8");
-    if (line === "WATCH t") { watching.resolve(socket); return `+OK ${EPOCH} 1\r\n`; }
+    if (line === "WATCH t") { watching.resolve(socket); return watchPosition(EPOCH, 1); }
     throw new Error(line);
   });
   const client = new ChunkClient({ port: server.port });
@@ -332,7 +367,7 @@ test("WATCH errors at startup and during streaming retain their codes", async ()
       if (line === "WATCH t") {
         if (rejectStart) return `-ERR ${code} refused\r\n`;
         socketReady.resolve(socket);
-        return `+OK ${EPOCH} 1\r\n`;
+        return watchPosition(EPOCH, 1);
       }
       throw new Error(line);
     });
@@ -364,7 +399,7 @@ test("WATCH rejects a push before the start acknowledgment", async () => {
   const server = await startFakeServer(({ line }) => {
     if (line === "HELLO 3") return FAKE_HELLO;
     if (line === "DESCRIBE t") return describeReply("u8");
-    if (line === "WATCH t") return resync() + `+OK ${EPOCH} 1\r\n`;
+    if (line === "WATCH t") return resync() + watchPosition(EPOCH, 1);
     throw new Error(line);
   });
   const client = new ChunkClient({ port: server.port });
@@ -387,7 +422,7 @@ test("WATCH rejects empty schemas and duplicate column names or IDs", async () =
     const server = await startFakeServer(({ line }) => {
       if (line === "HELLO 3") return FAKE_HELLO;
       if (line === "DESCRIBE t") return describeReply("u8");
-      if (line === "WATCH t") return `+OK ${EPOCH} 1\r\n` + frame;
+      if (line === "WATCH t") return watchPosition(EPOCH, 1) + frame;
       throw new Error(line);
     });
     const client = new ChunkClient({ port: server.port });
@@ -409,7 +444,7 @@ test("WATCH rows preserve a column named __proto__ as an own value", async () =>
   const server = await startFakeServer(({ line }) => {
     if (line === "HELLO 3") return FAKE_HELLO;
     if (line === "DESCRIBE t") return describeReply("u8");
-    if (line === "WATCH t") return `+OK ${EPOCH} 1\r\n` + frame + change(4, 2);
+    if (line === "WATCH t") return watchPosition(EPOCH, 1) + frame + change(4, 2);
     if (line === "UNWATCH") return "+OK\r\n";
     throw new Error(line);
   });
@@ -426,13 +461,14 @@ test("WATCH rows preserve a column named __proto__ as an own value", async () =>
   } finally { await client.close(); await server.close(); }
 });
 
-test("WATCH fails malformed event rows and unsolicited replies", async () => {
-  for (const frame of [change().replace("*2\r\n:3\r\n:7\r\n", "*1\r\n:3\r\n"), "+PONG\r\n"]) {
+test("WATCH fails malformed event rows, message payloads and unsolicited replies", async () => {
+  const nullPayload = change().replace(">10", ">11") + `*1\r\n*2\r\n${bulk("topic")}_\r\n`;
+  for (const frame of [change().replace("*2\r\n:3\r\n:7\r\n", "*1\r\n:3\r\n"), nullPayload, "+PONG\r\n"]) {
     const ready = deferred<Socket>();
     const server = await startFakeServer(({ line }, socket) => {
       if (line === "HELLO 3") return FAKE_HELLO;
       if (line === "DESCRIBE t") return describeReply("u8");
-      if (line === "WATCH t") { ready.resolve(socket); return `+OK ${EPOCH} 1\r\n`; }
+      if (line === "WATCH t") { ready.resolve(socket); return watchPosition(EPOCH, 1); }
       throw new Error(line);
     });
     const client = new ChunkClient({ port: server.port });
@@ -450,7 +486,7 @@ test("WATCH UNWATCH timeout closes the dedicated socket", async () => {
   const server = await startFakeServer(({ line }) => {
     if (line === "HELLO 3") return FAKE_HELLO;
     if (line === "DESCRIBE t") return describeReply("u8");
-    if (line === "WATCH t") return `+OK ${EPOCH} 1\r\n`;
+    if (line === "WATCH t") return watchPosition(EPOCH, 1);
     if (line === "UNWATCH") return null;
     throw new Error(line);
   });
@@ -466,7 +502,7 @@ test("pool WATCH uses dedicated connections and for-await break closes it", asyn
   const server = await startFakeServer(({ line }) => {
     if (line === "HELLO 3") return FAKE_HELLO;
     if (line === "DESCRIBE t") return describeReply("u8");
-    if (line === "WATCH t") return `+OK ${EPOCH} 1\r\n` + resync();
+    if (line === "WATCH t") return watchPosition(EPOCH, 1) + resync();
     if (line === "UNWATCH") return "+OK\r\n";
     if (line === "PING") return "+PONG\r\n";
     throw new Error(line);
@@ -487,7 +523,7 @@ test("slot WATCH sends write-only ACKs in order before UNWATCH and validates ret
   const server = await startFakeServer(({ line }) => {
     if (line === "HELLO 3") return FAKE_HELLO;
     if (line === "DESCRIBE t") return describeReply("u8");
-    if (line === `WATCH t SLOT 'consumer' AREA -1 0 TO 1 2 AFTER ${EPOCH} 1`) return `+OK ${EPOCH} 1\r\n` + change(2) + change(3);
+    if (line === `WATCH t SLOT 'consumer' AREA -1 0 TO 1 2 AFTER ${EPOCH} 1`) return watchPosition(EPOCH, 1) + change(2) + change(3);
     if (line.startsWith("ACK ")) return null; // There is intentionally no successful reply.
     if (line === "UNWATCH") return "+OK\r\n";
     throw new Error(line);
@@ -512,7 +548,7 @@ test("slot ACK rejection allows a lower ACK and leaves iteration usable", { time
   const server = await startFakeServer(({ line }) => {
     if (line === "HELLO 3") return FAKE_HELLO;
     if (line === "DESCRIBE t") return describeReply("u8");
-    if (line === "WATCH t SLOT 'consumer'") return `+OK ${EPOCH} 1\r\n` + change(2);
+    if (line === "WATCH t SLOT 'consumer'") return watchPosition(EPOCH, 1) + change(2);
     if (line === "ACK 2") return "-ERR INVALID_ARGUMENT rejected ACK\r\n" + change(3);
     if (line === "ACK 1" || line === "ACK 3") return null;
     if (line === "UNWATCH") return "+OK\r\n";
@@ -536,7 +572,7 @@ for (const kind of ["schema", "resync"] as const) {
       if (line === "HELLO 3") return FAKE_HELLO;
       if (line === "DESCRIBE t") return describeReply("u8");
       if (line === "WATCH t SLOT 'consumer'") {
-        return `+OK ${EPOCH} 1\r\n` + change(2) + (kind === "schema" ? schema(1, "u8") : resync(3)) + change(3);
+        return watchPosition(EPOCH, 1) + change(2) + (kind === "schema" ? schema(1, "u8") : resync(3)) + change(3);
       }
       if (line.startsWith("ACK ")) return null;
       if (line === "UNWATCH") return "+OK\r\n";
@@ -560,31 +596,95 @@ for (const kind of ["schema", "resync"] as const) {
   });
 }
 
-test("an ACK error during close cannot consume the UNWATCH acknowledgment", async () => {
-  const received = deferred(); const rejected = deferred();
-  const server = await startFakeServer(async ({ line }) => {
+const rateLimitedAck = "-ERR RATE_LIMITED reason=statements_per_sec retry_after_ms=7 limited\r\n";
+
+test("a rate-limited ACK on a resumable slot is reported once and the stream continues", async () => {
+  const server = await startFakeServer(({ line }) => {
     if (line === "HELLO 3") return FAKE_HELLO;
     if (line === "DESCRIBE t") return describeReply("u8");
-    if (line === "WATCH t SLOT 'consumer'") return `+OK ${EPOCH} 1\r\n` + change(2);
-    if (line === "ACK 2") { received.resolve(); await rejected.promise; return "-ERR INVALID_ARGUMENT rejected ACK\r\n" + change(3); }
+    if (line === "WATCH t SLOT 'consumer'") return watchPosition(EPOCH, 1) + change(2);
+    if (line === "ACK 2") return rateLimitedAck + change(3);
+    if (line === "ACK 3") return null;
     if (line === "UNWATCH") return "+OK\r\n";
     throw new Error(line);
   });
   const client = new ChunkClient({ port: server.port });
   try {
+    const watch = await client.watchResumable("t", { slot: "consumer" });
+    const first = await watch.next();
+    assert.equal(first.done, false);
+    await watch.ack(first.value.position);
+    await assert.rejects(watch.next(), (error: unknown) => error instanceof ChunkRateLimitedError &&
+      error.command === "ACK" && error.retryAfterMs === 7n);
+    const second = await watch.next();
+    assert.equal(second.done, false);
+    assert.equal(second.value.position.revision, 3n);
+    await watch.ack(second.value.position);
+    await watch.close();
+    assert.equal(server.requests.filter(({ line }) => line.startsWith("WATCH ")).length, 1);
+  } finally { await client.close(); await server.close(); }
+});
+
+for (const refusal of ["-ERR INVALID_ARGUMENT rejected ACK\r\n", rateLimitedAck]) {
+  test(`an ACK ${refusal.split(" ")[1]} during close cannot consume the UNWATCH acknowledgment`, async () => {
+    const received = deferred(); const rejected = deferred();
+    const server = await startFakeServer(async ({ line }) => {
+      if (line === "HELLO 3") return FAKE_HELLO;
+      if (line === "DESCRIBE t") return describeReply("u8");
+      if (line === "WATCH t SLOT 'consumer'") return watchPosition(EPOCH, 1) + change(2);
+      if (line === "ACK 2") { received.resolve(); await rejected.promise; return refusal + change(3); }
+      if (line === "UNWATCH") return "+OK\r\n";
+      throw new Error(line);
+    });
+    const client = new ChunkClient({ port: server.port });
+    try {
+      const watch = await client.watch("t", { slot: "consumer" });
+      await watch.next(); await watch.ack(2n); await received.promise;
+      const closing = watch.close(); rejected.resolve(); await closing;
+      assert.deepEqual(await watch.next(), { done: true, value: undefined });
+      assert.equal(server.requests.filter(({ line }) => line === "UNWATCH").length, 1);
+    } finally { rejected.resolve(); await client.close(); await server.close(); }
+  });
+}
+
+test("a rate-limited UNWATCH without outstanding ACKs reaches close", async () => {
+  const server = await startFakeServer(({ line }) => {
+    if (line === "HELLO 3") return FAKE_HELLO;
+    if (line === "DESCRIBE t") return describeReply("u8");
+    if (line === "WATCH t SLOT 'consumer'") return watchPosition(EPOCH, 1);
+    if (line === "UNWATCH") return rateLimitedAck;
+    throw new Error(line);
+  });
+  const client = new ChunkClient({ port: server.port });
+  try {
     const watch = await client.watch("t", { slot: "consumer" });
-    await watch.next(); await watch.ack(2n); await received.promise;
-    const closing = watch.close(); rejected.resolve(); await closing;
-    assert.deepEqual(await watch.next(), { done: true, value: undefined });
-    assert.equal(server.requests.filter(({ line }) => line === "UNWATCH").length, 1);
-  } finally { rejected.resolve(); await client.close(); await server.close(); }
+    await assert.rejects(watch.close(), (error: unknown) => error instanceof ChunkRateLimitedError && error.command === "UNWATCH");
+  } finally { await client.close(); await server.close(); }
+});
+
+test("a silent ACK cannot make an unconfirmed UNWATCH succeed", { timeout: 3000 }, async () => {
+  const server = await startFakeServer(({ line }) => {
+    if (line === "HELLO 3") return FAKE_HELLO;
+    if (line === "DESCRIBE t") return describeReply("u8");
+    if (line === "WATCH t SLOT 'consumer'") return watchPosition(EPOCH, 1);
+    if (line === "ACK 1") return null;
+    if (line === "UNWATCH") return rateLimitedAck;
+    throw new Error(line);
+  });
+  const client = new ChunkClient({ port: server.port, commandTimeoutMs: 500 });
+  try {
+    const watch = await client.watch("t", { slot: "consumer" });
+    await watch.ack(1n);
+    await assert.rejects(watch.close(), (error: unknown) => error instanceof ChunkTimeoutError && error.command === "UNWATCH");
+    assert.deepEqual(server.requests.slice(-2).map(({ line }) => line), ["ACK 1", "UNWATCH"]);
+  } finally { await client.close(); await server.close(); }
 });
 
 test("ordinary WATCH rejects ACK locally and retains its stream", async () => {
   const server = await startFakeServer(({ line }) => {
     if (line === "HELLO 3") return FAKE_HELLO;
     if (line === "DESCRIBE t") return describeReply("u8");
-    if (line === "WATCH t") return `+OK ${EPOCH} 1\r\n` + change(2);
+    if (line === "WATCH t") return watchPosition(EPOCH, 1) + change(2);
     if (line === "UNWATCH") return "+OK\r\n";
     throw new Error(line);
   });

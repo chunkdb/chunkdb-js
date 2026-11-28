@@ -19,6 +19,16 @@ import { checkInt64Coordinate, checkName, formatLiteral, requestError } from "./
 const AGGREGATE = "AGGREGATE";
 const AGGREGATE_FUNCTIONS = new Set(["count", "sum", "min", "max", "avg"]);
 
+export const RAW_SESSION_STATEMENT = /^[ \t]*(?:BEGIN|COMMIT|ROLLBACK|WATCH|UNWATCH|ACK|HELLO|AUTH|BACKUP[ \t]+STREAM)\b/i;
+const TABLE_STATEMENT = /^[ \t]*(?:CREATE[ \t]+TABLE[ \t]+(?:IF[ \t]+NOT[ \t]+EXISTS[ \t]+)?|ALTER[ \t]+TABLE[ \t]+|DROP[ \t]+TABLE[ \t]+(?:IF[ \t]+EXISTS[ \t]+)?|RECOVER[ \t]+TABLE[ \t]+)([a-z_][a-z0-9_]*)/i;
+const MULTI_TABLE_DDL = /^[ \t]*(?:RESTORE[ \t]+TABLE|SWAP[ \t]+TABLES|MIGRATE|ALTER[ \t]+TABLE[ \t]+[a-z_][a-z0-9_]*[ \t]+RENAME[ \t]+TO)\b/i;
+
+/** The cache entry a raw statement can change, "*" for all tables, or null for none. */
+export function schemaChanges(statement: string): string | null {
+  if (MULTI_TABLE_DDL.test(statement)) return "*";
+  return TABLE_STATEMENT.exec(statement)?.[1].toLowerCase() ?? null;
+}
+
 function malformed(message: string, command: string): never {
   throw new ChunkProtocolError(`malformed ${command} reply: ${message}`, { phase: "protocol", command });
 }

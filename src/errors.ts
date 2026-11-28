@@ -1,4 +1,5 @@
 import type { ChunkErrorPhase, ChunkMigration, ChunkMigrationResult } from "./types.js";
+import type { ErrorReply } from "./protocol.js";
 
 export type ChunkRetryClass = "reread" | "rerun" | "backoff" | "unknown_outcome" | "fatal";
 
@@ -23,6 +24,43 @@ export function parseErrorFields(message: string): { keys: Record<string, string
     remaining = remaining.slice(match[0].length);
   }
   return { keys: Object.fromEntries(entries), message: remaining };
+}
+
+const CLOSING_REPLIES = new Map<string, readonly string[]>([
+  ["hello_required", ["PROTOCOL"]],
+  ["auth_without_hello", ["PROTOCOL"]],
+  ["hello_parameter_limit", ["PROTOCOL"]],
+  ["hello_timeout", ["PROTOCOL"]],
+  ["handshake_limit", ["BUSY"]],
+  ["auth_ban", ["RATE_LIMITED"]],
+  ["user_dropped", ["AUTH_REQUIRED"]],
+  ["request_line_limit", ["PROTOCOL"]],
+  ["request_line_budget", ["BUSY"]],
+  ["input_budget", ["BUSY"]],
+  ["aggregate_input_limit", ["PROTOCOL"]],
+  ["statement_parameter_limit", ["INVALID_ARGUMENT"]],
+  ["parameter_frame_limit", ["PROTOCOL"]],
+  ["parameter_framing", ["PROTOCOL"]],
+  ["parameter_timeout", ["PROTOCOL"]],
+  ["closing_reply_budget", ["BUSY"]],
+  ["connection_killed", ["CANCELLED"]],
+  ["backup_stream_pipeline", ["INVALID_ARGUMENT"]],
+  ["watch_protocol", ["PROTOCOL"]],
+  ["watch_access_lost", ["NO_TABLE", "PERMISSION_DENIED"]],
+  ["watch_table_dropped", ["NO_TABLE"]],
+  ["watch_feed_failed", ["INTERNAL"]],
+  ["slot_watch_failed", ["INTERNAL", "NO_TABLE", "OUT_OF_RANGE", "OUTCOME_UNKNOWN", "SLOT_LOST"]],
+  ["ack_timeout", ["TIMEOUT"]],
+  ["slot_takeover", ["KILLED"]],
+]);
+
+export function closesConnection(reply: ErrorReply, command: string, reason: string | undefined): boolean {
+  if (reason === "auth_failure_limit") return true; // The code is that of the failed login.
+  if (reason !== undefined && CLOSING_REPLIES.get(reason)?.includes(reply.code)) return true;
+  // Servers predating the dedicated reasons use the generic code as a reason.
+  if (reason !== undefined && reason !== reply.code.toLowerCase()) return false;
+  return reply.code === "BAD_REQUEST" || reply.code === "KILLED" ||
+    (reply.code === "PROTOCOL" && command !== "HELLO");
 }
 
 export interface ChunkErrorOptions {
@@ -68,6 +106,10 @@ export class ChunkConnectionError extends ChunkError {}
 export class ChunkTimeoutError extends ChunkError {}
 
 export class ChunkProtocolError extends ChunkError {}
+
+export function isTransportError(error: unknown): error is ChunkConnectionError | ChunkTimeoutError | ChunkTlsError {
+  return error instanceof ChunkConnectionError || error instanceof ChunkTimeoutError || error instanceof ChunkTlsError;
+}
 
 /** A migration stopped at this step; earlier results remain applied. */
 export class ChunkMigrationError extends ChunkError {
@@ -172,19 +214,25 @@ export class ChunkUnknownColumnTypeError extends ChunkProtocolError {}
  */
 export class ChunkAuthError extends ChunkServerError {}
 
+const LEGACY_GRANT = "(?:READ|WRITE|ADMIN|MONITOR|BACKUP|REPLICATION|MANAGES USERS)";
+const LEGACY_PERMISSION = new RegExp(`^(${LEGACY_GRANT}(?: or ${LEGACY_GRANT})*)(?: on (\\*|[a-z_][a-z0-9_]*\\*?))?(?:; .*)?$`);
+
 /** `PERMISSION_DENIED`: the user lacks the right the statement needs; nothing changed. */
 export class ChunkPermissionError extends ChunkServerError {
-  /** The rights of which any one would do, as the server names them: `["WRITE"]`, `["MANAGES USERS"]` or `["MONITOR", "ADMIN"]`. */
+  /** The server's grant alternatives, or a single expression for a combined requirement. */
   readonly rights: string[];
-  /** The table, prefix or `"*"` the right is needed on; undefined for MANAGES USERS. */
+  /** The table, prefix or `"*"` the right is needed on, if scoped. */
   readonly rightsOn?: string;
 
   constructor(serverCode: string, serverMessage: string, options: Omit<ChunkErrorOptions, "code">) {
     super(serverCode, serverMessage, options);
-    const [needed] = this.detail.split("; ");
-    const [rights, on] = needed.split(" on ");
-    this.rights = rights === "" ? [] : rights.split(" or ");
-    this.rightsOn = on;
+    // Older servers provided only a diagnostic. Recognize their simple grant forms.
+    const legacy = this.keys.right === undefined || this.keys.table === undefined
+      ? LEGACY_PERMISSION.exec(this.detail)
+      : null;
+    const right = this.keys.right ?? legacy?.[1];
+    this.rights = !right ? [] : right.includes(" and ") ? [right] : right.split(" or ");
+    this.rightsOn = (this.keys.table ?? legacy?.[2]) || undefined;
   }
 }
 

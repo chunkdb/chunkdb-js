@@ -47,6 +47,6 @@ Inside the callback, use `tx`; calls on the originating client are refused.
 | Disconnect | The attempt rolls back unless commit already reached the server. | Check application state before repeating a possibly committed write. |
 
 `retries` allows 5 additional attempts by default.
-`{ readOnly: true }` sends `BEGIN READ ONLY`: the transaction reads one snapshot without a read set, so it cannot conflict, and the server refuses its writes.
+`{ readOnly: true }` sends `BEGIN READ ONLY`. The transaction reads one snapshot without a read set, and the server refuses writes. Duration, history pressure or table changes can still cause `CONFLICT`. The helper reruns the callback within the configured retry limit.
 A failure after sending `COMMIT` reports an unknown outcome: the error's `retryClass` is `"unknown_outcome"`.
 See [server transactions](https://github.com/chunkdb/chunkdb/blob/main/docs/TRANSACTIONS.md) for server limits and conflict reasons.

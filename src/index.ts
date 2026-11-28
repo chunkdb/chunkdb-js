@@ -105,6 +105,7 @@ export type {
   ChunkClientOptions,
   ChunkColumn,
   ChunkChangeEvent,
+  ChunkWatchMessage,
   ChunkProgressEvent,
   ChunkChunksEvent,
   ChunkCatalogEvent,
