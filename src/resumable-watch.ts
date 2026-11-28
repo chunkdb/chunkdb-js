@@ -1,0 +1,208 @@
+import { setTimeout as delay } from "node:timers/promises";
+import type { ChunkClient } from "./client.js";
+import { ChunkBusyError, ChunkConnectionError, ChunkInvalidArgumentError, ChunkSlotBusyError, ChunkStatementTimeoutError, ChunkTimeoutError, ChunkTlsError } from "./errors.js";
+import type { ChunkPosition, ChunkResumableWatchOptions, ChunkWatchAreas, ChunkWatchEvent, ChunkWatchOptions } from "./types.js";
+import { requestError } from "./values.js";
+import { ChunkWatch, copyWatchAreas, kWatchAck, kWatchArea, kWatchProjection } from "./watch.js";
+
+interface ReconnectPolicy { attempts: number; initialMs: number; maxMs: number }
+
+function reconnectPolicy(options: ChunkResumableWatchOptions): ReconnectPolicy {
+  const attempts = options.maxReconnectAttempts ?? 8;
+  const initialMs = options.initialReconnectDelayMs ?? 50;
+  const maxMs = options.maxReconnectDelayMs ?? 2000;
+  if (!Number.isSafeInteger(attempts) || attempts < 0 || !Number.isSafeInteger(initialMs) || initialMs < 1 ||
+    !Number.isSafeInteger(maxMs) || maxMs < initialMs || maxMs > 0x7fff_ffff) {
+    throw requestError("WATCH reconnect needs a nonnegative attempt limit and positive ordered delays in milliseconds", "WATCH");
+  }
+  return { attempts, initialMs, maxMs };
+}
+
+function connectionLost(error: unknown): boolean {
+  return error instanceof ChunkConnectionError || error instanceof ChunkTimeoutError ||
+    error instanceof ChunkStatementTimeoutError && error.reason === "ack_timeout" ||
+    error instanceof ChunkTlsError && error.code !== undefined &&
+      ["ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT", "ENETUNREACH", "EHOSTUNREACH", "ERR_SSL_UNEXPECTED_EOF_WHILE_READING"].includes(error.code);
+}
+
+function done(): IteratorResult<ChunkWatchEvent> { return { done: true, value: undefined }; }
+
+/** A dedicated watch that reconnects as the application reads it. */
+export class ChunkResumableWatch implements AsyncIterableIterator<ChunkWatchEvent> {
+  readonly start: ChunkPosition;
+  private readonly stop = new AbortController();
+  private nextTurn: Promise<void> = Promise.resolve();
+  private closePromise: Promise<void> | null = null;
+  private failure?: { error: unknown };
+  private current: ChunkWatch | null;
+  private position: ChunkPosition;
+  private areas: ChunkWatchAreas;
+  private pendingCut: ChunkPosition | null = null;
+  private projection: ReturnType<ChunkWatch[typeof kWatchProjection]>;
+  private applied: ChunkPosition | null = null;
+  private sentAck: bigint;
+
+  private constructor(
+    private readonly createClient: () => ChunkClient,
+    private readonly table: string,
+    private readonly options: ChunkWatchOptions,
+    private readonly policy: ReconnectPolicy,
+    initial: ChunkWatch,
+  ) {
+    this.start = { ...initial.start };
+    this.position = { ...initial.start };
+    this.current = initial;
+    this.areas = copyWatchAreas(options);
+    this.sentAck = initial.start.revision;
+  }
+
+  /** @internal */
+  static async open(createClient: () => ChunkClient, table: string, options: ChunkResumableWatchOptions): Promise<ChunkResumableWatch> {
+    const policy = reconnectPolicy(options);
+    const captured = { ...options, ...copyWatchAreas(options), columns: options.columns?.slice(),
+      after: options.after === undefined ? undefined : { ...options.after } };
+    const initial = await ChunkWatch.open(createClient, table, captured);
+    return new ChunkResumableWatch(createClient, table, captured, policy, initial);
+  }
+
+  [Symbol.asyncIterator](): AsyncIterableIterator<ChunkWatchEvent> { return this; }
+
+  next(): Promise<IteratorResult<ChunkWatchEvent>> {
+    const next = this.nextTurn.then(() => this.readNext());
+    this.nextTurn = next.then(() => {}, () => {});
+    return next;
+  }
+
+  async return(): Promise<IteratorResult<ChunkWatchEvent>> {
+    await this.close();
+    return done();
+  }
+
+  /** Marks a slot position as applied and sends ACK. Completion means a socket write. */
+  ack(position: ChunkPosition): Promise<void> {
+    const watch = this.current;
+    if (watch === null || this.stop.signal.aborted) return Promise.reject(this.unavailable("ACK"));
+    if (position.epoch !== watch.start.epoch || position.revision < this.sentAck) {
+      return Promise.reject(requestError("ACK needs a position in the current slot epoch at or above its last ACK", "ACK"));
+    }
+    return watch[kWatchAck](position.revision, () => {
+      this.sentAck = position.revision;
+      if (this.applied?.epoch !== position.epoch || this.applied.revision < position.revision) this.applied = { ...position };
+    });
+  }
+
+  /** Replaces the areas and returns the cut. Keep reading while the command drains earlier pushes. */
+  replaceAreas(areas: ChunkWatchAreas): Promise<ChunkPosition> {
+    const watch = this.current;
+    if (watch === null || this.stop.signal.aborted) return Promise.reject(this.unavailable("WATCH AREA"));
+    const captured = copyWatchAreas(areas);
+    return watch[kWatchArea](captured, (position) => {
+      const cut = { ...position };
+      this.areas = captured;
+      this.pendingCut = cut;
+      return () => {
+        this.position = cut;
+        if (this.pendingCut === cut) this.pendingCut = null;
+      };
+    });
+  }
+
+  close(): Promise<void> {
+    if (this.closePromise !== null) return this.closePromise;
+    this.stop.abort();
+    const stream = this.current;
+    this.closePromise = (async () => {
+      try { await stream?.close(); }
+      finally { await this.nextTurn; }
+    })();
+    return this.closePromise;
+  }
+
+  private unavailable(command: string): ChunkConnectionError {
+    return new ChunkConnectionError("watch connection is not available", { phase: "request", command });
+  }
+
+  private async readNext(): Promise<IteratorResult<ChunkWatchEvent>> {
+    const signal = this.stop.signal;
+    if (signal.aborted) return done();
+    if (this.failure !== undefined) throw this.failure.error;
+    let attempts = 0, wait = this.policy.initialMs;
+    let loss: unknown;
+    while (!signal.aborted) {
+      const cut = this.pendingCut;
+      try {
+        if (this.current === null) {
+          if (attempts === this.policy.attempts) break;
+          await delay(wait, undefined, { signal });
+          attempts += 1;
+          wait = Math.min(wait * 2, this.policy.maxMs);
+          const options = this.options.slot === undefined
+            ? { ...this.options, ...this.areas, after: cut ?? this.position }
+            : { slot: this.options.slot, ackTimeoutMs: this.options.ackTimeoutMs };
+          const watch = await ChunkWatch.open(this.createClient, this.table, options, { signal, projection: this.projection });
+          if (signal.aborted) { await watch.close(); return done(); }
+          this.current = watch;
+          this.sentAck = watch.start.revision;
+          if (cut !== null) {
+            // A confirmed replacement can outlive unread old-area pushes.
+            // The new filter cannot replay those pushes, so request a rebuild.
+            const gap = this.position.epoch !== cut.epoch || this.position.revision < cut.revision;
+            this.position = cut;
+            this.pendingCut = null;
+            if (gap) return { done: false, value: { kind: "resync", position: { ...cut } } };
+          }
+        }
+        const watch = this.current;
+        const result = await watch.next();
+        if (signal.aborted || result.done) return done();
+        const event = result.value;
+        if (this.options.slot !== undefined) {
+          const output = await this.slotEvent(watch, event);
+          if (signal.aborted) return done();
+          if (output === null) continue;
+          return { done: false, value: output };
+        }
+        if (event.kind === "change" || event.kind === "chunks" || event.kind === "progress" || event.kind === "resync") {
+          this.position = { ...event.position };
+        }
+        return result;
+      } catch (error) {
+        if (signal.aborted) return done();
+        const watch = this.current;
+        if (error instanceof ChunkInvalidArgumentError && error.command === "ACK") throw error;
+        if (!connectionLost(error) && !(watch === null && (error instanceof ChunkSlotBusyError || error instanceof ChunkBusyError))) {
+          this.failure = { error };
+          throw error;
+        }
+        loss = error;
+        if (watch !== null) {
+          this.projection = this.options.slot === undefined ? watch[kWatchProjection]() : undefined;
+          this.current = null;
+          await watch.close();
+        }
+      }
+    }
+    if (signal.aborted) return done();
+    this.failure = { error: loss };
+    throw loss;
+  }
+
+  private async slotEvent(watch: ChunkWatch, event: ChunkWatchEvent): Promise<ChunkWatchEvent | null> {
+    if (event.kind === "resync") this.applied = null;
+    if (event.kind !== "change" && event.kind !== "chunks" && event.kind !== "progress") return event;
+    const applied = this.applied?.epoch === event.position.epoch ? this.applied.revision : watch.start.revision;
+    const covered = applied > watch.start.revision ? applied : watch.start.revision;
+    const eligible = event.position.revision < covered ? event.position.revision : covered;
+    if (eligible > this.sentAck) {
+      // The application already requested this ACK. Retry it only once the
+      // replacement connection has delivered a position that permits it.
+      await watch[kWatchAck](eligible, () => { this.sentAck = eligible; });
+    }
+    if (event.kind === "progress") return event;
+    if (event.position.revision <= covered) return null;
+    if (event.kind === "chunks" && covered > watch.start.revision) {
+      return { ...event, chunks: event.chunks.filter((chunk) => chunk.version > covered) };
+    }
+    return event;
+  }
+}

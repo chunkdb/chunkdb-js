@@ -24,6 +24,12 @@ Producer versions must fit uint64; malformed producer replies raise `ChunkProtoc
 
 Compare chunk versions only within the same table epoch; revisions can have gaps.
 
+## Watch controls
+
+`replaceAreas` sends `WATCH AREA` on an ordinary watch when HELLO advertises `watch_area_replace`. The position map arrives after old-filter pushes. The client tracks that cut in delivery order before it advances an ordinary watch's resume position. [Replace watched areas](CHANGE_FEED.md#replace-watched-areas)
+
+Slot WATCH reconnects omit `AFTER` and use the slot's server position. ACK has no success frame. The resumable iterator uses the application's ACK calls to remember applied revisions during reattachment. [Durable slots](SLOTS.md#acknowledgments)
+
 ## Parameters
 
 Parameter frames follow numeric index order, independent of where their references occur in the statement.

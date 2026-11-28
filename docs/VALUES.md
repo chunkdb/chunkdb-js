@@ -32,6 +32,28 @@ console.log(await client.getBlock(10, 4));
 null
 ```
 
+## Typed rows
+
+Call `client.rowMapper(table, description)` or `pool.rowMapper(...)` to check a TypeScript description against `DESCRIBE`. List all block columns and chunk columns, using canonical CQL type names. A string type such as `"u16"` describes a non-nullable column. Use `{ type: "u16", nullable: true }` for a nullable column.
+
+```ts docs-check
+await client.setBlock(0, 0, { id: 7, light: 9 });
+const rows = await client.rowMapper("world_js", { dims: 2, columns: { id: "u16", light: "u4" } });
+const block = await rows.getBlock([0, 0], ["light"]);
+const mappedChunk = rows.decodeChunk(await client.getChunkRaw(0, 0));
+console.log(block?.light, mappedChunk?.row(0));
+```
+
+```output
+9 { id: 7, light: 9 }
+```
+
+Use `[x, y, z]` with a three-axis mapper. `getBlock` checks the schema version returned with the row. `mapBlock(row, columns?)` checks an already decoded row, such as a watch event's `after`, against the named projection and value types. Absent rows return `null`.
+
+`decodeChunk` takes the raw bytes returned by a chunk or area read. For a projected read pass the same `columns` in the same order. For a downsampled area page pass its `scale` and `reduction` as well. The result has a typed `metadata` object with every chunk column and a `row(index)` method that creates an object for a present block or sample. Indexes start at zero and x varies fastest, followed by y and z. The dimensions of a SCALE form count samples.
+
+Bind a new mapper after a schema or table-lifetime change. Raw forms carry their schema version. Use forms and decoded rows from the table described by the mapper.
+
 ## Chunks and conditional writes
 
 A chunk version identifies committed state and orders writes within the same table epoch.

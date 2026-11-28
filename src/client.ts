@@ -42,13 +42,15 @@ import {
 import { tlsChannelBinding, type ScramChannelBinding } from "./channel-binding.js";
 import { chunkFormLimit, decodeChunkForm, encodeChunkForm } from "./chunk-form.js";
 import { connectionId, controlAcknowledgment, parseConnections } from "./connection-controls.js";
-import { AreaDecodeLimitError, checkAreaDecodedCells, decodeSectionedChunk, encodeSectionedChunk, type FormScale } from "./sectioned-chunk.js";
+import { AreaDecodeLimitError, checkAreaDecodedCells, checkScale, decodeSectionedChunk, encodeSectionedChunk } from "./sectioned-chunk.js";
 import { captureAreaPage, decodeAreaPage, rawAreaReplyOptions, type AreaPageRequest } from "./area-page.js";
 import { parseSectionedForm } from "./chunk-sections.js";
 import { decodeChunkScanPage } from "./chunk-scan.js";
 import { ChunkExpr, encodeArgs, whereClause } from "./conditions.js";
 import { encodeStatement, ReplyReader, type ChunkParameter, type ChunkReply, type ErrorReply, type PushReply, type ReplyLimits } from "./protocol.js";
-import { filterClause, ChunkWatch, kWatchAck, kWatchPause, kWatchStream } from "./watch.js";
+import { filterClause, ChunkWatch, kWatchAck, kWatchArea, kWatchPause, kWatchStream } from "./watch.js";
+import { ChunkResumableWatch } from "./resumable-watch.js";
+import { ChunkRowMapper, kRowLayout, type ChunkRowDescription } from "./row-mapper.js";
 import { parseSlots, slotName, slotOwner } from "./slots.js";
 import {
   aggregateFunctions,
@@ -131,7 +133,6 @@ import type {
   ChunkTableDefinition,
   ChunkAggregateOptions,
   ChunkAreaScaleOptions,
-  ChunkReduction,
   ChunkReturningOptions,
   ChunkWriteResult,
   ChunkTableOption,
@@ -143,6 +144,7 @@ import type {
   ChunkValue,
   ChunkWriteOptions,
   ChunkWatchOptions,
+  ChunkResumableWatchOptions,
   ParsedChunkUri,
 } from "./types.js";
 import {
@@ -684,6 +686,7 @@ export class ChunkClient {
   private info: ChunkServerInfo | null = null;
   private watchReceiver: ((reply: PushReply) => void) | null = null;
   private watchAckError: ((error: Error) => void) | null = null;
+  private watchAreaReply: ((reply: ChunkReply) => void) | null = null;
   private watchFailure: ((error: Error) => void) | null = null;
   private watchPaused = false;
   private watchStarted = false;
@@ -849,10 +852,26 @@ export class ChunkClient {
     return this.enqueue(async () => (await this.refreshLayout(this.tableOf({ table }))).schema);
   }
 
+  /** Checks a row description against DESCRIBE and binds it to the returned schema version. */
+  rowMapper<const S extends ChunkRowDescription>(table: string, description: S): Promise<ChunkRowMapper<S>> {
+    return ChunkRowMapper.open(this, table, description);
+  }
+
+  /** @internal */
+  [kRowLayout](table: string): Promise<TableLayout> {
+    return this.enqueue(() => this.refreshLayout(table));
+  }
+
   /** Changes on a dedicated connection with the same transport and login options. */
   watch(table: string, options: ChunkWatchOptions = {}): Promise<ChunkWatch> {
     if (this.disposed) return Promise.reject(new ChunkConnectionError("client is closed", { phase: "connect" }));
     return ChunkWatch.open(() => new ChunkClient({ ...this.options, uri: undefined, tls: this.options.secure }), table, options);
+  }
+
+  /** A dedicated watch that reattaches after connection loss. Close it separately. */
+  watchResumable(table: string, options: ChunkResumableWatchOptions = {}): Promise<ChunkResumableWatch> {
+    if (this.disposed) return Promise.reject(new ChunkConnectionError("client is closed", { phase: "connect" }));
+    return ChunkResumableWatch.open(() => new ChunkClient({ ...this.options, uri: undefined, tls: this.options.secure }), table, options);
   }
 
   /** @internal */
@@ -893,6 +912,18 @@ export class ChunkClient {
           } else finish();
         });
       });
+    }, true);
+  }
+
+  /** @internal Registers the cut in wire order, before further pushes are parsed. */
+  [kWatchArea](statement: string, receive: (reply: ChunkReply) => void): Promise<void> {
+    return this.enqueue(async () => {
+      this.watchAreaReply = receive;
+      try {
+        await this.run(statement, [], "WATCH AREA");
+      } finally {
+        this.watchAreaReply = null;
+      }
     }, true);
   }
 
@@ -2639,8 +2670,8 @@ export class ChunkClient {
         ? new ChunkConnectionError("connection closed before the request was written", { phase: "request", command })
         : transactionLost(command));
     }
-    if (this.watchStarted && command !== "UNWATCH") {
-      throw requestError("a WATCH connection only accepts UNWATCH and slot acknowledgments through ChunkWatch.ack()", command);
+    if (this.watchStarted && command !== "UNWATCH" && command !== "WATCH AREA") {
+      throw requestError("a WATCH connection only accepts UNWATCH, WATCH AREA and slot ACK", command);
     }
     if (tx !== undefined && command === "BEGIN") {
       tx.socket = socket;
@@ -2733,7 +2764,7 @@ export class ChunkClient {
   }
 
   private drainReplies(): void {
-    while (this.pendingQueue.length > 0 || !this.watchPaused) {
+    while (!this.watchPaused || (this.pendingQueue.length > 0 && this.watchAreaReply === null)) {
       let reply: ChunkReply | null;
       try {
         reply = this.reader.next(this.pendingQueue[0]?.replyLimits);
@@ -2776,6 +2807,21 @@ export class ChunkClient {
       const pending = this.pendingQueue.shift()!;
       this.pendingBytes -= pending.bytes;
       clearTimeout(pending.timer);
+      if (this.watchAreaReply !== null && pending.command === "WATCH AREA") {
+        try {
+          if (reply.type !== "error") this.watchAreaReply(reply);
+          else if (closesConnection(reply) || reply.code === "NO_TABLE" || reply.code === "INTERNAL") {
+            throw this.serverError(reply, "WATCH");
+          }
+        } catch (error) {
+          const socket = this.socket;
+          const failure = error instanceof Error ? error : new Error(String(error));
+          this.clearConnectionState(failure);
+          socket?.destroy();
+          pending.reject(failure);
+          return;
+        }
+      }
       const ok = reply.type === "simple" && reply.value === "OK";
       if (pending.command === "WATCH" && reply.type !== "error") this.watchStarted = true;
       if (pending.command === "UNWATCH" && ok) this.watchStarted = false;
@@ -2912,6 +2958,7 @@ export class ChunkClient {
     this.watchReceiver = null;
     this.watchFailure = null;
     this.watchAckError = null;
+    this.watchAreaReply = null;
     this.watchPaused = false;
     this.watchStarted = false;
     if (failed !== null && error !== undefined) this.disposed = true;
@@ -2967,13 +3014,6 @@ export async function connectUri(uri: string, overrides: Partial<ChunkClientOpti
     );
   }
   return await connect({ ...overrides, uri });
-}
-
-function checkScale(scale: number | undefined, reduction: ChunkReduction | undefined): FormScale {
-  if (scale === undefined || !Number.isSafeInteger(scale) || scale < 1 || scale > 0xffff_ffff || !["MAX", "MIN", "MODE", "FIRST", "ANY"].includes(reduction as string)) {
-    throw requestError("scale needs a positive integer and a reduction of MAX, MIN, MODE, FIRST or ANY", "GET AREA");
-  }
-  return { scale, reduction: reduction as ChunkReduction };
 }
 
 function parseWriteResult(layout: TableLayout, names: readonly string[] | undefined, reply: ChunkReply, command: string): ChunkWriteResult {
