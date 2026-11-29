@@ -83,9 +83,20 @@ Expiry closes the owning connection with TIMEOUT and `reason=ack_timeout`.
 
 ## Share a slot across consumers
 
-```ts
+```ts docs-check
 await client.createSlot("world_js", "workers", { partitions: 4 });
-const watch = await client.watchResumable("world_js", { slot: "workers", partitions: [0, 2] });
+const workerWatch = await client.watchResumable("world_js", { slot: "workers", partitions: [0, 2] });
+try {
+  const [slot] = await client.listSlots("world_js", "workers");
+  console.log("attached", slot.partitions?.filter(({ attached }) => attached).map(({ partition }) => partition).join(", "));
+} finally {
+  await workerWatch.close();
+  await client.dropSlot("world_js", "workers");
+}
+```
+
+```output
+attached 0, 2
 ```
 
 Create a slot with 1 through 256 partitions, then select a distinct set of zero-based partition numbers on each watch. Omitting the list holds every partition. Each watch sees only its partitions' chunks, and ACK advances all partitions it holds. A commit can reach several watches at the same revision with different chunks.

@@ -47,12 +47,30 @@ On servers advertising `messages`, change and CHUNKS events from a commit with `
 
 Pass `publish: { channel, payload }` to a block or chunk write, including writes inside a transaction. A transaction can publish one message at COMMIT. The payload is UTF-8 text or bytes, up to 16,384 bytes. The channel is 1 to 63 lowercase ASCII letters, digits, underscores or dots and starts with a letter or underscore. The server must have the `messages` table feature enabled.
 
-```ts
-await client.setBlock(1, 0, { light: 10 }, {
-  table: "world_js",
-  publish: { channel: "world.changed", payload: Buffer.from([1, 0]) },
-});
+```ts docs-check
+const messageWatch = await client.watch("world_js");
+try {
+  await client.setBlock(1, 0, { light: 10 }, {
+    table: "world_js",
+    publish: { channel: "world.changed", payload: Buffer.from([1, 0]) },
+  });
+  for await (const event of messageWatch) {
+    if (event.kind === "resync") throw new Error("rebuild state before continuing");
+    if (event.kind !== "change") continue;
+    const message = event.messages?.find(({ channel }) => channel === "world.changed");
+    if (message === undefined) continue;
+    console.log(message.channel, message.payload.toString("hex"));
+    break;
+  }
+} finally {
+  await messageWatch.close();
+}
 ```
+
+```output
+world.changed 0100
+```
+
 Resync events identify the position from which you must rebuild state, with nullable `parentEpoch` and `forkRevision` lineage.
 Unknown push kinds are fully decoded and ignored without consuming an ordinary reply or advancing ACK eligibility.
 Use `area` for inclusive chunk coordinates, `columns` for projection, `noBefore` to omit before rows, or `chunks` for raw forms.

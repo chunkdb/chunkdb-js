@@ -35,12 +35,18 @@ After a lost reply, check the destination before deciding whether the copy succe
 
 `checkTable(table, selector?)` checks the images and WAL files of a serving table. It requires ADMIN on the table or MONITOR. Omit the selector to check every chunk with files, or pass a chunk tuple, box or radius in chunk coordinates.
 
-```ts
+```ts docs-check
+await client.setBlock(0, 0, { id: 7 }, { table: "world_js" });
+await client.flushWal();
 const { chunks, damaged } = await client.checkTable("world_js", { chunk: [0, 0] });
-console.log(chunks, damaged);
+console.log("checked", chunks.toString(), "damaged", damaged.length);
 ```
 
-Each damaged entry includes exact bigint `chunk` coordinates, the file, diagnostic `code` and `detail`. Use `backup("world_snapshot", { skipDamaged: true })` to make a copy with the damaged chunks omitted. The backup reports those chunks in `skipped` with their table names. Restoring that backup leaves those chunks absent.
+```output
+checked 1 damaged 0
+```
+
+Each damaged entry includes exact bigint `chunk` coordinates, the file, diagnostic `code` and `detail`. Use `backup("world_salvage", { skipDamaged: true })` to make a copy with the damaged chunks omitted. The backup reports those chunks in `skipped` with their table names. Restoring that backup leaves those chunks absent.
 
 ## Monitor WAL archiving
 
