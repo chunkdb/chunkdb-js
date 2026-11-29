@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { helloProbeFailure, resolveServerBinary, startServer, workspaceServerBinary } from "./helpers";
+import { helloProbeFailure, readyServerPort, resolveServerBinary, startServer, workspaceServerBinary } from "./helpers";
 
 // Resolution without CHUNKDB_SERVER_BIN / CHUNKDB_SERVER_BIN_TLS, which win
 // when set.
@@ -53,6 +53,19 @@ test("the compatibility probe accepts only a HELLO 3 map or a SCRAM login", () =
   assert.match(helloProbeFailure("-ERR AUTH_REQUIRED use HELLO 3 USER") ?? "", /does not speak protocol 3/);
   assert.match(helloProbeFailure("-ERR PROTOCOL expected HELLO 2") ?? "", /does not speak protocol 3/);
   assert.match(helloProbeFailure("$120") ?? "", /does not speak protocol 3/);
+});
+
+test("test server readiness identifies the bound port and its transport", () => {
+  const prefix = "2026-11-29T01:02:03.456Z INFO server pid=42";
+  const plain = `${prefix} ready to accept connections protocol=tcp host=127.0.0.1 port=42317 tls=off workers=2`;
+  const tls = `${prefix} ready to accept connections protocol=tls host=127.0.0.1 port=43129 tls=on workers=2`;
+  assert.equal(readyServerPort(`${prefix} starting server port=0`, true), undefined);
+  assert.equal(readyServerPort(plain, false), 42317);
+  assert.equal(readyServerPort(tls, true), 43129);
+  assert.throws(() => readyServerPort(plain, true), /expected tls/);
+  for (const port of ["0", "65536", "43129x"]) {
+    assert.throws(() => readyServerPort(tls.replace("port=43129", `port=${port}`), true), /invalid port/);
+  }
 });
 
 test("test server spawn errors reject with the binary and original cause", async () => {
