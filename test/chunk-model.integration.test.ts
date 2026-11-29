@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { ChunkVersionMismatchError, ChunkProtocolError, connectPool, connectUri, emptyChunk } from "../src/index";
-import { startServer } from "./helpers";
+import { startServer } from "./server-harness";
 
 for (const tls of [false, true]) {
   test(`chunk model: ${tls ? "TLS" : "plain"} metadata, partial writes, transactions and tombstone scans`, { timeout: 25000 }, async () => {

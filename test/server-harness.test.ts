@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { helloProbeFailure, readyServerPort, resolveServerBinary, startServer, workspaceServerBinary } from "./helpers";
+import { helloProbeFailure, readyServerPort, resolveServerBinary, startServer, workspaceServerBinary } from "./server-harness";
 
 // Resolution without CHUNKDB_SERVER_BIN / CHUNKDB_SERVER_BIN_TLS, which win
 // when set.

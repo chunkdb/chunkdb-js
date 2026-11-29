@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { connectPool } from "../src/index";
-import { startServer } from "./helpers";
+import { startServer } from "./server-harness";
 
 test("ChunkPool runs concurrent typed operations against chunkdb_server", async () => {
   const server = await startServer();

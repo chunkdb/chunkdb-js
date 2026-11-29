@@ -1,6 +1,6 @@
 // Builds the chunkdb server used by the integration tests into
 // <chunkdbRepoRoot>/build-js-tests, resolving the chunkdb repo the same way
-// test/helpers.ts does (CHUNKDB_REPO_ROOT, else ../chunkdb relative to this
+// test/server-harness.ts does (CHUNKDB_REPO_ROOT, else ../chunkdb relative to this
 // package). Using one resolution path keeps `npm run test:server` and the
 // test harness pointed at the same tree, on a plain checkout and in the
 // release workflow (which checks chunkdb out inside the package as ./chunkdb).
@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-// An explicitly given server binary (test/helpers.ts) needs no build.
+// An explicitly given server binary (test/server-harness.ts) needs no build.
 if (process.env.CHUNKDB_SERVER_BIN && process.env.CHUNKDB_SERVER_BIN_TLS) {
   console.log("CHUNKDB_SERVER_BIN and CHUNKDB_SERVER_BIN_TLS are set; not building a test server");
   process.exit(0);

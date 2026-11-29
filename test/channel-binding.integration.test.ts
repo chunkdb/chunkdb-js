@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import tls from "node:tls";
 
 import { ChunkAuthError, ChunkClient, ChunkConnectionError, ChunkTlsError, connect, type ChunkClientOptions } from "../src/index";
-import { startServer, type StartedServer } from "./helpers";
+import { startServer, type StartedServer } from "./server-harness";
 import { testTlsPem, type TestCertificateKind } from "./tls-cert";
 
 type Version = "TLSv1.3" | "TLSv1.2";

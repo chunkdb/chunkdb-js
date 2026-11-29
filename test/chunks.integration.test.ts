@@ -10,7 +10,7 @@ import {
   type ChunkClient,
   type ChunkCoord,
 } from "../src/index";
-import { startServer } from "./helpers";
+import { startServer } from "./server-harness";
 
 async function createWorld(client: ChunkClient, name = "world"): Promise<void> {
   await client.createTable(name, {

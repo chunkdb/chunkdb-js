@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { ChunkConflictError, ChunkConnectionError, ChunkServerError, connectPool, connectUri, type ChunkClient } from "../src/index";
-import { startServer, type StartedServer } from "./helpers";
+import { startServer, type StartedServer } from "./server-harness";
 
 async function withWorld(fn: (server: StartedServer, client: ChunkClient, other: ChunkClient) => Promise<void>): Promise<void> {
   const server = await startServer();

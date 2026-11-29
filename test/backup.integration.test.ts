@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { ChunkServerError, connectUri, type ChunkClient, type ChunkReply } from "../src/index";
-import { startServer, type StartedServer } from "./helpers";
+import { startServer, type StartedServer } from "./server-harness";
 
 function fields(reply: ChunkReply): Map<string, ChunkReply> {
   assert.equal(reply.type, "map");

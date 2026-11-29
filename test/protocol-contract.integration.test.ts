@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { ChunkConnectionError, ChunkKilledError, ChunkProtocolError, ChunkSlotBusyError, connectUri, type ChunkWatch, type ChunkWatchEvent } from "../src/index";
-import { startServer } from "./helpers";
+import { startServer } from "./server-harness";
 
 async function eventOf(watch: ChunkWatch, kind: ChunkWatchEvent["kind"]): Promise<ChunkWatchEvent> {
   while (true) {

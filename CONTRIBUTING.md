@@ -27,18 +27,19 @@ To use an existing server build instead, set both `CHUNKDB_SERVER_BIN` and `CHUN
 Both may point to one TLS-enabled executable.
 Prebuilt server binaries do not require a source checkout or `CHUNKDB_REPO_ROOT`.
 Keep `README.md` focused on package users; put contributor and release instructions in their dedicated documents.
+
 ## Check documentation examples
 
 Run `npm run build` and `npm run test:integration` to check the examples alongside the existing integration tests.
-The runner needs the current server, as resolved by `test/helpers.ts`.
+The runner needs the current server, as resolved by `test/server-harness.ts`.
 You can supply `CHUNKDB_REPO_ROOT`, `CHUNKDB_SERVER_BIN` and `CHUNKDB_SERVER_BIN_TLS` explicitly.
 
 Mark executable TypeScript blocks in `README.md` and `docs/*.md` with `ts docs-check`.
 Follow each block with an `output` fence containing its exact standard output.
 Every TypeScript block in these pages must be marked, and every marked block must have output.
 
-README and connections blocks run as complete programs against fresh servers; each README block runs on its own, twice, on one server.
-`examples/world.ts` must equal the README's World in five minutes program.
+The README quick start and connections example run as complete programs against fresh servers. The quick start runs twice on its server.
+The world integration test runs `examples/world.ts` twice and compares its output with the change feed guide.
 Guide blocks run in page order inside a connected client's `try` block.
 The runner creates the README's `world_js` table and imports the helpers named by the guides.
 It supplies an authenticated URI with `/world_js` as its path.

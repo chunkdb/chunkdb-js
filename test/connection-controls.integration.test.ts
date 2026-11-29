@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { ChunkCancelledError, ChunkRateLimitedError, ChunkServerError, ChunkStatementTimeoutError, ChunkTimeoutError, connectUri, emptyChunk } from "../src/index";
-import { startServer } from "./helpers";
+import { startServer } from "./server-harness";
 
 for(const tls of [false,true]) {
  test(`connection controls: ${tls?"TLS":"plain"} listing, idle cancellation and self-kill`,{timeout:20000},async()=>{

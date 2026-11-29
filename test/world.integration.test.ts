@@ -4,17 +4,15 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import fs from "node:fs";
 import path from "node:path";
-import { repoRoot, startServer } from "./helpers";
+import { repoRoot, startServer } from "./server-harness";
 
 const run = promisify(execFile);
 const root = repoRoot();
-// The README's "World in five minutes" program and its output.
-const section = /^## World in five minutes\n[\s\S]*?^```ts docs-check\n([\s\S]*?)^```\n\s*^```output\n([\s\S]*?)^```/m
-  .exec(fs.readFileSync(path.join(root, "README.md"), "utf8"));
+const guide = fs.readFileSync(path.join(root, "docs/CHANGE_FEED.md"), "utf8");
+const output = /^## Fill an area and watch a change\n[\s\S]*?^```output\n([\s\S]*?)^```/m.exec(guide)?.[1];
 
-test("world example is the README program and prints its output on every run", { timeout: 20000 }, async () => {
-  assert.ok(section, "README.md: missing the World in five minutes program and output");
-  assert.equal(fs.readFileSync(path.join(root, "examples/world.ts"), "utf8"), section[1], "examples/world.ts differs from README.md");
+test("world example prints the change feed guide's output on every run", { timeout: 20000 }, async () => {
+  assert.ok(output, "docs/CHANGE_FEED.md: missing the world example's output");
   const server = await startServer();
   try {
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -23,7 +21,7 @@ test("world example is the README program and prints its output on every run", {
         cwd: root, env: { ...process.env, CHUNKDB_URI: `${server.uri}world_js` }, timeout: 8000,
       });
       assert.equal(stderr, "");
-      assert.equal(stdout, section[2], `run ${attempt + 1}`);
+      assert.equal(stdout, output, `run ${attempt + 1}`);
     }
   } finally { await server.stop(); }
 });
