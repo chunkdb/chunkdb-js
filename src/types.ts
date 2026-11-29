@@ -72,6 +72,14 @@ export interface ChunkPoolOptions extends ChunkClientOptions {
   acquireTimeoutMs?: number;
 }
 
+/** Progress of the active statement. */
+export interface ChunkConnectionProgress {
+  filesDone: bigint;
+  filesTotal: bigint;
+  bytesDone: bigint;
+  bytesTotal: bigint;
+}
+
 /** One live connection visible to the requesting user. */
 export interface ChunkConnectionInfo {
   id: bigint;
@@ -79,6 +87,8 @@ export interface ChunkConnectionInfo {
   peer: string;
   state: string;
   statement: string | null;
+  /** Null while idle or when the statement has no progress counters. */
+  progress?: ChunkConnectionProgress | null;
 }
 
 /** The server's `HELLO 3` reply. */
@@ -113,13 +123,13 @@ export interface ChunkServerInfo {
 /** READ, WRITE and ADMIN are table rights; MONITOR, BACKUP and REPLICATION are server rights, granted on `"*"` only. */
 export type ChunkRight = "READ" | "WRITE" | "ADMIN" | "MONITOR" | "BACKUP" | "REPLICATION";
 
-/** One named schema or permissions statement, applied once by the server. */
+/** A named migration unit, applied once by the server. */
 export interface ChunkMigration {
   name: string;
   statement: string;
 }
 
-/** The outcome of one successfully acknowledged migration step. */
+/** The outcome of one successfully acknowledged migration unit. */
 export interface ChunkMigrationResult {
   name: string;
   status: "applied" | "skipped";
@@ -180,8 +190,15 @@ export interface ChunkBlockMetadata {
 }
 export interface ChunkAreaMetadata<T> { schemaVersion: bigint; entries: T[] }
 export interface ChunkFeatureStatus { enabled: string[]; compat: bigint; roCompat: bigint; incompat: bigint }
-/** A table in SHOW STATUS; `state` is "ok" or "fenced" with the fence `reason`, absent on servers that do not report them. */
-export interface ChunkTableStatus extends ChunkFeatureStatus { name: string; state?: "ok" | "fenced"; reason?: string | null }
+/** A table in SHOW STATUS; fenced and frozen tables have a reason. */
+export interface ChunkTableStatus extends ChunkFeatureStatus { name: string; state?: "ok" | "fenced" | "frozen"; reason?: string | null }
+export interface ChunkArchiveStatus {
+  mode: "dir" | "command";
+  lastSealMs: bigint;
+  error: string | null;
+  stagedBytes: bigint;
+  tables: Array<{ name: string; revision: bigint }>;
+}
 export interface ChunkStatus {
   directory: ChunkFeatureStatus;
   tables: ChunkTableStatus[];
@@ -192,6 +209,8 @@ export interface ChunkStatus {
   readOnly?: boolean;
   /** Fenced tables whose features cannot be read. */
   fenced?: Array<{ name: string; reason: string }>;
+  /** Present while continuous WAL archiving is enabled. */
+  archive?: ChunkArchiveStatus;
 }
 
 export interface ChunkPosition {
@@ -199,19 +218,24 @@ export interface ChunkPosition {
   revision: bigint;
 }
 
+export interface ChunkWatchPositionOptions {
+  after?: ChunkPosition;
+}
+
 /** An absolute block coordinate, or an exact chunk/offset address beyond int64. */
 export type ChunkWatchCoordinate = bigint | { chunk: bigint; offset: number };
 
-export interface ChunkWatchOptions {
+export interface ChunkWatchOptions extends ChunkWatchPositionOptions {
   /** Durable slot name; created separately with createSlot. */
   slot?: string;
+  /** Slot partitions to hold, numbered 0 through 255. Omit to hold every partition. */
+  partitions?: readonly number[];
   /** Inclusive chunk coordinates. */
   area?: { cx0: number; cy0: number; cx1: number; cy1: number };
   area3D?: ChunkBox3D;
   /** Several inclusive areas (`AREA ..., AREA ...`, at most 64) without a slot; a chunk inside any of them is kept. */
   areas?: ReadonlyArray<{ cx0: number; cy0: number; cx1: number; cy1: number }>;
   areas3D?: readonly ChunkBox3D[];
-  after?: ChunkPosition;
   /** Block columns in the requested order; chunk metadata remains complete. */
   columns?: readonly string[];
   noBefore?: boolean;
@@ -233,15 +257,24 @@ export interface ChunkResumableWatchOptions extends ChunkWatchOptions {
 }
 
 /** Filters persisted when a durable slot is created. */
-export interface ChunkSlotOptions {
-  area?: ChunkWatchOptions["area"];
-  area3D?: ChunkBox3D;
+export interface ChunkSlotOptions extends ChunkWatchAreas {
   columns?: readonly string[];
   noBefore?: boolean;
   chunks?: boolean;
   ifNotExists?: boolean;
   /** `OWNER`: the user the slot belongs to; the server defaults it to the user running CREATE SLOT. */
   owner?: string;
+  /** Number of partitions, from 1 through 256. Defaults to one. */
+  partitions?: number;
+}
+
+/** A slot partition's written acknowledgment and active holder. */
+export interface ChunkSlotPartition {
+  partition: number;
+  acked: bigint;
+  attached: boolean;
+  peer: string | null;
+  lastAckMs: bigint | null;
 }
 
 /** A durable slot's written acknowledgement, retained history and filter identity. */
@@ -274,6 +307,8 @@ export interface ChunkSlot {
   peer?: string | null;
   /** Milliseconds since the active watch's last accepted ACK, or null before any ACK or with no watch. */
   lastAckMs?: bigint | null;
+  /** Includes partition 0 on unpartitioned slots. Absent on older servers. */
+  partitions?: ChunkSlotPartition[];
 }
 
 /** An application message published with a commit. */
@@ -308,6 +343,13 @@ export interface ChunkSchemaEvent {
   columns: ChunkColumn[];
   dims?: number;
   chunkColumns?: ChunkColumn[];
+  /** Present on a replication watch. */
+  checks?: Array<{ name: string; expression: string }>;
+  /** Present on a replication watch, in server history order. */
+  step?: ChunkReplicationSchemaStep[];
+  /** Column IDs in schema order, present on a replication watch. */
+  columnIds?: number[];
+  chunkColumnIds?: number[];
 }
 
 export interface ChunkResyncEvent {
@@ -317,7 +359,12 @@ export interface ChunkResyncEvent {
   forkRevision?: bigint | null;
 }
 
-export interface ChunkProgressEvent { kind: "progress"; position: ChunkPosition }
+export interface ChunkProgressEvent {
+  kind: "progress";
+  position: ChunkPosition;
+  /** Present on a replication watch. Can be passed to applyReplication. */
+  wire?: Buffer;
+}
 export interface ChunkChunksEvent {
   kind: "chunks";
   position: ChunkPosition;
@@ -336,8 +383,49 @@ export interface ChunkCatalogEvent {
   user: string | null;
   events: Array<{ kind: string; action: string | null; name: string | null; table: string | null; data: ChunkReply | null }>;
   txn: bigint | null;
+  /** True if a snapshot includes every table identity. Absent on older servers. */
+  whole?: boolean;
 }
-export type ChunkWatchEvent = ChunkChangeEvent | ChunkSchemaEvent | ChunkResyncEvent | ChunkProgressEvent | ChunkChunksEvent | ChunkCatalogEvent;
+
+/** Full row in schema order, retaining parameter bytes and NULLs. */
+export type ChunkReplicationRow = Array<Buffer | null>;
+
+type ChunkReplicationColumnStep = "add" | "drop" | "rename" | "attributes";
+export type ChunkReplicationSchemaStep =
+  | { kind: "add_check" | "drop_check"; check: { name: string; expression: string } }
+  | { kind: ChunkReplicationColumnStep | `chunk_${ChunkReplicationColumnStep}`; columnId: bigint; default: Buffer | null }
+  | { kind: "retype" | "chunk_retype"; columnId: bigint; default: Buffer | null; conversion: "exact" | ChunkTypeConversion };
+
+export type ChunkReplicationChunk = { cx: bigint; cy: bigint; cz?: bigint; version: bigint } & (
+  | { kind: "form"; form: Buffer | null }
+  | { kind: "rows"; blocks: Array<{ x: bigint; y: bigint; z?: bigint; after: ChunkReplicationRow | null }>; chunkRow: ChunkReplicationRow | null }
+);
+
+export interface ChunkReplicationEvent {
+  kind: "replication";
+  position: ChunkPosition;
+  commitTimeMs: bigint;
+  user: string | null;
+  schemaVersion: ChunkSchemaVersion;
+  chunks: ChunkReplicationChunk[];
+  /** Exact RESP3 frame bytes, ready to pass to applyReplication. */
+  wire: Buffer;
+}
+
+export interface ChunkReplicationCollectEvent {
+  kind: "collect";
+  position: ChunkPosition;
+  chunks: Array<{ cx: bigint; cy: bigint; cz?: bigint; version: bigint; commitTimeMs: bigint }>;
+}
+
+export interface ChunkReplicationCompactEvent {
+  kind: "compact";
+  position: ChunkPosition;
+  before: bigint;
+}
+
+export type ChunkWatchEvent = ChunkChangeEvent | ChunkSchemaEvent | ChunkResyncEvent | ChunkProgressEvent | ChunkChunksEvent | ChunkCatalogEvent
+  | ChunkReplicationEvent | ChunkReplicationCollectEvent | ChunkReplicationCompactEvent;
 
 export type ChunkColumnType =
   | { readonly kind: "u"; readonly bits: number }
@@ -358,8 +446,10 @@ export interface ChunkColumn {
   typeName: string;
   nullable: boolean;
   required: boolean;
-  /** The column's `DEFAULT`, or null when it has none. */
+  /** The column's literal default, or null for an omitted or commit-time default. */
   default: ChunkValue;
+  /** True for a u64 column with DEFAULT COMMIT_TIME. */
+  defaultCommitTime?: true;
 }
 
 export interface ChunkSize {
@@ -384,6 +474,10 @@ export interface ChunkTableOptions {
   feedBufferBytes?: number;
   /** Durable-slot retained byte budget for this table. */
   slotMaxBytes?: number;
+  /** Table file byte limit. Zero removes the limit. */
+  maxDiskBytes?: number | bigint;
+  /** Name of the u64 block column with expiry times. An empty string disables expiry. */
+  expireColumn?: string;
 }
 
 /** A table's options as `describe` reports them. */
@@ -396,6 +490,9 @@ export interface ChunkTableOptionValues {
   varMaxChunkBytes: number;
   feedBufferBytes: number;
   slotMaxBytes: number;
+  maxDiskBytes?: bigint;
+  expireColumn?: string;
+  follower?: true;
 }
 
 /** The `DESCRIBE` reply. */
@@ -425,6 +522,8 @@ export interface ChunkColumnDefinition {
   /** A new block must give the column. */
   required?: boolean;
   default?: ChunkValue;
+  /** Use DEFAULT COMMIT_TIME on a non-null u64 block column. */
+  defaultCommitTime?: boolean;
 }
 
 export interface ChunkTableDefinition {
@@ -433,6 +532,8 @@ export interface ChunkTableDefinition {
   chunk: ChunkSize;
   large?: ChunkSize;
   options?: ChunkTableOptions;
+  /** Create a follower with this primary table epoch. */
+  follower?: string;
 }
 
 export type ChunkTypeConversion = "clamp" | "default" | "truncate";
@@ -461,6 +562,7 @@ export type ChunkTableChange =
       using?: ChunkTypeConversion;
     }
   | { kind: "setDefault"; column: string; value: ChunkValue }
+  | { kind: "setCommitTimeDefault"; column: string }
   | { kind: "dropDefault"; column: string }
   /** `SET NULL` when `nullable`, else `DROP NULL`. */
   | { kind: "setNullable"; column: string; nullable: boolean }
@@ -594,7 +696,12 @@ export interface ChunkCondition {
   args?: readonly ChunkArg[];
 }
 
-export interface ChunkConditionOptions extends ChunkTableOption {
+/** A message to publish with a block or chunk write. */
+export interface ChunkPublishOptions extends ChunkTableOption {
+  publish?: { channel: string; payload: string | Uint8Array };
+}
+
+export interface ChunkConditionOptions extends ChunkPublishOptions {
   /**
    * Block writes only: write only when this condition holds for the block as it
    * is when the write applies; otherwise reject with
@@ -642,6 +749,8 @@ export interface ChunkWriteResult {
 }
 
 export interface ChunkScanOptions extends ChunkTableOption {
+  /** Restrict the scan to this box or radius in chunk coordinates. */
+  area?: ChunkArea2D;
   /** Start after this chunk: the last one of the previous page. */
   after?: ChunkCoord;
   /** Chunks per page, 1 to `maxScanLimit`; the server's maximum by default. */
@@ -663,7 +772,11 @@ export interface ChunkScanDataOptions extends ChunkScanOptions {
   columns?: readonly string[];
 }
 
-export interface ChunkScanOptions3D extends Omit<ChunkScanDataOptions, "after"> { after?: ChunkPoint3D }
+export interface ChunkScanOptions3D extends Omit<ChunkScanDataOptions, "after" | "area"> {
+  after?: ChunkPoint3D;
+  /** Restrict the scan to this box or radius in chunk coordinates. */
+  area?: ChunkArea3D;
+}
 
 export interface ChunkScanEntry extends ChunkCoord {
   version: bigint;
@@ -720,8 +833,8 @@ export interface ChunkTransaction {
   deleteBlock(x: number, y: number, options?: ChunkConditionOptions): Promise<void>;
   getChunk(cx: number, cy: number, options?: ChunkReadOptions): Promise<ChunkState | null>;
   getChunkRaw(cx: number, cy: number, options?: ChunkReadOptions): Promise<Buffer | null>;
-  setChunk(cx: number, cy: number, state: ChunkStateInput, options?: ChunkTableOption): Promise<void>;
-  setChunkRaw(cx: number, cy: number, form: Uint8Array, options?: ChunkTableOption): Promise<void>;
+  setChunk(cx: number, cy: number, state: ChunkStateInput, options?: ChunkPublishOptions): Promise<void>;
+  setChunkRaw(cx: number, cy: number, form: Uint8Array, options?: ChunkPublishOptions): Promise<void>;
   getArea(area: ChunkArea, options?: ChunkReadOptions): Promise<ChunkAreaEntry[]>;
   aggregate(selector: ChunkAggregateSelector, functions: readonly ChunkAggregateFunction[], options?: ChunkAggregateOptions): Promise<ChunkAggregateResult>;
   aggregateByChunk(selector: ChunkAggregateSelector, functions: readonly ChunkAggregateFunction[], options?: ChunkAggregateOptions): Promise<ChunkAggregateRow[]>;
@@ -734,16 +847,16 @@ export interface ChunkTransaction {
   deleteBlock3D(x: ChunkAxis, y: ChunkAxis, z: ChunkAxis, options?: ChunkConditionOptions): Promise<void>;
   getChunk3D(cx: ChunkAxis, cy: ChunkAxis, cz: ChunkAxis, options?: ChunkReadOptions): Promise<ChunkState | null>;
   getChunkRaw3D(cx: ChunkAxis, cy: ChunkAxis, cz: ChunkAxis, options?: ChunkReadOptions): Promise<Buffer | null>;
-  setChunk3D(cx: ChunkAxis, cy: ChunkAxis, cz: ChunkAxis, state: ChunkStateInput, options?: ChunkTableOption): Promise<void>;
-  setChunkRaw3D(cx: ChunkAxis, cy: ChunkAxis, cz: ChunkAxis, form: Uint8Array, options?: ChunkTableOption): Promise<void>;
+  setChunk3D(cx: ChunkAxis, cy: ChunkAxis, cz: ChunkAxis, state: ChunkStateInput, options?: ChunkPublishOptions): Promise<void>;
+  setChunkRaw3D(cx: ChunkAxis, cy: ChunkAxis, cz: ChunkAxis, form: Uint8Array, options?: ChunkPublishOptions): Promise<void>;
   getArea3D(area: ChunkArea3D, options?: ChunkReadOptions): Promise<ChunkAreaEntry3D[]>;
   getAreaRaw3D(area: ChunkArea3D, options?: ChunkReadOptions): Promise<ChunkAreaRawEntry3D[]>;
   getArea3DWithSchema(area: ChunkArea3D, options?: ChunkReadOptions): Promise<ChunkAreaMetadata<ChunkAreaEntry3D>>;
   getAreaRaw3DWithSchema(area: ChunkArea3D, options?: ChunkReadOptions): Promise<ChunkAreaMetadata<ChunkAreaRawEntry3D>>;
-  setChunkColumns(cx: number, cy: number, columns: readonly string[], state: ChunkStateInput, options?: ChunkTableOption): Promise<void>;
-  setChunkColumns3D(cx: ChunkAxis, cy: ChunkAxis, cz: ChunkAxis, columns: readonly string[], state: ChunkStateInput, options?: ChunkTableOption): Promise<void>;
-  setChunkMetadata(cx: number, cy: number, values: Readonly<ChunkRow>, options?: ChunkTableOption): Promise<void>;
-  setChunkMetadata3D(cx: ChunkAxis, cy: ChunkAxis, cz: ChunkAxis, values: Readonly<ChunkRow>, options?: ChunkTableOption): Promise<void>;
+  setChunkColumns(cx: number, cy: number, columns: readonly string[], state: ChunkStateInput, options?: ChunkPublishOptions): Promise<void>;
+  setChunkColumns3D(cx: ChunkAxis, cy: ChunkAxis, cz: ChunkAxis, columns: readonly string[], state: ChunkStateInput, options?: ChunkPublishOptions): Promise<void>;
+  setChunkMetadata(cx: number, cy: number, values: Readonly<ChunkRow>, options?: ChunkPublishOptions): Promise<void>;
+  setChunkMetadata3D(cx: ChunkAxis, cy: ChunkAxis, cz: ChunkAxis, values: Readonly<ChunkRow>, options?: ChunkPublishOptions): Promise<void>;
 }
 
 export type ChunkErrorPhase =
@@ -791,17 +904,49 @@ export interface ChunkTableStats {
   loadedChunks?: bigint;
   files?: bigint;
   diskBytes?: bigint;
+  cacheBytes?: bigint;
+  historyBytes?: bigint;
+  openTransactions?: bigint;
+  imageBytes?: bigint;
+  walBytes?: bigint;
+  archiveBytes?: bigint;
+  indexBytes?: bigint;
+  feedBytes?: bigint;
   slots?: bigint;
   watches?: bigint;
 }
 
-/** One applied migration as `SHOW MIGRATIONS` lists it. */
+/** One applied migration unit as `SHOW MIGRATIONS` lists it. */
 export interface ChunkMigrationRecord {
   name: string;
   appliedMs: bigint;
   /** Null without MANAGES USERS. */
   user: string | null;
   statement: string;
+  /** Absent on older servers. */
+  outcome?: "applied";
+  /** Steps in execution order, or null if the server cannot parse the recorded statement. */
+  steps?: string[] | null;
+}
+
+export interface ChunkDamage {
+  chunk: [bigint, bigint] | [bigint, bigint, bigint];
+  file: string;
+  code: string;
+  detail: string;
+}
+
+/** The chunk, box or radius checked by CHECK TABLE. */
+export type ChunkCheckTableSelector = ChunkAggregateSelector;
+
+export interface ChunkCheckTableResult {
+  chunks: bigint;
+  damaged: ChunkDamage[];
+}
+
+export interface ChunkBackupOptions {
+  /** Omit damaged chunks and return their diagnostics. */
+  skipDamaged?: boolean;
 }
 
 /** `BACKUP TO`: the copied tables and each table's epoch and revision cut. */
@@ -810,6 +955,8 @@ export interface ChunkBackupResult {
   files: bigint;
   bytes: bigint;
   cuts: Array<{ table: string; epoch: string; revision: bigint }>;
+  /** Present for BACKUP TO ... SKIP DAMAGED, even when no chunks were skipped. */
+  skipped?: Array<ChunkDamage & { table: string }>;
 }
 
 /** `RESTORE TABLE`: the new table and the backed-up epoch and revision it forks from. */

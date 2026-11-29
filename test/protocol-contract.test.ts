@@ -14,7 +14,10 @@ import { encodeSectionedChunk } from "../src/sectioned-chunk";
 import { chunkFormLimit, decodeChunkForm } from "../src/chunk-form";
 import { describeReply, FAKE_HELLO, startFakeServer } from "./fake-server";
 
-const bulk = (value: string): ChunkReply => ({ type: "bulk", value: Buffer.from(value) });
+const bulk = (value: string | Buffer): ChunkReply => ({
+  type: "bulk",
+  value: typeof value === "string" ? Buffer.from(value) : value,
+});
 const integer = (value: bigint): ChunkReply => ({ type: "integer", value });
 const map = (fields: Record<string, ChunkReply>): ChunkReply => ({ type: "map", entries: Object.entries(fields).map(([key, value]) => [bulk(key), value]) });
 const array = (...items: ChunkReply[]): ChunkReply => ({ type: "array", items });
@@ -183,6 +186,157 @@ const changePush = (dims = 2, transaction: ChunkReply = integer((1n << 64n) - 1n
   array(array(integer(-1n), integer(2n), ...(dims === 3 ? [integer(3n)] : []), nullReply, array(integer(7n), integer(8n), bulk("trailing row")), bulk("trailing entry"))),
   bulk("tag"), transaction, array(), map({ ignored: bulk("trailing event") }),
 );
+
+test("WATCH CATALOG carries complete snapshots and resumes with a supplied position", { timeout: 5000 }, async () => {
+  const otherEpoch = "a".repeat(32);
+  const table = addFields(parsed(describeReply("u8")), { epoch: bulk(EPOCH), dims: integer(2n), chunk_columns: array() });
+  const entry = map({ kind: bulk("table"), action: bulk("create"), name: bulk("t"), table: nullReply, data: table });
+  const snapshot = push(bulk("catalog"), bulk(EPOCH), integer(8n), integer(123n), nullReply, array(entry), nullReply, { type: "boolean", value: true });
+  const drop = map({ kind: bulk("table"), action: bulk("drop"), name: bulk("t"), table: nullReply, data: nullReply });
+  const change = push(bulk("catalog"), bulk(EPOCH), integer(9n), integer(124n), bulk("admin"), array(drop), nullReply, { type: "boolean", value: false });
+  const server = await startFakeServer(({ line }) => {
+    if (line === "HELLO 3") return encode(addFields(parsed(FAKE_HELLO), { features: array(bulk("watch_catalog")) }));
+    if (line === `WATCH CATALOG AFTER ${otherEpoch} 3`) {
+      return [map({ epoch: bulk(EPOCH), revision: integer(8n) }),
+        push(bulk("resync"), bulk(EPOCH), integer(8n), nullReply, nullReply), snapshot, change,
+        push(bulk("progress"), bulk(EPOCH), integer(10n))].map(encode).join("");
+    }
+    if (line === "UNWATCH") return "+OK\r\n";
+    throw new Error(line);
+  });
+  const pool = new ChunkPool({ port: server.port, maxConnections: 1 });
+  const watch = await pool.watchCatalog({ after: { epoch: otherEpoch, revision: 3n } });
+  try {
+    assert.deepEqual(watch.start, { epoch: EPOCH, revision: 8n });
+    assert.equal((await watch.next()).value.kind, "resync");
+    const first = (await watch.next()).value;
+    assert.equal(first.kind, "catalog");
+    assert.equal(first.whole, true);
+    assert.deepEqual(first.events, [{ kind: "table", action: "create", name: "t", table: null, data: table }]);
+    assert.equal((await watch.next()).value.whole, false);
+    assert.deepEqual((await watch.next()).value, { kind: "progress", position: { epoch: EPOCH, revision: 10n } });
+    await assert.rejects(watch.replaceAreas({ area: { cx0: 0, cy0: 0, cx1: 1, cy1: 1 } }), ChunkProtocolError);
+    assert.equal(server.connections, 1);
+  } finally { await watch.close(); await pool.close(); await server.close(); }
+});
+
+test("WATCH REPLICATION delivers schema steps, parameter rows, forms, collection and compaction", { timeout: 5000 }, async () => {
+  const column = (id: bigint, name: string, type: string, required: boolean, value: ChunkReply) => map({
+    id: integer(id), name: bulk(name), type: bulk(type), null: { type: "boolean", value: false },
+    required: { type: "boolean", value: required }, default: value,
+  });
+  const columns = array(column(1n, "id", "u10", true, nullReply), column(2n, "h", "u8", false, integer(255n)));
+  const parameterBytes = Buffer.from([0xff, 0, 0, 0, 0, 0, 0, 0]);
+  const rowBytes = Buffer.from([7, 0, 0, 0, 0, 0, 0, 0]);
+  const namedCheck = map({ name: bulk("height_check"), expression: bulk("h < 200") });
+  const schema = push(bulk("schema"), map({ epoch: bulk(EPOCH), revision: integer(4n), schema_version: integer(2n),
+    dims: integer(2n), columns, chunk_columns: array(), checks: array(namedCheck),
+    step: array(map({ kind: bulk("retype"), column_id: integer(2n), default: bulk(parameterBytes), conversion: bulk("clamp") }),
+      map({ kind: bulk("add_check"), check: namedCheck })) }));
+  const rowChunk = array(integer(-1n), integer(2n), integer(5n), bulk("rows"),
+    array(array(array(integer(-4n), integer(8n), array(bulk(parameterBytes), bulk(rowBytes)))), nullReply));
+  const formChunk = array(integer(1n), integer(2n), integer(6n), bulk("form"), nullReply);
+  const commit = (revision: bigint, chunk: ChunkReply) => push(bulk("replication"), bulk(EPOCH), integer(revision),
+    integer(9007199254740993n), bulk("writer"), integer(2n), array(chunk), nullReply, nullReply, nullReply);
+  const collect = push(bulk("collect"), bulk(EPOCH), integer(7n), array(array(integer(1n), integer(2n), integer(6n), integer(9007199254740993n))));
+  const compact = push(bulk("compact"), bulk(EPOCH), integer(8n), integer(6n));
+  const progress = push(bulk("progress"), bulk(EPOCH), integer(9n));
+  const rowCommit = commit(5n, rowChunk);
+  const commitWire = Buffer.from(encode(rowCommit), "latin1");
+  const progressWire = Buffer.from(encode(progress));
+  const server = await startFakeServer(({ line, frames }) => {
+    if (line === "HELLO 3") return encode(addFields(parsed(FAKE_HELLO), { features: array(bulk("replication_watch")) }));
+    if (line === `WATCH t REPLICATION AFTER ${EPOCH} 3`) {
+      return Buffer.from([map({ epoch: bulk(EPOCH), revision: integer(3n) }), schema, rowCommit, commit(6n, formChunk), collect, compact, progress]
+        .map(encode).join(""), "latin1");
+    }
+    if (line === "APPLY $1") {
+      if (frames[0]?.equals(commitWire)) return "+applied\r\n";
+      assert.deepEqual(frames, [progressWire]);
+      return "+skipped\r\n";
+    }
+    if (line === "UNWATCH") return "+OK\r\n";
+    throw new Error(line);
+  });
+  const client = new ChunkClient({ port: server.port });
+  const watch = await client.watchReplication("t", { after: { epoch: EPOCH, revision: 3n } });
+  try {
+    const first = (await watch.next()).value;
+    assert.equal(first.kind, "schema");
+    assert.deepEqual(first.columnIds, [1, 2]);
+    assert.equal(first.columns[1].default, 255);
+    assert.deepEqual(first.checks, [{ name: "height_check", expression: "h < 200" }]);
+    assert.deepEqual(first.step, [
+      { kind: "retype", columnId: 2n, default: parameterBytes, conversion: "clamp" },
+      { kind: "add_check", check: { name: "height_check", expression: "h < 200" } },
+    ]);
+    const rows = (await watch.next()).value;
+    assert.deepEqual(rows, { kind: "replication", position: { epoch: EPOCH, revision: 5n }, commitTimeMs: 9007199254740993n,
+      user: "writer", schemaVersion: 2, wire: commitWire, chunks: [{ cx: -1n, cy: 2n, version: 5n, kind: "rows", blocks: [
+        { x: -4n, y: 8n, after: [parameterBytes, rowBytes] },
+      ], chunkRow: null }] });
+    assert.deepEqual((await watch.next()).value.chunks, [{ cx: 1n, cy: 2n, version: 6n, kind: "form", form: null }]);
+    assert.deepEqual((await watch.next()).value, { kind: "collect", position: { epoch: EPOCH, revision: 7n },
+      chunks: [{ cx: 1n, cy: 2n, version: 6n, commitTimeMs: 9007199254740993n }] });
+    assert.deepEqual((await watch.next()).value, { kind: "compact", position: { epoch: EPOCH, revision: 8n }, before: 6n });
+    const advanced = (await watch.next()).value;
+    assert.deepEqual(advanced, { kind: "progress", position: { epoch: EPOCH, revision: 9n }, wire: progressWire });
+    assert.equal(server.connections, 1);
+    assert.equal(await client.applyReplication(rows.wire), "applied");
+    assert.equal(await client.applyReplication(advanced.wire), "skipped");
+  } finally { await watch.close(); await client.close(); await server.close(); }
+});
+
+test("WATCH REPLICATION rejects a commit whose chunk version differs", { timeout: 5000 }, async () => {
+  const server = await startFakeServer(({ line }) => {
+    if (line === "HELLO 3") return FAKE_HELLO;
+    assert.equal(line, "WATCH t REPLICATION");
+    return encode(map({ epoch: bulk(EPOCH), revision: integer(1n) })) +
+      encode(push(bulk("replication"), bulk(EPOCH), integer(2n), integer(10n), nullReply, integer(1n),
+        array(array(integer(-1n), integer(2n), integer(-3n), integer(1n), bulk("form"), nullReply)), nullReply, nullReply, nullReply));
+  });
+  const client = new ChunkClient({ port: server.port });
+  const watch = await client.watchReplication("t");
+  try { await assert.rejects(watch.next(), ChunkProtocolError); }
+  finally { await watch.close(); await client.close(); await server.close(); }
+});
+
+test("PUBLISH appends a binary parameter to typed block and chunk writes, including inside a transaction", { timeout: 5000 }, async () => {
+  const description = describeReply("u8");
+  const layout = parseDescribe(parsed(description));
+  const form = encodeSectionedChunk(layout, emptyChunk(layout.schema));
+  const payload = Buffer.from([0, 255, 13, 10]);
+  const word = (n: number) => Buffer.from([n, 0, 0, 0, 0, 0, 0, 0]);
+  const hello = addFields(parsed(FAKE_HELLO), { features: array(bulk("messages")), limits: map({ max_message_bytes: integer(16384n) }) });
+  const server = await startFakeServer(({ line, frames }) => {
+    switch (line) {
+      case "HELLO 3": return encode(hello);
+      case "DESCRIBE t": return description;
+      case "SET BLOCK 0 0 IN t h = $2 IF h = $1 PUBLISH 'app.changed' $3":
+        assert.deepEqual(frames, [word(2), word(3), payload]);
+        return ":7\r\n";
+      case "DELETE BLOCK 0 0 FROM t RETURNING OLD h PUBLISH '_empty' $1":
+        assert.deepEqual(frames, [Buffer.alloc(0)]);
+        return encode(map({ applied: { type: "boolean", value: true }, version: integer(8n), rows: array(array(integer(0n), integer(0n), integer(3n))) }));
+      case "BEGIN": return "+OK\r\n";
+      case "SET CHUNK 0 0 IN t $1 PUBLISH 'app.changed' $2":
+        assert.deepEqual(frames, [form, Buffer.from("é")]);
+        return "_\r\n";
+      case "COMMIT": return ":9\r\n";
+      default: throw new Error(line);
+    }
+  });
+  const client = new ChunkClient({ port: server.port, table: "t" });
+  try {
+    assert.equal(await client.setBlock(0, 0, { h: 3 }, { condition: "h = $1", args: [{ column: "h", value: 2 }],
+      publish: { channel: "app.changed", payload } }), 7n);
+    assert.equal(client.serverInfo()?.limits?.max_message_bytes, 16384);
+    assert.equal((await client.deleteBlockReturning(0, 0, { returning: { old: true, columns: ["h"] }, publish: { channel: "_empty", payload: "" } })).version, 8n);
+    assert.equal(await client.transaction((tx) => tx.setChunkRaw(0, 0, form, { publish: { channel: "app.changed", payload: "é" } })), 9n);
+    await assert.rejects(client.deleteBlock(0, 0, { publish: { channel: "bad channel", payload } }), ChunkProtocolError);
+    await assert.rejects(client.deleteBlock(0, 0, { publish: { channel: "ok", payload: "é".repeat(8193) } }), ChunkProtocolError);
+  } finally { await client.close(); await server.close(); }
+});
 
 test("foundation: new WATCH maps, longer envelopes, 3D prefix, bytes tag and nullable u64 transaction", { timeout: 5000 }, async () => {
   const server = await startFakeServer(({ line }) => {
@@ -391,6 +545,104 @@ test("foundation: STATUS and slot filters retain exact masks, dropped-column IDs
     assert.equal(result.lostReason, "future_reason");
     await pool.enableFeature("feed");
   } finally { await pool.close(); await server.close(); }
+});
+
+test("SHOW STATUS decodes frozen tables and both WAL archive modes", async () => {
+  const features = { enabled: array(), compat: integer(0n), ro_compat: integer(0n), incompat: integer(0n) };
+  const directory = map({ ...features, enabled: array(bulk("wal_archive")), incompat: integer(2048n) });
+  const reason = "its slots' durable frontier stopped because barrier sync failed";
+  const status = { version: bulk("2.0.0"), uptime_ms: integer(5n), read_only: { type: "boolean", value: false } as const,
+    directory: map(features), tables: array(map({ name: bulk("t"), state: bulk("frozen"), reason: bulk(reason), ...features })),
+    fenced: array(), activation_pending: { type: "boolean", value: false } as const };
+  const archive = (mode: string, error: ChunkReply) => map({
+    mode: bulk(mode), last_seal_ms: integer(10n), error, staged_bytes: integer(9007199254740993n),
+    tables: array(map({ name: bulk("t"), revision: integer(21n) })),
+  });
+  const replies = [map(status), map({ ...status, directory, archive: archive("dir", nullReply) }),
+    map({ ...status, directory, archive: archive("command", bulk("archive command failed")) })];
+  const server = await startFakeServer(({ line }) => {
+    if (line === "HELLO 3") return FAKE_HELLO;
+    assert.equal(line, "SHOW STATUS");
+    return encode(replies.shift()!);
+  });
+  const client = new ChunkClient({ port: server.port });
+  try {
+    const first = await client.showStatus();
+    assert.equal(first.archive, undefined);
+    assert.equal(first.tables[0].state, "frozen");
+    assert.equal(first.tables[0].reason, reason);
+    const expected = { lastSealMs: 10n, stagedBytes: 9007199254740993n, tables: [{ name: "t", revision: 21n }] };
+    assert.deepEqual((await client.showStatus()).archive, { mode: "dir", error: null, ...expected });
+    assert.deepEqual((await client.showStatus()).archive, { mode: "command", error: "archive command failed", ...expected });
+  } finally { await client.close(); await server.close(); }
+});
+
+test("table file budgets use exact bytes in CREATE, ALTER and DESCRIBE", async () => {
+  const description = describeReply("u8").replace("%8\r\n", "%9\r\n") + encode(bulk("max_disk_bytes")) + ":9007199254740993\r\n";
+  const server = await startFakeServer(({ line }) => {
+    switch (line) {
+      case "HELLO 3": return FAKE_HELLO;
+      case "CREATE TABLE t (n u8) CHUNK 4 x 4 WITH max_disk_bytes = 9007199254740993":
+      case "ALTER TABLE t SET max_disk_bytes = 0": return "+OK\r\n";
+      case "DESCRIBE t": return description;
+      default: throw new Error(line);
+    }
+  });
+  const client = new ChunkClient({ port: server.port });
+  try {
+    await client.createTable("t", { columns: [{ name: "n", type: "u8" }], chunk: { width: 4, height: 4 },
+      options: { maxDiskBytes: 9007199254740993n } });
+    assert.equal((await client.describe("t")).options.maxDiskBytes, 9007199254740993n);
+    await client.alterTable("t", { kind: "setOption", option: "maxDiskBytes", value: 0 });
+    await assert.rejects(client.alterTable("t", { kind: "setOption", option: "maxDiskBytes", value: 1n << 64n }), ChunkProtocolError);
+  } finally { await client.close(); await server.close(); }
+});
+
+test("follower creation, expiration and commit-time defaults follow the CQL and DESCRIBE shapes", async () => {
+  const timestamp = map({ id: integer(1n), name: bulk("updated"), type: bulk("u64"), null: { type: "boolean", value: false },
+    required: { type: "boolean", value: false }, default: bulk("COMMIT_TIME") });
+  const description = parsed(describeReply("text(32)"));
+  assert.equal(description.type, "map");
+  const options = description.entries.find(([key]) => key.type === "bulk" && key.value.toString() === "options")!;
+  addFields(options[1], { expire_column: bulk("updated") });
+  const columns = description.entries.find(([key]) => key.type === "bulk" && key.value.toString() === "columns")!;
+  const columnList = columns[1];
+  assert.ok(columnList.type === "array");
+  const label = columnList.items[1];
+  assert.ok(label.type === "map");
+  label.entries[label.entries.length - 1][1] = bulk("COMMIT_TIME");
+  columns[1] = array(timestamp, label);
+  const follower = parsed(describeReply("u8").replace(encode(bulk("t")), encode(bulk("mirror"))));
+  assert.ok(follower.type === "map");
+  addFields(follower.entries.find(([key]) => key.type === "bulk" && key.value.toString() === "options")![1],
+    { follower: { type: "boolean", value: true } });
+  const server = await startFakeServer(({ line }) => {
+    switch (line) {
+      case "HELLO 3": return FAKE_HELLO;
+      case "CREATE TABLE t (updated u64 DEFAULT COMMIT_TIME) CHUNK 4 x 4 WITH expire_column = 'updated'":
+      case `CREATE TABLE mirror (updated u64) CHUNK 4 x 4 WITH follower = '${EPOCH}'`:
+      case "ALTER TABLE t ALTER COLUMN updated SET DEFAULT COMMIT_TIME":
+      case "ALTER TABLE t SET expire_column = ''": return "+OK\r\n";
+      case "DESCRIBE t": return encode(description);
+      case "DESCRIBE mirror": return encode(follower);
+      default: throw new Error(line);
+    }
+  });
+  const client = new ChunkClient({ port: server.port });
+  try {
+    const chunk = { width: 4, height: 4 };
+    await client.createTable("t", { columns: [{ name: "updated", type: "u64", defaultCommitTime: true }], chunk, options: { expireColumn: "updated" } });
+    await client.createTable("mirror", { columns: [{ name: "updated", type: "u64" }], chunk, follower: EPOCH });
+    assert.equal((await client.describe("mirror")).options.follower, true);
+    const schema = await client.describe("t");
+    assert.equal(schema.options.expireColumn, "updated");
+    assert.equal(schema.columns[0].defaultCommitTime, true);
+    assert.equal(schema.columns[0].default, null);
+    assert.equal(schema.columns[1].default, "COMMIT_TIME");
+    assert.equal(schema.columns[1].defaultCommitTime, undefined);
+    await client.alterTable("t", { kind: "setCommitTimeDefault", column: "updated" });
+    await client.alterTable("t", { kind: "setOption", option: "expireColumn", value: "" });
+  } finally { await client.close(); await server.close(); }
 });
 
 test("foundation: a missing default table fails locally rather than addressing an implicit table", async () => {

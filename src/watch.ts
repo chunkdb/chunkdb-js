@@ -1,8 +1,9 @@
 import type { ChunkClient } from "./client.js";
 import { ChunkConnectionError, ChunkProtocolError } from "./errors.js";
 import { isWatchPushKind, watchMessageIndex, type ChunkReply, type PushReply } from "./protocol.js";
-import { epochOf, int64Of, integerOf, isInt64, mapOf, parseColumns, parseDescribe, schemaVersionOf, textOf, uint64Of, type TableLayout } from "./schema.js";
-import { slotName } from "./slots.js";
+import { decodeReplication, replicationSteps } from "./replication.js";
+import { checksOf, epochOf, int64Of, integerOf, isInt64, mapOf, parseColumns, parseDescribe, schemaVersionOf, textOf, uint64Of, type TableLayout } from "./schema.js";
+import { slotName, watchPartitions } from "./slots.js";
 import type {
   ChunkChangeEvent,
   ChunkChunksEvent,
@@ -27,6 +28,7 @@ export const kWatchArea = Symbol("watchArea");
 export const kWatchProjection = Symbol("watchProjection");
 
 interface WatchProjection { epoch: string; names: readonly string[]; ids: readonly number[] }
+type WatchMode = "table" | "catalog" | "replication";
 
 const MAX_UINT64 = (1n << 64n) - 1n;
 
@@ -82,6 +84,11 @@ function projectedColumns(layout: TableLayout, ids: readonly number[] | undefine
   });
 }
 
+function columnIdsOf(columns: ChunkReply): number[] {
+  if (columns.type !== "array") throw malformed("schema columns are not an array");
+  return columns.items.map((column) => integerOf(mapOf(column, "WATCH").get("id")!, "column id", "WATCH"));
+}
+
 function coordinate(reply: ChunkReply): ChunkWatchCoordinate {
   if (reply.type === "integer" && isInt64(reply.value)) {
     return reply.value;
@@ -98,9 +105,13 @@ function coordinate(reply: ChunkReply): ChunkWatchCoordinate {
   throw malformed("coordinate is not int64 or [chunk, offset]");
 }
 
-function statementOf(table: string, options: ChunkWatchOptions): string {
+function statementOf(table: string, options: ChunkWatchOptions, mode: WatchMode = "table"): string {
+  const after = afterClause(options.after);
+  if (mode === "catalog") return `WATCH CATALOG${after}`;
   let statement = `WATCH ${checkName(table, "a table name")}`;
+  if (mode === "replication") return `${statement} REPLICATION${after}`;
   if (options.slot !== undefined) statement += ` SLOT ${slotName(options.slot)}`;
+  statement += watchPartitions(options.partitions, options.slot);
   if (options.takeover) {
     if (options.slot === undefined) throw requestError("TAKEOVER requires a slot", "WATCH");
     statement += " TAKEOVER";
@@ -112,14 +123,16 @@ function statementOf(table: string, options: ChunkWatchOptions): string {
     }
     statement += ` ACK TIMEOUT ${options.ackTimeoutMs}`;
   }
-  if (options.after !== undefined) {
-    const { epoch, revision } = options.after;
-    if (!/^[0-9a-f]{32}$/i.test(epoch) || typeof revision !== "bigint" || revision < 0n || revision > MAX_UINT64) {
-      throw requestError("WATCH after needs a 32-digit hex epoch and uint64 revision", "WATCH");
-    }
-    statement += ` AFTER ${epoch} ${revision}`;
+  return statement + after;
+}
+
+function afterClause(after: ChunkPosition | undefined): string {
+  if (after === undefined) return "";
+  const { epoch, revision } = after;
+  if (!/^[0-9a-f]{32}$/i.test(epoch) || typeof revision !== "bigint" || revision < 0n || revision > MAX_UINT64) {
+    throw requestError("WATCH after needs a 32-digit hex epoch and uint64 revision", "WATCH");
   }
-  return statement;
+  return ` AFTER ${epoch} ${revision}`;
 }
 
 export function filterClause(options: Pick<ChunkWatchOptions, "area" | "area3D" | "areas" | "areas3D" | "columns" | "noBefore" | "chunks">): string {
@@ -175,42 +188,36 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
     private readonly createClient: () => ChunkClient,
     private readonly table: string,
     start: ChunkPosition,
-    version: ChunkSchemaVersion,
-    columns: ChunkColumn[],
+    private readonly mode: WatchMode,
     private readonly slot: boolean,
     private readonly receivesMessages: boolean,
-    dims = 2,
-    chunkColumns: ChunkColumn[] = [],
-    schemaEpoch = start.epoch,
-    private projection?: WatchProjection,
   ) {
     this.start = start;
     this.available = start.revision;
     this.currentEpoch = start.epoch;
-    this.schemas.set(this.schemaKey(schemaEpoch, version), { columns, chunkColumns, dims });
   }
+  private projection?: WatchProjection;
 
   static async open(createClient: () => ChunkClient, table: string, options: ChunkWatchOptions,
-    resume?: { signal: AbortSignal; projection?: WatchProjection }): Promise<ChunkWatch> {
-    let statement = statementOf(table, options);
+    resume?: { signal: AbortSignal; projection?: WatchProjection }, mode: WatchMode = "table"): Promise<ChunkWatch> {
+    let statement = statementOf(table, options, mode);
     let columnNames = options.columns === undefined ? undefined : [...options.columns];
     const stream = createClient();
-    const descriptions = createClient();
+    const descriptions = mode === "table" ? createClient() : null;
     let watch: ChunkWatch | null = null;
     const early: Array<PushReply | Error> = [];
     let earlyFailure: Error | null = null;
-    const abort = () => { void Promise.all([stream.close(), descriptions.close()]); };
+    const abort = () => { void Promise.all([stream.close(), descriptions?.close()]); };
     resume?.signal.addEventListener("abort", abort, { once: true });
     try {
       resume?.signal.throwIfAborted();
-      const layout = parseDescribe(await descriptions.execute(`DESCRIBE ${checkName(table, "a table name")}`));
-      const schema = layout.schema;
-      if (resume?.projection !== undefined && resume.projection.epoch === schema.epoch) {
+      const layout = descriptions === null ? undefined : parseDescribe(await descriptions.execute(`DESCRIBE ${table}`));
+      if (layout !== undefined && resume?.projection !== undefined && resume.projection.epoch === layout.schema.epoch) {
         columnNames = projectedColumns(layout, resume.projection.ids).map((column) => column.name);
         statement = statementOf(table, { ...options, columns: columnNames });
       }
       // Ordinary connections occupy statement workers; release this one before WATCH.
-      await descriptions.close();
+      if (descriptions !== null) await descriptions.close();
       const reply = await stream[kWatchStream](statement, (push) => {
         if (watch === null) {
           early.push(push);
@@ -224,23 +231,28 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
       }, options.slot === undefined ? undefined : (error) => {
         if (watch === null) early.push(error);
         else watch.receive(error);
-      });
+      }, mode === "replication");
       const start = positionOf(reply);
-      // The server has accepted the names; a name DESCRIBE did not list was added after it.
-      const columnIds = columnNames?.map((name) => {
-        const index = schema.columns.findIndex((column) => column.name === name);
-        if (index === -1) throw malformed(`projected column ${name} is unavailable; re-read state before resuming`);
-        return layout.ids[index];
-      });
       const receivesMessages = stream.serverInfo()?.features?.includes("messages") ?? false;
-      watch = new ChunkWatch(stream, createClient, table, start, schema.version, projectedColumns(layout, columnIds),
-        options.slot !== undefined, receivesMessages, schema.dims ?? 2, schema.chunkColumns ?? [], schema.epoch ?? start.epoch,
-        columnIds === undefined ? undefined : { epoch: schema.epoch ?? start.epoch, names: columnNames!, ids: columnIds });
+      watch = new ChunkWatch(stream, createClient, table, start, mode, options.slot !== undefined, receivesMessages);
+      if (layout !== undefined) {
+        const schema = layout.schema, epoch = schema.epoch ?? start.epoch;
+        // A name accepted by WATCH but missing in DESCRIBE was added between the two.
+        const ids = columnNames?.map((name) => {
+          const index = schema.columns.findIndex((column) => column.name === name);
+          if (index === -1) throw malformed(`projected column ${name} is unavailable; re-read state before resuming`);
+          return layout.ids[index];
+        });
+        if (ids !== undefined) watch.projection = { epoch, names: columnNames!, ids };
+        watch.schemas.set(watch.schemaKey(epoch, schema.version), {
+          columns: projectedColumns(layout, ids), chunkColumns: schema.chunkColumns ?? [], dims: schema.dims ?? 2,
+        });
+      }
       for (const push of early) watch.receive(push);
       if (earlyFailure !== null) watch.fail(earlyFailure);
       return watch;
     } catch (error) {
-      await Promise.all([stream.close(), descriptions.close()]);
+      await Promise.all([stream.close(), descriptions?.close()]);
       throw error;
     } finally {
       resume?.signal.removeEventListener("abort", abort);
@@ -300,6 +312,7 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
     if (this.failure !== null) throw this.failure;
     if (this.closing || this.ended) throw new ChunkConnectionError("watch is closed", { phase: "request", command: "WATCH AREA" });
     if (this.slot) throw requestError("a slot watch keeps the areas of its slot", "WATCH AREA");
+    if (this.mode !== "table") throw requestError("WATCH AREA requires an ordinary table watch", "WATCH AREA");
     const clause = filterClause(areas);
     if (clause === "") throw requestError("WATCH AREA needs at least one area", "WATCH AREA");
     if (!this.stream.serverInfo()?.features?.includes("watch_area_replace")) {
@@ -432,16 +445,25 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
       if (version < 0 || (dims !== 2 && dims !== 3)) throw malformed("invalid schema version or dimensions");
       const columns = parseColumns(field("columns"), "WATCH");
       const chunkColumns = parseColumns(field("chunk_columns"), "WATCH", true);
+      if (this.mode === "replication") {
+        return { kind, position, version, dims, columns, chunkColumns,
+          columnIds: columnIdsOf(field("columns")), chunkColumnIds: columnIdsOf(field("chunk_columns")),
+          checks: checksOf(field("checks"), "WATCH"), step: replicationSteps(field("step")) };
+      }
       this.bindProjectionSchema(position.epoch, field("columns"));
       this.schemas.set(this.schemaKey(position.epoch, version), { columns: copyColumns(columns), chunkColumns: copyColumns(chunkColumns), dims });
       return { kind, position, version, dims, columns, chunkColumns };
     }
     if (items.length < 3) throw malformed("missing position");
     const position = { epoch: epochOf(items[1], "WATCH"), revision: unsigned(items[2], "revision") };
+    if (kind === "replication" || kind === "collect" || kind === "compact") {
+      if (this.mode !== "replication" || position.epoch !== this.currentEpoch) throw malformed("unexpected replication position");
+      return decodeReplication(kind, push, position);
+    }
     if ((kind === "change" || kind === "chunks" || kind === "progress") && position.epoch !== this.currentEpoch) {
       throw malformed("eligible event changed its epoch");
     }
-    if (kind === "progress") return { kind, position };
+    if (kind === "progress") return { kind, position, ...(push.wire === undefined ? {} : { wire: push.wire }) };
     if (kind === "resync") {
       if (items.length < 5) throw malformed("missing lineage");
       const parentEpoch = items[3].type === "null" ? null : epochOf(items[3], "WATCH");
@@ -466,8 +488,13 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
           action: nullableText(required("action"), "action"), name: nullableText(required("name"), "name"),
           table: nullableText(required("table"), "table"), data: data.type === "null" ? null : data };
       });
-      return { kind, position, commitTimeMs: unsigned(items[3], "commit time"), user: nullableText(items[4], "user"), events, txn: txn(items[6]) };
+      if (this.mode === "catalog" && position.epoch !== this.currentEpoch) throw malformed("catalog event changed its epoch");
+      const whole = items[7];
+      if (this.mode === "catalog" && whole !== undefined && whole.type !== "boolean") throw malformed("catalog whole flag is not boolean");
+      return { kind, position, commitTimeMs: unsigned(items[3], "commit time"), user: nullableText(items[4], "user"), events,
+        txn: txn(items[6]), ...(whole?.type === "boolean" ? { whole: whole.value } : {}) };
     }
+    if (this.mode !== "table") throw malformed("unexpected table change push");
     const messageIndex = watchMessageIndex(kind)!;
     if (items.length < messageIndex || items[6].type !== "array") throw malformed("incorrect event length");
     const messages = this.receivesMessages && items[messageIndex] !== undefined ? messagesOf(items[messageIndex]) : undefined;
@@ -534,10 +561,8 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
 
   private bindProjectionSchema(epoch: string, columns: ChunkReply): void {
     if (this.projection === undefined || this.projection.epoch === epoch) return;
-    if (columns.type !== "array") throw malformed("schema columns are not an array");
     // parseColumns has validated each ID; a new epoch owns its own projection.
-    const ids = columns.items.map((column) => integerOf(mapOf(column, "WATCH").get("id")!, "column id", "WATCH"));
-    this.projection = { ...this.projection, epoch, ids };
+    this.projection = { ...this.projection, epoch, ids: columnIdsOf(columns) };
   }
 
   private async describe(): Promise<TableLayout> {

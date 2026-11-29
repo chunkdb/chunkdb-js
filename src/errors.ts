@@ -197,7 +197,27 @@ export class ChunkServerError extends ChunkError {
 
 export class ChunkConditionFailedError extends ChunkServerError {}
 export class ChunkBusyError extends ChunkServerError {}
-export class ChunkDiskFullError extends ChunkServerError {}
+export class ChunkDiskFullError extends ChunkServerError {
+  /** Bytes available when the server's free-space floor refused the operation. */
+  readonly available?: bigint;
+  /** Bytes used when the table's file limit refused the operation. */
+  readonly used?: bigint;
+  /** The free-space floor or table file limit in bytes. */
+  readonly limit?: bigint;
+
+  constructor(serverCode: string, serverMessage: string, options: Omit<ChunkErrorOptions, "code">) {
+    super(serverCode, serverMessage, options);
+    const bytes = (name: string): bigint | undefined => {
+      const text = this.keys[name] ?? "";
+      if (!/^[0-9]{1,20}$/.test(text)) return undefined;
+      const value = BigInt(text);
+      return value <= (1n << 64n) - 1n ? value : undefined;
+    };
+    if (this.reason === "min_free_disk") this.available = bytes("available");
+    if (this.reason === "max_disk_bytes") this.used = bytes("used");
+    if (this.reason === "min_free_disk" || this.reason === "max_disk_bytes") this.limit = bytes("limit");
+  }
+}
 export class ChunkRateLimitedError extends ChunkServerError {}
 export class ChunkOutcomeUnknownError extends ChunkServerError {}
 export class ChunkMigrationMismatchError extends ChunkServerError {}

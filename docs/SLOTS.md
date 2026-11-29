@@ -35,7 +35,7 @@ false
 
 ## Acknowledgments
 
-`listSlots(table?, prefix?)` returns `{ table, name, epoch, acked, revision, lagRevisions, retainedBytes, attached, peer, lastAckMs, lost, filters, lostReason, owner }`. `prefix` lists slots whose names start with it.
+`listSlots(table?, prefix?)` returns `{ table, name, epoch, acked, revision, lagRevisions, retainedBytes, attached, peer, lastAckMs, lost, filters, lostReason, owner, partitions }`. `prefix` lists slots whose names start with it.
 `revision` is the durable revision recorded for the table's slots, `lagRevisions` how far `acked` is below it, and `attached` is true while a watch holds the slot.
 `peer` is the active watch's address and port, or null when hidden or inactive. `lastAckMs` is the bigint number of milliseconds since that watch's last accepted ACK, or null before its first ACK or while inactive.
 `filters` contains `area`, `areas`, `columns`, aligned stable `columnIds`, `noBefore` and `chunks`. `areas` lists every inclusive area and is null for an unfiltered slot. `area` contains the bounds only for a single-area slot. Older servers can omit `areas`, `peer` and `lastAckMs`.
@@ -65,8 +65,7 @@ After a crash, skip changes you already applied using your stored position.
 
 ## Filters and deadlines
 
-Pass `area`, `columns`, `noBefore` and `chunks` when creating a slot to persist its filters.
-Use `area3D` for inclusive three-axis bounds; it cannot be combined with `area`.
+Pass `area`, `columns`, `noBefore` and `chunks` when creating a slot to persist its filters. Choose one of `area`, `area3D`, `areas` or `areas3D` for inclusive chunk bounds.
 A slot watch inherits omitted filters; explicit filters must match the persisted canonical identity.
 `ifNotExists` checks that identity instead of silently replacing filters.
 `owner` names the user the slot belongs to; it defaults to the user creating it, and the user need not exist yet.
@@ -81,6 +80,28 @@ The deadline starts after the first unacknowledged change or chunks frame finish
 Later mutations do not reset it; progress does not start or extend it.
 Acknowledging covered mutations leaves the oldest remaining mutation as the deadline basis.
 Expiry closes the owning connection with TIMEOUT and `reason=ack_timeout`.
+
+## Share a slot across consumers
+
+```ts docs-check
+await client.createSlot("world_js", "workers", { partitions: 4 });
+const workerWatch = await client.watchResumable("world_js", { slot: "workers", partitions: [0, 2] });
+try {
+  const [slot] = await client.listSlots("world_js", "workers");
+  console.log("attached", slot.partitions?.filter(({ attached }) => attached).map(({ partition }) => partition).join(", "));
+} finally {
+  await workerWatch.close();
+  await client.dropSlot("world_js", "workers");
+}
+```
+
+```output
+attached 0, 2
+```
+
+Create a slot with 1 through 256 partitions, then select a distinct set of zero-based partition numbers on each watch. Omitting the list holds every partition. Each watch sees only its partitions' chunks, and ACK advances all partitions it holds. A commit can reach several watches at the same revision with different chunks.
+
+`listSlots` returns one `{ partition, acked, attached, peer, lastAckMs }` entry per partition, including partition 0 on an unpartitioned slot. The slot-level `acked` is the lowest written position. A resumable watch keeps the same selected partitions on reconnect. A slow partition can keep the slot's retained history from advancing.
 
 ## If it fails
 

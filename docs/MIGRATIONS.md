@@ -1,6 +1,6 @@
 # Apply named setup steps
 
-A migration is a named schema or permissions statement that the server records once.
+A migration is a named unit of schema or permissions changes that the server records once.
 Run the same ordered list at application startup before serving requests.
 Run these snippets inside the [first write and read](../README.md#first-write-and-read) example's `try` block:
 
@@ -20,10 +20,12 @@ console.log(JSON.stringify(await client.migrate(steps)));
 
 ## Keep steps repeatable
 
-- Keep applied names and statement text unchanged; add new steps for later changes.
+- Keep applied names and statement text unchanged. Add new units for later changes.
 - Names match `[a-z_][a-z0-9_]*` and contain at most 63 bytes.
 - Statements are single lines without parameters.
 - Supported statements are `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `GRANT`, `REVOKE`, `CREATE SLOT` and `DROP SLOT`.
+
+Put up to 64 semicolon-separated steps in one entry's `statement` to apply them as one unit. The steps must use one table or, for grant-only units, one grant target. Each step sees the preceding changes in that unit.
 
 The helper trims outer spaces and tabs.
 Case and interior spaces remain part of statement identity.
@@ -54,10 +56,10 @@ array
 | Lost reply | Retry the same named list when the server is available. |
 | Permission failure | Restore the inner statement's rights before retrying. |
 
-Earlier steps stay applied; the list is not one transaction and cannot run inside a transaction.
-Every retry needs the inner statement's rights, even when the step would skip.
-`listMigrations()` returns applied steps as `{ name, appliedMs, user, statement }`, in applied order.
-`SHOW MIGRATIONS` lists the records within your rights; `user` is null without `MANAGES USERS`.
+Each entry is submitted separately and earlier units stay applied if a later unit fails. Run migrations outside a transaction.
+Every retry needs the rights for every step, even when the unit would skip.
+`listMigrations()` returns one record per visible unit, in application order. Its `statement` is the full recorded text, `outcome` is `"applied"`, and `steps` holds the individual statements in order. The server can send null when it cannot parse a recorded statement. Older servers omit `outcome` and `steps`.
+The `user` field is null without `MANAGES USERS`.
 
 The pool has no `migrate` method.
 Use `pool.withClient((client) => client.migrate(steps), { schemaChanges: true })`. This lease drains earlier pool operations and invalidates the pool's cached schemas before other operations resume.

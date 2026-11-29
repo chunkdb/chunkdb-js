@@ -46,6 +46,17 @@ test("connection controls reject malformed listings and acknowledgments",async()
  finally {await client.close();await server.close();}
 });
 
+test("SHOW CONNECTIONS reports exact progress counters for CHECK TABLE", () => {
+ const record = { id: ":1\r\n", user: bulk("admin"), peer: bulk("127.0.0.1:42"), state: bulk("running"), statement: bulk("CHECK TABLE t") };
+ const progress = { files_done: ":9007199254740993\r\n", files_total: ":9007199254740994\r\n", bytes_done: ":0\r\n", bytes_total: ":0\r\n" };
+ const listing = (value: string) => parsed("*1\r\n" + map({ ...record, progress: value }));
+ assert.deepEqual(parseConnections(listing(map(progress)))[0].progress, {
+  filesDone: 9007199254740993n, filesTotal: 9007199254740994n, bytesDone: 0n, bytesTotal: 0n,
+ });
+ assert.equal(parseConnections(listing("_\r\n"))[0].progress, null);
+ assert.throws(() => parseConnections(listing(map({ ...progress, bytes_done: ":-1\r\n" }))), ChunkProtocolError);
+});
+
 test("statement timeout keeps explicit zero and checks request and reply bounds",async()=>{
  for(const value of [0,86400000,0n,86400000n]) {
   const server=await startFakeServer(({line})=>{assert.equal(line,`HELLO 3 WITH statement_timeout_ms = ${value}`);return FAKE_HELLO;});

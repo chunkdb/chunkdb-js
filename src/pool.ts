@@ -19,7 +19,10 @@ import type {
   ChunkAggregateResult,
   ChunkAggregateRow,
   ChunkAggregateSelector,
+  ChunkBackupOptions,
   ChunkBackupResult,
+  ChunkCheckTableResult,
+  ChunkCheckTableSelector,
   ChunkMigrationRecord,
   ChunkRestoreResult,
   ChunkTableStats,
@@ -73,6 +76,7 @@ import type {
   ChunkValue,
   ChunkWriteOptions,
   ChunkWatchOptions,
+  ChunkWatchPositionOptions,
   ChunkResumableWatchOptions,
 } from "./types.js";
 
@@ -269,6 +273,16 @@ export class ChunkPool {
     return new ChunkClient(this.clientOptions).watch(table, options);
   }
 
+  watchCatalog(options: ChunkWatchPositionOptions = {}): Promise<ChunkWatch> {
+    if (this.closing) return Promise.reject(new ChunkConnectionError("pool is closing", { phase: "connect" }));
+    return new ChunkClient(this.clientOptions).watchCatalog(options);
+  }
+
+  watchReplication(table: string, options: ChunkWatchPositionOptions = {}): Promise<ChunkWatch> {
+    if (this.closing) return Promise.reject(new ChunkConnectionError("pool is closing", { phase: "connect" }));
+    return new ChunkClient(this.clientOptions).watchReplication(table, options);
+  }
+
   /** A dedicated resumable watch, independent of pooled leases; close it separately. */
   watchResumable(table: string, options: ChunkResumableWatchOptions = {}): Promise<ChunkResumableWatch> {
     if (this.closing) return Promise.reject(new ChunkConnectionError("pool is closing", { phase: "connect" }));
@@ -337,6 +351,10 @@ export class ChunkPool {
 
   tableStats(name: string): Promise<ChunkTableStats> {
     return this.withClient(async (client) => await client.tableStats(name));
+  }
+
+  checkTable(name: string, selector?: ChunkCheckTableSelector): Promise<ChunkCheckTableResult> {
+    return this.withClient((client) => client.checkTable(name, selector));
   }
 
   compactTombstones(name: string, before: bigint): Promise<bigint> {
@@ -532,8 +550,12 @@ export class ChunkPool {
     return this.withClient(async (client) => await client.metrics());
   }
 
-  backup(destination: string): Promise<ChunkBackupResult> {
-    return this.withClient(async (client) => await client.backup(destination));
+  backup(destination: string, options: ChunkBackupOptions = {}): Promise<ChunkBackupResult> {
+    return this.withClient((client) => client.backup(destination, options));
+  }
+
+  applyReplication(wire: Uint8Array): Promise<"applied" | "skipped"> {
+    return this.withClient((client) => client.applyReplication(wire));
   }
 
   restoreTable(table: string, backup: string, options: { as?: string } = {}): Promise<ChunkRestoreResult> {

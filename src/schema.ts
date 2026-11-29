@@ -100,7 +100,7 @@ export function parseServerInfo(reply: ChunkReply): ChunkServerInfo {
     ...(entries.has("options") ? { options: Object.fromEntries([...mapOf(field(entries, "options", command), command)].filter(([key]) => ["client_name", "statement_timeout_ms", "default_tag"].includes(key)).map(([key, value]) => [key, optionValue(value, command, key)])) } : {}),
     ...(entries.has("not_applied") ? { notApplied: Object.fromEntries([...mapOf(field(entries, "not_applied", command), command)].map(([key, value]) => [key, { reason: textOf(field(mapOf(value, command), "reason", command), "reason", command) }])) } : {}),
     ...(entries.has("idle_timeout_ms") ? { idleTimeoutMs: integer("idle_timeout_ms") } : {}),
-    ...(entries.has("limits") ? { limits: Object.fromEntries([...mapOf(field(entries, "limits", command), command)].filter(([key]) => ["max_area_chunks", "max_area_response_bytes", "txn_max_written_chunks", "txn_max_read_chunks", "max_watches", "max_returning_rows", "max_expression_nodes"].includes(key)).map(([key, value]) => [key, integerOf(value, key, command)])) } : {}),
+    ...(entries.has("limits") ? { limits: Object.fromEntries([...mapOf(field(entries, "limits", command), command)].filter(([key]) => ["max_area_chunks", "max_area_response_bytes", "txn_max_written_chunks", "txn_max_read_chunks", "max_watches", "max_returning_rows", "max_expression_nodes", "max_message_bytes"].includes(key)).map(([key, value]) => [key, integerOf(value, key, command)])) } : {}),
   };
 }
 
@@ -123,7 +123,13 @@ function parseColumn(reply: ChunkReply, command: string): { column: ChunkColumn;
     required: booleanOf(field(entries, "required", command), `required of ${name}`, command),
     default: null,
   };
-  column.default = valueFromReply(column, field(entries, "default", command));
+  const defaultValue = field(entries, "default", command);
+  if (type.kind === "u" && type.bits === 64 && defaultValue.type === "bulk" && defaultValue.value.toString("utf8") === "COMMIT_TIME") {
+    if (column.nullable) throw malformed("DEFAULT COMMIT_TIME requires a non-null column", command);
+    column.defaultCommitTime = true;
+  } else {
+    column.default = valueFromReply(column, defaultValue);
+  }
   return { column, id: integerOf(field(entries, "id", command), `the id of ${name}`, command) };
 }
 
@@ -164,6 +170,8 @@ export function parseDescribe(reply: ChunkReply): TableLayout {
   if (chunk.width * chunk.height * (chunk.depth ?? 1) > 1_048_576) throw malformed("chunk has too many blocks", command);
   const options = mapOf(field(entries, "options", command), command);
   const option = (key: string) => field(options, key, command);
+  const follower = options.has("follower");
+  if (follower && !booleanOf(option("follower"), "follower", command)) throw malformed("follower must be true when present", command);
   const version = schemaVersionOf(field(entries, "version", command), command);
   return {
     schema: {
@@ -186,6 +194,9 @@ export function parseDescribe(reply: ChunkReply): TableLayout {
         varMaxChunkBytes: integerOf(option("var_max_chunk_bytes"), "var_max_chunk_bytes", command),
         feedBufferBytes: integerOf(option("feed_buffer_bytes"), "feed_buffer_bytes", command),
         slotMaxBytes: integerOf(option("slot_max_bytes"), "slot_max_bytes", command),
+        ...(follower ? { follower: true as const } : {}),
+        ...(options.has("expire_column") ? { expireColumn: textOf(option("expire_column"), "expire_column", command) } : {}),
+        ...(options.has("max_disk_bytes") ? { maxDiskBytes: uint64Of(option("max_disk_bytes"), "max_disk_bytes", command, false) } : {}),
       },
     },
     ids: parsed.map(({ id }) => id),
@@ -261,10 +272,10 @@ export function parseStatus(reply: ChunkReply): ChunkStatus {
     const table: ChunkTableStatus = { name: textOf(field(values, "name", command), "name", command), ...feature(item) };
     if (values.has("state")) {
       const state = textOf(field(values, "state", command), "state", command), reason = field(values, "reason", command);
-      if (state !== "ok" && state !== "fenced") throw malformed("invalid table state", command);
+      if (state !== "ok" && state !== "fenced" && state !== "frozen") throw malformed("invalid table state", command);
       table.state = state;
       table.reason = reason.type === "null" ? null : textOf(reason, "reason", command);
-      if ((state === "fenced") !== (table.reason !== null)) throw malformed("table state and reason disagree", command);
+      if ((state !== "ok") !== (table.reason !== null)) throw malformed("table state and reason disagree", command);
     }
     return table;
   }), activationPending: booleanOf(field(entries, "activation_pending", command), "activation_pending", command) };
@@ -279,10 +290,31 @@ export function parseStatus(reply: ChunkReply): ChunkStatus {
       return { name: textOf(field(values, "name", command), "name", command), reason: textOf(field(values, "reason", command), "reason", command) };
     });
   }
+  if (entries.has("archive")) {
+    const archive = mapOf(field(entries, "archive", command), command);
+    const mode = textOf(field(archive, "mode", command), "archive mode", command);
+    if (mode !== "dir" && mode !== "command") throw malformed("invalid archive mode", command);
+    const error = field(archive, "error", command);
+    const sealed = field(archive, "tables", command);
+    if (sealed.type !== "array") throw malformed("archive tables is not an array", command);
+    status.archive = {
+      mode,
+      lastSealMs: uint64Of(field(archive, "last_seal_ms", command), "last_seal_ms", command),
+      error: error.type === "null" ? null : textOf(error, "archive error", command),
+      stagedBytes: uint64Of(field(archive, "staged_bytes", command), "staged_bytes", command),
+      tables: sealed.items.map((item) => {
+        const values = mapOf(item, command);
+        return {
+          name: textOf(field(values, "name", command), "archive table name", command),
+          revision: uint64Of(field(values, "revision", command), "archive table revision", command),
+        };
+      }),
+    };
+  }
   return status;
 }
 
-function checksOf(reply: ChunkReply, command: string): Array<{ name: string; expression: string }> {
+export function checksOf(reply: ChunkReply, command: string): Array<{ name: string; expression: string }> {
   if (reply.type !== "array") throw malformed("checks is not an array", command);
   return reply.items.map((item) => {
     const values = mapOf(item, command);

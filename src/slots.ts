@@ -1,7 +1,7 @@
 import { ChunkProtocolError } from "./errors.js";
 import type { ChunkReply } from "./protocol.js";
 import { epochOf, int64Of, mapOf, textOf, uint64Of } from "./schema.js";
-import type { ChunkSlot } from "./types.js";
+import type { ChunkSlot, ChunkSlotPartition } from "./types.js";
 import { checkName, requestError } from "./values.js";
 
 export function slotName(name: string): string {
@@ -12,6 +12,27 @@ export function slotName(name: string): string {
 
 export function slotOwner(owner: string | undefined): string {
   return owner === undefined ? "" : ` OWNER ${checkName(owner, "a user name")}`;
+}
+
+const MAX_SLOT_PARTITIONS = 256;
+
+export function slotPartitionCount(count: number | undefined): string {
+  if (count === undefined) return "";
+  if (!Number.isInteger(count) || count < 1 || count > MAX_SLOT_PARTITIONS) {
+    throw requestError("PARTITIONS takes a count from 1 through 256", "CREATE SLOT");
+  }
+  return ` PARTITIONS ${count}`;
+}
+
+export function watchPartitions(partitions: readonly number[] | undefined, slot: string | undefined): string {
+  if (partitions === undefined) return "";
+  if (slot === undefined) throw requestError("PARTITION requires a slot", "WATCH");
+  if (!Array.isArray(partitions) || partitions.length === 0 || partitions.length > MAX_SLOT_PARTITIONS ||
+      new Set(partitions).size !== partitions.length ||
+      Array.from(partitions).some((partition) => !Number.isInteger(partition) || partition < 0 || partition >= MAX_SLOT_PARTITIONS)) {
+    throw requestError("PARTITION takes distinct partition numbers from 0 through 255", "WATCH");
+  }
+  return ` PARTITION ${partitions.join(", ")}`;
 }
 
 export function parseSlots(reply: ChunkReply): ChunkSlot[] {
@@ -97,6 +118,30 @@ export function parseSlots(reply: ChunkReply): ChunkSlot[] {
     if (peer !== undefined) slot.peer = peer.type === "null" ? null : textOf(peer, "peer", command);
     const lastAck = fields.get("last_ack_ms");
     if (lastAck !== undefined) slot.lastAckMs = lastAck.type === "null" ? null : uint64Of(lastAck, "last_ack_ms", command);
+    if (fields.has("partitions")) {
+      const partitions = field("partitions");
+      if (partitions.type !== "array" || partitions.items.length === 0 || partitions.items.length > MAX_SLOT_PARTITIONS) {
+        return malformed("invalid partition list");
+      }
+      slot.partitions = partitions.items.map((item, partition): ChunkSlotPartition => {
+        const values = mapOf(item, command);
+        const required = (name: string) => values.get(name) ?? malformed(`partition missing ${name}`);
+        if (uint64Of(required("partition"), "partition", command) !== BigInt(partition)) {
+          return malformed("unexpected partition number");
+        }
+        const attached = required("attached");
+        const peer = required("peer");
+        const lastAck = required("last_ack_ms");
+        if (attached.type !== "boolean") return malformed("partition attached is not a boolean");
+        return {
+          partition,
+          acked: uint64Of(required("acked"), "partition acked", command),
+          attached: attached.value,
+          peer: peer.type === "null" ? null : textOf(peer, "partition peer", command),
+          lastAckMs: lastAck.type === "null" ? null : uint64Of(lastAck, "partition last_ack_ms", command),
+        };
+      });
+    }
     return slot;
   });
 }

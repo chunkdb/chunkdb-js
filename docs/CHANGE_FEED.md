@@ -44,7 +44,33 @@ Change events also include nullable bytes `tag`, nullable uint64 `txn`, and type
 Progress events report the completed frontier, including quiet or filtered streams.
 CHUNKS events carry versioned raw forms, with null forms for deletion.
 On servers advertising `messages`, change and CHUNKS events from a commit with `PUBLISH` include `messages`. Each message has a string `channel` and a binary `payload` as a `Buffer`. A message-only commit can have empty data arrays.
-The decoder recognizes the catalog events of WATCH CATALOG, which a table watch does not receive; the client has no method that sends WATCH CATALOG.
+
+Pass `publish: { channel, payload }` to a block or chunk write, including writes inside a transaction. A transaction can publish one message at COMMIT. The payload is UTF-8 text or bytes, up to 16,384 bytes. The channel is 1 to 63 lowercase ASCII letters, digits, underscores or dots and starts with a letter or underscore. The server must have the `messages` table feature enabled.
+
+```ts docs-check
+const messageWatch = await client.watch("world_js");
+try {
+  await client.setBlock(1, 0, { light: 10 }, {
+    table: "world_js",
+    publish: { channel: "world.changed", payload: Buffer.from([1, 0]) },
+  });
+  for await (const event of messageWatch) {
+    if (event.kind === "resync") throw new Error("rebuild state before continuing");
+    if (event.kind !== "change") continue;
+    const message = event.messages?.find(({ channel }) => channel === "world.changed");
+    if (message === undefined) continue;
+    console.log(message.channel, message.payload.toString("hex"));
+    break;
+  }
+} finally {
+  await messageWatch.close();
+}
+```
+
+```output
+world.changed 0100
+```
+
 Resync events identify the position from which you must rebuild state, with nullable `parentEpoch` and `forkRevision` lineage.
 Unknown push kinds are fully decoded and ignored without consuming an ordinary reply or advancing ACK eligibility.
 Use `area` for inclusive chunk coordinates, `columns` for projection, `noBefore` to omit before rows, or `chunks` for raw forms.
@@ -70,6 +96,29 @@ A plain watch can exhaust its retained history between connections. The iterator
 Both watch iterators accept `replaceAreas({ area })`, `replaceAreas({ area3D })`, `replaceAreas({ areas })` or `replaceAreas({ areas3D })` on an ordinary watch when the server advertises `watch_area_replace`. Keep consuming while the replacement is pending so earlier pushes can drain. The promise returns the cut `{ epoch, revision }` between the old and new filters. Earlier pushes may still be in the iterator's queue. Read newly watched areas after the reply and apply pushes above the chunk versions you read. [WATCH AREA reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/FEED.md)
 
 If the connection drops before confirming a replacement, `watchResumable` reattaches with the previous confirmed areas. After confirmation it drains the queued old-filter pushes through the cut before reattaching with the new areas. If a connection loss prevents decoding an earlier push, the iterator returns `resync` at the cut so the application can rebuild state.
+
+## Watch the catalog
+
+`client.watchCatalog({ after: savedPosition })` and `pool.watchCatalog(...)` open a dedicated catalog stream. Omit `after` to start with a snapshot. You need MONITOR or ADMIN on `*`. User and grant records require MANAGES USERS.
+
+A `catalog` event contains table, user and slot entries, each with an action, name and the server's RESP3 `data` map (null for drops). A table rename or drop can include changes to the user records whose grants move or disappear. `whole: true` marks a snapshot that includes every table identity. Older servers can omit `whole`.
+
+To reconnect, pass the last applied catalog or progress position. A `resync` is followed by a new snapshot. If disconnected before applying that snapshot, reconnect without `after`. With the directory feature `catalog_revision`, the exact current position can resume across a server restart.
+
+## Watch replication
+
+`client.watchReplication(table, { after: savedPosition })` and `pool.watchReplication(...)` open a dedicated single-table replication stream. The server needs to advertise `replication_watch`, and the login needs REPLICATION on `*`. Omit `after` to start at the server's current position.
+
+| Event | Data |
+|---|---|
+| `replication` | A commit's position, time, user, schema version and changed chunks. A chunk has a complete form or exact parameter bytes for its rows in schema order. A null form means the chunk became empty. A null block row means deletion. |
+| `schema` | Block and chunk columns with their IDs, current checks and ordered `step` metadata. Step defaults use parameter bytes. |
+| `collect`, `compact` | Collected empty chunks with their original versions and times, or the exclusive tombstone bound. |
+| `progress`, `resync` | A newer position, or a request to rebuild the mirror from a fresh copy. |
+
+For a follower seeded at the appropriate cut and schema, pass the received `wire` of a `replication` or `progress` event to `followerClient.applyReplication(event.wire)`. This sends `APPLY $1` and returns `"applied"` or `"skipped"`. APPLY accepts commit and progress frames. Handle schema changes, collection, compaction and resync according to the server reference.
+
+Close either stream explicitly or break out of `for await`. Reconnect by opening a new stream with your saved position. See the [server feed reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/FEED.md#watch-replication) for capture, restore and resume rules.
 
 ## Fill an area and watch a change
 

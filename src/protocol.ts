@@ -49,9 +49,11 @@ export interface ArrayReply {
 export interface PushReply {
   type: "push";
   items: ChunkReply[];
+  /** Exact frame bytes on replication commits and progress, when requested by the reader. */
+  wire?: Buffer;
 }
 
-const WATCH_PUSH_KINDS = ["schema", "change", "progress", "resync", "chunks", "catalog"] as const;
+const WATCH_PUSH_KINDS = ["schema", "change", "progress", "resync", "chunks", "catalog", "replication", "collect", "compact"] as const;
 const watchPushKinds: ReadonlySet<string> = new Set(WATCH_PUSH_KINDS);
 
 export function isWatchPushKind(kind: string): kind is (typeof WATCH_PUSH_KINDS)[number] {
@@ -149,7 +151,7 @@ type ReplyShape = ReplyLimits["shape"] | "watch" | "messages" | "message" | "mes
 interface ScanBudget { limits: ReplyLimits; slots: number }
 
 const MAX_WATCH_MESSAGE_CHANNEL_BYTES = 63;
-const MAX_WATCH_MESSAGE_BYTES = 16 * 1024;
+export const MAX_WATCH_MESSAGE_BYTES = 16 * 1024;
 
 export function watchMessageIndex(kind: string): number | undefined {
   if (kind === "change") return 10;
@@ -456,7 +458,7 @@ export class ReplyReader {
   }
 
   /** The next complete reply, or null. */
-  next(limits?: ReplyLimits, watchMessages = false): ChunkReply | null {
+  next(limits?: ReplyLimits, watchMessages = false, captureReplication = false): ChunkReply | null {
     if (limits !== undefined && (!Number.isSafeInteger(limits.maxBytes) || limits.maxBytes <= 0 || !Number.isSafeInteger(limits.maxAreaChunks) || limits.maxAreaChunks <= 0)) {
       throw protocolError("invalid GET AREA reply limits");
     }
@@ -472,6 +474,11 @@ export class ReplyReader {
       return null;
     }
     const { reply } = readReply(view, 0);
+    if (captureReplication && reply.type === "push") {
+      const head = reply.items[0];
+      const kind = head?.type === "bulk" ? head.value.toString("utf8") : undefined;
+      if (kind === "replication" || kind === "progress") reply.wire = Buffer.from(view.subarray(0, scanned));
+    }
     this.start += scanned;
     this.need = 1;
     if (this.start === this.end) {

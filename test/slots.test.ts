@@ -5,6 +5,8 @@ import { FAKE_HELLO, startFakeServer } from "./fake-server";
 
 const epoch = "0123456789abcdef0123456789abcdef";
 const bulk = (value: string) => `$${Buffer.byteLength(value)}\r\n${value}\r\n`;
+const map = (fields: Record<string, string>) =>
+  `%${Object.keys(fields).length}\r\n${Object.entries(fields).map(([key, value]) => bulk(key) + value).join("")}`;
 function slot(fields: Record<string, string> = {}): string {
   const values = { table: bulk("t"), name: bulk("consumer"), epoch: bulk(epoch), acked: ":9007199254740993\r\n",
     retained_bytes: ":18446744073709551615\r\n", lost: "#t\r\n", ...fields };
@@ -140,5 +142,42 @@ test("SHOW SLOTS refuses an oversized area count before decoding its entries", a
   const client = new ChunkClient({ port: server.port });
   try {
     await assert.rejects(client.listSlots(), (error: unknown) => error instanceof ChunkProtocolError && error.message.includes("invalid area list"));
+  } finally { await client.close(); await server.close(); }
+});
+
+test("slots accept several areas and a partition count and list each written position", async () => {
+  const position = 9007199254740993n;
+  const attached = map({ partition: ":0\r\n", acked: `:${position + 1n}\r\n`, attached: "#t\r\n",
+    peer: bulk("[::1]:4242"), last_ack_ms: ":123\r\n" });
+  const idle = map({ partition: ":1\r\n", acked: `:${position}\r\n`, attached: "#f\r\n", peer: "_\r\n", last_ack_ms: "_\r\n" });
+  const filters = map({ area: "_\r\n", areas: "*2\r\n*4\r\n:0\r\n:0\r\n:1\r\n:1\r\n*4\r\n:3\r\n:3\r\n:4\r\n:4\r\n",
+    columns: "_\r\n", column_ids: "_\r\n", no_before: "#f\r\n", chunks: "#f\r\n" });
+  const record = { table: bulk("t"), name: bulk("consumer"), epoch: bulk(epoch), acked: `:${position}\r\n`,
+    revision: `:${position + 2n}\r\n`, lag_revisions: ":2\r\n", retained_bytes: ":10\r\n", attached: "#t\r\n",
+    peer: bulk("[::1]:4242"), last_ack_ms: ":123\r\n", lost: "#f\r\n", lost_reason: "_\r\n", filters,
+    owner: "_\r\n", partitions: "*2\r\n" + attached + idle };
+  const server = await startFakeServer(({ line }) => {
+    if (line === "HELLO 3") return FAKE_HELLO;
+    if (line === "CREATE SLOT 'consumer' ON t AREA 0 0 TO 1 1, AREA 3 3 TO 4 4 PARTITIONS 2") return "+OK\r\n";
+    if (line === "SHOW SLOTS ON t") return "*1\r\n" + map(record);
+    if (line === "SHOW SLOTS ON t PREFIX 'bad'") return "*1\r\n" + map({ ...record, name: bulk("bad"), partitions: "*2\r\n" + attached + attached });
+    throw new Error(line);
+  });
+  const client = new ChunkClient({ port: server.port });
+  try {
+    await client.createSlot("t", "consumer", { partitions: 2, areas: [{ cx0: 0, cy0: 0, cx1: 1, cy1: 1 }, { cx0: 3, cy0: 3, cx1: 4, cy1: 4 }] });
+    for (const partitions of [0, 257, 1.5]) await assert.rejects(client.createSlot("t", "consumer", { partitions }), ChunkProtocolError);
+    for (const partitions of [[], [0, 0], [-1], [256], [0.5]]) {
+      await assert.rejects(client.watch("t", { slot: "consumer", partitions }), ChunkProtocolError);
+    }
+    await assert.rejects(client.watch("t", { partitions: [0] }), ChunkProtocolError);
+    const [result] = await client.listSlots("t");
+    assert.equal(result.acked, position);
+    assert.deepEqual(result.filters?.areas, [[0n, 0n, 1n, 1n], [3n, 3n, 4n, 4n]]);
+    assert.deepEqual(result.partitions, [
+      { partition: 0, acked: position + 1n, attached: true, peer: "[::1]:4242", lastAckMs: 123n },
+      { partition: 1, acked: position, attached: false, peer: null, lastAckMs: null },
+    ]);
+    await assert.rejects(client.listSlots("t", "bad"), ChunkProtocolError);
   } finally { await client.close(); await server.close(); }
 });

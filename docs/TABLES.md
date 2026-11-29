@@ -53,13 +53,21 @@ See [server tables reference](https://github.com/chunkdb/chunkdb/blob/main/docs/
 | `varMaxChunkBytes` | combined encoded block and chunk-metadata variable-value byte budget per chunk |
 | `feedBufferBytes` | positive byte budget for the table's in-memory feed; server default 64 MiB |
 | `slotMaxBytes` | positive retained byte budget for the table's durable slots; server default 1 GiB |
+| `maxDiskBytes` | file byte limit for the table, as a safe integer or bigint. Zero removes it. |
+| `expireColumn` | name of the u64 block column holding expiry times in Unix milliseconds. An empty string disables expiry. |
 
-`describe` reports effective feed and slot limits.
+`describe` reports effective feed and slot limits, plus `maxDiskBytes` as bigint and `expireColumn` when set.
 Omitted options use the server's configured defaults.
+
+Use `{ name: "updated", type: "u64", defaultCommitTime: true }` to stamp the last modifying commit time in a block column. For an existing column, use `{ kind: "setCommitTimeDefault", column: "updated" }` with `alterTable`. DESCRIBE and watch schemas mark these columns with `defaultCommitTime: true`.
+On a primary table, the server sweeps blocks whose expiry column holds a positive time at or before now. The change feed attributes those deletes to `@expire`.
+
+To create a follower, pass the primary's epoch as `follower` in the table definition. `describe().options.follower` is true on followers. See [watch replication](CHANGE_FEED.md#watch-replication) for server rights and applying commits.
 
 `listTables()` lists tables visible to you.
 `swapTables(first, second)` exchanges two table names; `recoverTable(name)` serves a fenced table again.
-`tableStats(name)` returns the epoch, completed revision, dimensions, retained tombstones and retained-deletion floor, and the counts `chunks`, `loadedChunks`, `files`, `diskBytes`, `slots` and `watches`; `files` and `diskBytes` list the table directory, so their cost grows with its file count.
+Dropping a table removes its specific grants. SWAP TABLES, RENAME TO and RESTORE TABLE can invalidate previously read chunk versions even when the statement fails. Read the chunk again before retrying a conditional write.
+`tableStats(name)` returns the epoch, completed revision, dimensions, retained tombstones, retained-deletion floor and counts of chunks, loaded chunks, files, slots and watches. `cacheBytes`, `historyBytes` and `feedBytes` track memory. `openTransactions` counts transactions using the table. The disk listing reports `diskBytes`, `imageBytes`, `walBytes`, `archiveBytes` and `indexBytes`. Its cost grows with the number of files. Counters are bigint.
 `compactTombstones(name, before)` forgets retained deletions below a revision and returns the new floor.
 `describe(table?)` returns their schema, geometry and options.
 Schema changes require `ADMIN`; [users](USERS.md) explains table rights.

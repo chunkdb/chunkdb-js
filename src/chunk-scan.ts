@@ -95,7 +95,7 @@ export async function* scanAllChunks3D(source: { scanChunks3D(options: ChunkScan
   let after: ChunkCoord3D | undefined;
   let epoch = options.epoch;
   while (true) {
-    const page = await source.scanChunks3D({ table: options.table, limit: options.limit, epoch, after });
+    const page = await source.scanChunks3D({ table: options.table, limit: options.limit, area: options.area, epoch, after });
     epoch ??= page.epoch;
     for (const { cx, cy, cz } of page.chunks) { after = { cx, cy, cz }; yield { cx, cy, cz }; }
     if (!page.more) return;
