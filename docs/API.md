@@ -50,6 +50,7 @@ A chunk version identifies committed state and orders writes within the same tab
 | `watchCatalog({ after? }?)`, `watchReplication(table, { after? }?)` | dedicated [catalog and replication streams](CHANGE_FEED.md#watch-the-catalog) |
 | `applyReplication(wire)` | `"applied"` or `"skipped"` for a replication commit or progress frame |
 | `watchResumable(table, watchOptions?)` | `ChunkResumableWatch` async iterator with bounded reconnects |
+| `watchReplicationResumable(table, positionOptions?)` | `ChunkResumableWatch` async iterator that resumes the [replication feed](CHANGE_FEED.md#watch-replication) |
 | `watchCatalogResumable({ after?, maxReconnectAttempts?, initialReconnectDelayMs?, maxReconnectDelayMs? }?)` | `ChunkResumableWatch` async iterator that rebuilds the [catalog view](CHANGE_FEED.md#watch-the-catalog) on reconnect |
 | `createSlot(table, name, slotOptions?)`, `dropSlot(table, name)`, `listSlots(table?, prefix?)` | slot administration / `ChunkSlot[]` |
 | `enableFeature(name)`, `showStatus()` | feature activation with ADMIN on `*` / [server status](PROTOCOL.md#explicit-features) with MONITOR or ADMIN on `*` |

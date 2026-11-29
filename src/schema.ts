@@ -86,6 +86,11 @@ export function parseServerInfo(reply: ChunkReply): ChunkServerInfo {
   const entries = mapOf(reply, command);
   const integer = (key: string) => integerOf(field(entries, key, command), key, command);
   const signature = field(entries, "server_signature", command);
+  const replication = entries.has("replication") ? mapOf(field(entries, "replication", command), command) : undefined;
+  const role = replication === undefined ? undefined : textOf(field(replication, "role", command), "role", command);
+  if (role !== undefined && role !== "primary" && role !== "follower" && role !== "mixed" && role !== "unknown") {
+    throw malformed("invalid replication role", command);
+  }
   return {
     protocol: integer("protocol"),
     serverVersion: textOf(field(entries, "server_version", command), "server_version", command),
@@ -95,6 +100,8 @@ export function parseServerInfo(reply: ChunkReply): ChunkServerInfo {
     maxResponseBytes: integer("max_response_bytes"),
     maxScanLimit: integer("max_scan_limit"),
     serverSignature: signature.type === "null" ? null : textOf(signature, "server_signature", command),
+    ...(replication === undefined || role === undefined ? {} : { replication: { role,
+      readOnly: booleanOf(field(replication, "read_only", command), "read_only", command) } }),
     ...(entries.has("connection_id") ? { connectionId: uint64Of(field(entries, "connection_id", command), "connection_id", command, false) } : {}),
     ...(entries.has("features") ? { features: stringArray(field(entries, "features", command), command) } : {}),
     ...(entries.has("options") ? { options: Object.fromEntries([...mapOf(field(entries, "options", command), command)].filter(([key]) => ["client_name", "statement_timeout_ms", "default_tag"].includes(key)).map(([key, value]) => [key, optionValue(value, command, key)])) } : {}),
@@ -277,6 +284,12 @@ export function parseStatus(reply: ChunkReply): ChunkStatus {
       table.reason = reason.type === "null" ? null : textOf(reason, "reason", command);
       if ((state !== "ok") !== (table.reason !== null)) throw malformed("table state and reason disagree", command);
     }
+    if (values.has("role")) {
+      const role = textOf(field(values, "role", command), "role", command);
+      if (role !== "primary" && role !== "follower") throw malformed("invalid table role", command);
+      table.role = role;
+    }
+    if (values.has("epoch")) table.epoch = epochOf(field(values, "epoch", command), command);
     return table;
   }), activationPending: booleanOf(field(entries, "activation_pending", command), "activation_pending", command) };
   if (entries.has("version")) status.version = textOf(field(entries, "version", command), "version", command);

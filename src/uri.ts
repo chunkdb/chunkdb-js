@@ -1,14 +1,57 @@
+import net from "node:net";
 import { ChunkConnectionError } from "./errors.js";
-import type { ChunkScheme, ParsedChunkUri } from "./types.js";
+import type { ChunkAddress, ChunkScheme, ParsedChunkUri } from "./types.js";
 
-const DEFAULT_PORT = 4242;
+export const DEFAULT_PORT = 4242;
+const MAX_ADDRESSES = 8;
+export type Endpoint = Required<ChunkAddress>;
+
+export function resolveAddresses(addresses: readonly ChunkAddress[]): Endpoint[] {
+  const invalid = (message: string): never => { throw new ChunkConnectionError(message, { phase: "connect" }); };
+  if (!Array.isArray(addresses) || addresses.length === 0 || addresses.length > MAX_ADDRESSES) {
+    return invalid(`addresses needs 1 to ${MAX_ADDRESSES} endpoints`);
+  }
+  const seen = new Set<string>();
+  return Array.from(addresses, (address: ChunkAddress) => {
+    const host = address?.host, port = address?.port ?? DEFAULT_PORT;
+    if (typeof host !== "string" || host === "" || /[\s\x00-\x1f,/@?#\\\[\]%]/.test(host) ||
+        (host.includes(":") && net.isIP(host) !== 6)) {
+      return invalid("each address needs a hostname or an IP address (without IPv6 brackets in options)");
+    }
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return invalid("each address needs a port from 1 to 65535");
+    const key = `${host.toLowerCase()}:${port}`;
+    if (seen.has(key)) return invalid("addresses contains a duplicate endpoint");
+    seen.add(key);
+    return { host, port };
+  });
+}
 
 export function parseChunkUri(uri: string): ParsedChunkUri {
+  const authority = typeof uri === "string" ? /^(chunks?:\/\/)([^/?#]*)([\s\S]*)$/i.exec(uri.trim()) : null;
+  if (authority !== null) {
+    const [, prefix, loginAndHosts, suffix] = authority;
+    const loginEnd = loginAndHosts.lastIndexOf("@") + 1;
+    const hosts = loginAndHosts.slice(loginEnd).split(",");
+    if (hosts.length > 1) {
+      if (hosts.length > MAX_ADDRESSES || hosts.some((host) => host.endsWith(":"))) {
+        throw new ChunkConnectionError(`use up to ${MAX_ADDRESSES} comma-separated host[:port] addresses`, { phase: "connect" });
+      }
+      const addresses = resolveAddresses(hosts.map((host) => {
+        const address = parseSingleChunkUri(`${prefix}${host}/`);
+        return { host: address.host, port: address.port };
+      }));
+      return { ...parseSingleChunkUri(`${prefix}${loginAndHosts.slice(0, loginEnd)}${hosts[0]}${suffix}`), addresses };
+    }
+  }
+  return parseSingleChunkUri(uri);
+}
+
+function parseSingleChunkUri(uri: string): ParsedChunkUri {
   let parsed: URL;
   try {
     parsed = new URL(uri);
   } catch (error) {
-    throw new ChunkConnectionError(`invalid chunk URI: ${uri}; use the form chunk://user:password@host:4242/table, or chunks:// for TLS`, {
+    throw new ChunkConnectionError("invalid chunk URI; use the form chunk://user:password@host:4242/table, or chunks:// for TLS", {
       phase: "connect",
       cause: error,
     });
@@ -88,7 +131,7 @@ export function formatChunkUri(uri: ParsedChunkUri): string {
     }
     auth += "@";
   }
-  const host = uri.host.includes(":") ? `[${uri.host}]` : uri.host;
+  const hosts = (uri.addresses ?? [uri]).map(({ host, port }) => `${host.includes(":") ? `[${host}]` : host}:${port}`).join(",");
   const path = uri.path === "" ? "/" : uri.path;
-  return `${scheme}://${auth}${host}:${uri.port}${path}`;
+  return `${scheme}://${auth}${hosts}${path}`;
 }

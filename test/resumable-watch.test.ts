@@ -14,6 +14,11 @@ const bulk = (value: string) => `$${Buffer.byteLength(value)}\r\n${value}\r\n`;
 const position = (revision: number, id = epoch) => ({ epoch: id, revision: BigInt(revision) });
 const replyPosition = (revision: number, id = epoch) => `%2\r\n${bulk("epoch")}${bulk(id)}${bulk("revision")}:${revision}\r\n`;
 const progress = (revision: number, id = epoch) => `>3\r\n${bulk("progress")}${bulk(id)}:${revision}\r\n`;
+const schema = (revision: number) =>
+  `>2\r\n${bulk("schema")}%6\r\n${bulk("epoch")}${bulk(epoch)}${bulk("revision")}:${revision}\r\n` +
+  `${bulk("schema_version")}:2\r\n${bulk("dims")}:2\r\n${bulk("columns")}*1\r\n%6\r\n` +
+  `${bulk("id")}:1\r\n${bulk("name")}${bulk("id")}${bulk("type")}${bulk("u10")}` +
+  `${bulk("null")}#f\r\n${bulk("required")}#t\r\n${bulk("default")}_\r\n${bulk("chunk_columns")}*0\r\n`;
 const resync = (revision: number, id = epoch) => `>5\r\n${bulk("resync")}${bulk(id)}:${revision}\r\n_\r\n_\r\n`;
 const catalog = (revision: number, id: string, whole: boolean, events: string[] = []) =>
   `>8\r\n${bulk("catalog")}${bulk(id)}:${revision}\r\n:1\r\n_\r\n*${events.length}\r\n${events.join("")}_\r\n#${whole ? "t" : "f"}\r\n`;
@@ -62,6 +67,51 @@ test("plain reconnect uses delivered progress and then the resync epoch", { time
     sockets[1].end();
     assert.deepEqual((await next(watch)).position, position(10, nextEpoch));
     assert.deepEqual(watch.start, position(1));
+  } finally { await watch.close(); await client.close(); await server.close(); }
+});
+
+test("plain reconnect uses a delivered schema revision at the retained floor", { timeout: 5000 }, async () => {
+  let initial!: Socket;
+  const server = await startFakeServer(({ line }, socket) => {
+    if (line === "HELLO 3") return FAKE_HELLO;
+    if (line === "DESCRIBE t") return describeReply("u8");
+    if (line === "UNWATCH") return "+OK\r\n";
+    if (line === "WATCH t") {
+      initial = socket;
+      return replyPosition(8) + progress(9) + schema(10);
+    }
+    if (line === `WATCH t AFTER ${epoch} 10`) return replyPosition(10) + progress(11);
+    return replyPosition(9) + resync(11, epoch);
+  });
+  const client = new ChunkClient({ port: server.port });
+  const watch = await client.watchResumable("t", fast);
+  try {
+    assert.deepEqual(await next(watch), { kind: "progress", position: position(9) });
+    const event = await next(watch);
+    assert.equal(event.kind, "schema");
+    assert.deepEqual(event.position, position(10));
+    initial.end();
+    assert.deepEqual(await next(watch), { kind: "progress", position: position(11) });
+    assert.deepEqual(server.requests.filter(({ line }) => line.startsWith("WATCH ")).map(({ line }) => line),
+      ["WATCH t", `WATCH t AFTER ${epoch} 10`]);
+  } finally { await watch.close(); await client.close(); await server.close(); }
+});
+
+test("a schema event does not advance the slot ACK limit", { timeout: 5000 }, async () => {
+  const server = await startFakeServer(({ line }) => {
+    if (line === "HELLO 3") return FAKE_HELLO;
+    if (line === "DESCRIBE t") return describeReply("u8");
+    if (line === "UNWATCH") return "+OK\r\n";
+    if (line === "WATCH t SLOT 's'") return replyPosition(8) + progress(9) + schema(10);
+    return null;
+  });
+  const client = new ChunkClient({ port: server.port });
+  const watch = await client.watchResumable("t", { ...fast, slot: "s" });
+  try {
+    assert.equal((await next(watch)).kind, "progress");
+    assert.equal((await next(watch)).kind, "schema");
+    await assert.rejects(watch.ack(position(10)), /ACK exceeds the last returned/);
+    assert.equal(server.requests.some(({ line }) => line.startsWith("ACK ")), false);
   } finally { await watch.close(); await client.close(); await server.close(); }
 });
 

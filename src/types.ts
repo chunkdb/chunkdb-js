@@ -4,11 +4,19 @@ import type { ChunkExpr } from "./conditions.js";
 
 export type ChunkScheme = "chunk" | "chunks";
 
+export interface ChunkAddress {
+  host: string;
+  /** Defaults to 4242. */
+  port?: number;
+}
+
 export interface ParsedChunkUri {
   scheme: ChunkScheme;
   secure: boolean;
   host: string;
   port: number;
+  /** The full ordered list for a URI with several addresses. */
+  addresses?: readonly Required<ChunkAddress>[];
   /** The user, or `""` for none. */
   user: string;
   /** The password, or `""` for none. */
@@ -19,6 +27,8 @@ export interface ParsedChunkUri {
 export interface ChunkClientOptions {
   host?: string;
   port?: number;
+  /** Ordered addresses for one table. Overrides URI addresses and cannot be combined with host or port. */
+  addresses?: readonly ChunkAddress[];
   uri?: string;
   /**
    * The user to log in as (SCRAM-SHA-256); wins over the URI's. Without a
@@ -116,7 +126,7 @@ export interface ChunkServerInfo {
   notApplied?: Record<string, { reason: string }>;
   idleTimeoutMs?: number;
   limits?: Record<string, number>;
-
+  replication?: { role: "primary" | "follower" | "mixed" | "unknown"; readOnly: boolean };
 }
 
 /** A right on a table: `ADMIN` includes `WRITE`, which includes `READ`. */
@@ -191,7 +201,13 @@ export interface ChunkBlockMetadata {
 export interface ChunkAreaMetadata<T> { schemaVersion: bigint; entries: T[] }
 export interface ChunkFeatureStatus { enabled: string[]; compat: bigint; roCompat: bigint; incompat: bigint }
 /** A table in SHOW STATUS; fenced and frozen tables have a reason. */
-export interface ChunkTableStatus extends ChunkFeatureStatus { name: string; state?: "ok" | "fenced" | "frozen"; reason?: string | null }
+export interface ChunkTableStatus extends ChunkFeatureStatus {
+  name: string;
+  state?: "ok" | "fenced" | "frozen";
+  reason?: string | null;
+  role?: "primary" | "follower";
+  epoch?: string;
+}
 export interface ChunkArchiveStatus {
   mode: "dir" | "command";
   lastSealMs: bigint;

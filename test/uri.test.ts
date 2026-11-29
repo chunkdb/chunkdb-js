@@ -60,6 +60,32 @@ test("format chunk URI", () => {
   assert.equal(formatChunkUri({ ...parseChunkUri(text), user: "", password: "" }), "chunk://127.0.0.1:4242/");
 });
 
+test("multi-address URI shares login, TLS and table and preserves host order", () => {
+  const uri = "chunks://bot:p%2Ca%40ss@one,[::1]:4321,two:4322/t";
+  const parsed = parseChunkUri(uri);
+  assert.equal(parsed.secure, true);
+  assert.equal(parsed.password, "p,a@ss");
+  assert.equal(parsed.host, "one");
+  assert.equal(parsed.port, 4242);
+  assert.deepEqual(parsed.addresses, [
+    { host: "one", port: 4242 }, { host: "::1", port: 4321 }, { host: "two", port: 4322 },
+  ]);
+  assert.equal(formatChunkUri(parsed), "chunks://bot:p%2Ca%40ss@one:4242,[::1]:4321,two:4322/t");
+  assert.equal(new ChunkClient({ uri }).uri(), "chunks://bot@one:4242,[::1]:4321,two:4322/t");
+  assert.equal(new ChunkClient({ uri, addresses: [{ host: "::2" }], table: "other" }).uri(), "chunks://bot@[::2]:4242/other");
+  assert.equal(parseChunkUri("chunk://bot:p,a@one/t").addresses, undefined);
+});
+
+test("invalid address lists and targets are rejected before connecting", () => {
+  for (const uri of ["chunk://a,,b/t", "chunk://a,b:0/t", "chunk://a,b:/t", "chunk://a:7,a:7/t", "chunk://a,b/"]) {
+    assert.throws(() => new ChunkClient({ uri }));
+  }
+  assert.throws(() => new ChunkClient({ addresses: [] }), /1 to 8/);
+  assert.throws(() => new ChunkClient({ addresses: [{ host: "[::1]" }] }), /without IPv6 brackets/);
+  assert.throws(() => new ChunkClient({ addresses: [{ host: "a" }], port: 4242 }), /addresses or host and port/);
+  assert.throws(() => new ChunkClient({ uri: "chunk://a,b/t", connectTimeoutMs: 0 }), /connectTimeoutMs/);
+});
+
 test("options win over URI credentials, and uri() leaves the password out", () => {
   const client = new ChunkClient({ uri: "chunk://bot:secret@127.0.0.1:4242/" });
   assert.equal(client.uri(), "chunk://bot@127.0.0.1:4242/");

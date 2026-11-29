@@ -199,15 +199,17 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
   private projection?: WatchProjection;
 
   static async open(createClient: () => ChunkClient, table: string, options: ChunkWatchOptions,
-    resume?: { signal: AbortSignal; projection?: WatchProjection; slotEpoch?: string }, mode: WatchMode = "table"): Promise<ChunkWatch> {
+    resume?: { signal: AbortSignal; projection?: WatchProjection; slotEpoch?: string }, mode: WatchMode = "table",
+    describeOnStream = false): Promise<ChunkWatch> {
     let statement = statementOf(table, options, mode);
     let columnNames = options.columns === undefined ? undefined : [...options.columns];
     const stream = createClient();
-    const descriptions = mode === "table" ? createClient() : null;
+    const descriptions = mode === "table" ? (describeOnStream ? stream : createClient()) : null;
     let watch: ChunkWatch | null = null;
     const early: Array<PushReply | Error> = [];
     let earlyFailure: Error | null = null;
-    const abort = () => { void Promise.all([stream.close(), descriptions?.close()]); };
+    const closeDescriptions = () => descriptions !== stream ? descriptions?.close() : undefined;
+    const abort = () => { void Promise.all([stream.close(), closeDescriptions()]); };
     resume?.signal.addEventListener("abort", abort, { once: true });
     try {
       resume?.signal.throwIfAborted();
@@ -217,7 +219,7 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
         statement = statementOf(table, { ...options, columns: columnNames });
       }
       // Ordinary connections occupy statement workers; release this one before WATCH.
-      if (descriptions !== null) await descriptions.close();
+      await closeDescriptions();
       const reply = await stream[kWatchStream](statement, (push) => {
         if (watch === null) {
           early.push(push);
@@ -257,7 +259,7 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
       if (earlyFailure !== null) watch.fail(earlyFailure);
       return watch;
     } catch (error) {
-      await Promise.all([stream.close(), descriptions?.close()]);
+      await Promise.all([stream.close(), closeDescriptions()]);
       throw error;
     } finally {
       resume?.signal.removeEventListener("abort", abort);
