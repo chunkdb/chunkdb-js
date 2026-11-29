@@ -2,7 +2,7 @@ import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import net from "node:net";
 import {
-  ChunkClient, ChunkConnectionError, ChunkInvalidArgumentError, ChunkPool, ChunkProtocolError, ChunkServerError, encodeStatement,
+  ChunkCancelledError, ChunkClient, ChunkConnectionError, ChunkInvalidArgumentError, ChunkPool, ChunkProtocolError, ChunkServerError, encodeStatement,
 } from "../src/index";
 import { FAKE_HELLO, describeReply, startFakeServer } from "./fake-server";
 
@@ -104,7 +104,7 @@ for (const [code, detail] of [
   ["PROTOCOL", "reason=parameter_framing updated wording"],
   ["PROTOCOL", "reason=protocol generic framing error"],
   ["PROTOCOL", "legacy framing error"],
-  ["BUSY", "reason=input_budget updated wording"],
+  ["BUSY", "reason=input_budget input byte budget is full"],
   ["BUSY", "reason=request_line_budget updated wording"],
   ["INVALID_ARGUMENT", "reason=statement_parameter_limit updated wording"],
   ["CANCELLED", "reason=connection_killed applied=false updated wording"],
@@ -185,6 +185,42 @@ test("ordinary error codes and former closing text leave the pipeline usable", a
     assert.equal(await client.ping(), "PONG");
     assert.equal(server.connections, 1);
   } finally { await client.close(); await server.close(); }
+});
+
+test("CANCEL on a control connection rejects only the in-flight pipeline request", { timeout: 5000 }, async (t) => {
+  const entered = gate(), cancelled = gate();
+  const first = "SET BLOCK 0 0 IN t h = 1", middle = "SET BLOCK 0 1 IN t h = 3", last = "SET BLOCK 1 0 IN t h = 2";
+  let nextId = 42;
+  const server = await startFakeServer(async ({ line }) => {
+    if (line === "HELLO 3") return FAKE_HELLO.replace("%8\r\n", "%9\r\n") + `$13\r\nconnection_id\r\n:${nextId++}\r\n`;
+    if (line === first) return ":10\r\n";
+    if (line === last) return ":11\r\n";
+    if (line === "CANCEL 42") {
+      cancelled.open();
+      return "%1\r\n$9\r\ncancelled\r\n#t\r\n";
+    }
+    assert.equal(line, middle);
+    entered.open();
+    await cancelled.wait;
+    return "-ERR CANCELLED applied=false reason=cancelled statement cancelled before its commit decision\r\n";
+  });
+  const client = new ChunkClient({ port: server.port });
+  const control = new ChunkClient({ port: server.port });
+  try {
+    await client.connect();
+    const writes = observeWrites(t, server.port);
+    const batch = Promise.allSettled([client.execute(first), client.execute(middle), client.execute(last)]);
+    await entered.wait;
+    assert.deepEqual(writes(), [first, middle, last]);
+    assert.equal(await control.cancel(client.serverInfo()!.connectionId!), true);
+    const [before, stopped, after] = await batch;
+    assert.deepEqual(before, { status: "fulfilled", value: { type: "integer", value: 10n } });
+    assert.equal(stopped.status, "rejected");
+    assert.ok(stopped.reason instanceof ChunkCancelledError);
+    assert.equal(stopped.reason.keys.applied, "false");
+    assert.deepEqual(after, { status: "fulfilled", value: { type: "integer", value: 11n } });
+    assert.equal(server.connections, 2);
+  } finally { cancelled.open(); await client.close(); await control.close(); await server.close(); }
 });
 
 test("raw BEGIN, its statements and COMMIT run one at a time", { timeout: 5000 }, async (t) => {

@@ -78,6 +78,7 @@ import type {
   ChunkWatchOptions,
   ChunkWatchPositionOptions,
   ChunkResumableWatchOptions,
+  ChunkResumableWatchPositionOptions,
 } from "./types.js";
 
 interface ResolvedPoolOptions {
@@ -276,6 +277,12 @@ export class ChunkPool {
   watchCatalog(options: ChunkWatchPositionOptions = {}): Promise<ChunkWatch> {
     if (this.closing) return Promise.reject(new ChunkConnectionError("pool is closing", { phase: "connect" }));
     return new ChunkClient(this.clientOptions).watchCatalog(options);
+  }
+
+  /** A dedicated resumable catalog watch, independent of pooled leases. */
+  watchCatalogResumable(options: ChunkResumableWatchPositionOptions = {}): Promise<ChunkResumableWatch> {
+    if (this.closing) return Promise.reject(new ChunkConnectionError("pool is closing", { phase: "connect" }));
+    return new ChunkClient(this.clientOptions).watchCatalogResumable(options);
   }
 
   watchReplication(table: string, options: ChunkWatchPositionOptions = {}): Promise<ChunkWatch> {

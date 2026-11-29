@@ -156,6 +156,7 @@ import type {
   ChunkWatchOptions,
   ChunkWatchPositionOptions,
   ChunkResumableWatchOptions,
+  ChunkResumableWatchPositionOptions,
   ParsedChunkUri,
 } from "./types.js";
 import {
@@ -891,6 +892,13 @@ export class ChunkClient {
     if (this.disposed) return Promise.reject(new ChunkConnectionError("client is closed", { phase: "connect" }));
     return ChunkWatch.open(() => new ChunkClient({ ...this.options, uri: undefined, tls: this.options.secure }),
       "", { after: options.after }, undefined, "catalog");
+  }
+
+  /** A dedicated catalog watch that resumes after connection loss. Close it separately. */
+  watchCatalogResumable(options: ChunkResumableWatchPositionOptions = {}): Promise<ChunkResumableWatch> {
+    if (this.disposed) return Promise.reject(new ChunkConnectionError("client is closed", { phase: "connect" }));
+    return ChunkResumableWatch.open(() => new ChunkClient({ ...this.options, uri: undefined, tls: this.options.secure }),
+      "", options, "catalog");
   }
 
   /** Single-table replication events on a dedicated connection. */

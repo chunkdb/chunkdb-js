@@ -114,6 +114,7 @@ export type {
   ChunkSlotOptions,
   ChunkWatchAreas,
   ChunkResumableWatchOptions,
+  ChunkResumableWatchPositionOptions,
   ChunkSchemaEvent,
   ChunkResyncEvent,
   ChunkPosition,

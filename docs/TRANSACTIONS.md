@@ -25,12 +25,12 @@ The result is the version assigned to written chunks, or `null` when nothing was
 
 ## Guarantees and limits
 
-- Reads see the snapshot and the transaction's own writes.
-- A transaction covers one table, selected by its first call.
+- The first executable statement captures a snapshot of the tables you can read. Reads use that snapshot and see the transaction's own writes.
+- The first staged write selects the write table. A write to another table returns `INVALID_ARGUMENT` and leaves earlier writes staged.
 - Methods accept `table`, but never `ifVersion`.
 - You can use block, chunk and area methods, including raw forms.
 - Scans and schema changes run outside transactions.
-- Another write in any chunk you read or wrote can cause a conflict.
+- A commit with writes checks block and whole-chunk dependencies across participating tables. A concurrent change to a dependency can cause a conflict.
 
 The connection stays reserved until the transaction ends.
 Ordinary calls on that client wait.

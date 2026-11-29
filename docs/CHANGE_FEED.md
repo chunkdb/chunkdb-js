@@ -83,9 +83,9 @@ Close watches separately from their originating client or pool.
 
 `start` reports the first attachment. Each connection checks event epochs against its own start and accepts an ordinary `resync` into the table's current epoch.
 
-Use `client.watchResumable(table, { after: savedPosition })` or `pool.watchResumable(...)` to reconnect a plain watch from the most recent delivered change, chunks, progress or resync position. Start without `after` to watch from the current frontier. When you restart your application, pass the position you saved with its output.
+Use `client.watchResumable(table, { after: savedPosition })` or `pool.watchResumable(...)` to reconnect a plain watch from the most recent delivered change, chunks, progress or resync position. Process each event before asking for the next one, as in a `for await` loop. Start without `after` to watch from the current frontier. When you restart your application, pass the position you saved with its output.
 
-The first attach returns connection and server errors directly. After an established stream loses its connection, each `next()` that needs to reconnect tries up to `maxReconnectAttempts` times (default 8). The delay starts at `initialReconnectDelayMs` (default 50) and doubles up to `maxReconnectDelayMs` (default 2000). A busy server or slot during reattach uses the same budget. A delivered event gives the next read a fresh budget. Closing the iterator cancels pending reconnects.
+The first attach returns connection and server errors directly. After a transport loss, a slot ACK timeout or an `INTERNAL` reply from an established watch, each `next()` that needs to reconnect tries up to `maxReconnectAttempts` times (default 8, zero disables reconnects). The delay starts at `initialReconnectDelayMs` (default 50) and doubles up to `maxReconnectDelayMs` (default 2000). `BUSY`, `DISK_FULL`, `RATE_LIMITED` and `SLOT_BUSY` during reattachment use the same attempt budget. When the server sends `retry_after_ms`, the next delay is at least that long. A hint above the ceiling or an exhausted budget surfaces the last error. A delivered event gives the next read a fresh budget. `close()` and breaking out of `for await` stop the iterator. Closing cancels its pending delay or connection attempt.
 
 Pass `{ slot: "consumer" }` to resume the slot from the server's saved position. Call `watch.ack(event.position)` after persisting the applied position with your output. [Durable slots](SLOTS.md#acknowledgments)
 
@@ -95,15 +95,17 @@ A plain watch can exhaust its retained history between connections. The iterator
 
 Both watch iterators accept `replaceAreas({ area })`, `replaceAreas({ area3D })`, `replaceAreas({ areas })` or `replaceAreas({ areas3D })` on an ordinary watch when the server advertises `watch_area_replace`. Keep consuming while the replacement is pending so earlier pushes can drain. The promise returns the cut `{ epoch, revision }` between the old and new filters. Earlier pushes may still be in the iterator's queue. Read newly watched areas after the reply and apply pushes above the chunk versions you read. [WATCH AREA reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/FEED.md)
 
-If the connection drops before confirming a replacement, `watchResumable` reattaches with the previous confirmed areas. After confirmation it drains the queued old-filter pushes through the cut before reattaching with the new areas. If a connection loss prevents decoding an earlier push, the iterator returns `resync` at the cut so the application can rebuild state.
+If the connection drops before confirming a replacement, `watchResumable` reattaches with the previous confirmed areas. After confirmation it drains the queued old-filter pushes and reattaches with the new areas. The cut reply can arrive before a server `resync`. If the connection drops before delivered pushes establish progress through the cut, the iterator emits `resync` at the cut so the application can rebuild state.
 
 ## Watch the catalog
 
-`client.watchCatalog({ after: savedPosition })` and `pool.watchCatalog(...)` open a dedicated catalog stream. Omit `after` to start with a snapshot. You need MONITOR or ADMIN on `*`. User and grant records require MANAGES USERS.
+`client.watchCatalogResumable({ after: savedPosition })` and `pool.watchCatalogResumable(...)` open a dedicated catalog stream with the [reconnect options above](#resume). Omit `after` to start with a snapshot. You need MONITOR or ADMIN on `*`. User and grant records require MANAGES USERS.
 
 A `catalog` event contains table, user and slot entries, each with an action, name and the server's RESP3 `data` map (null for drops). A table rename or drop can include changes to the user records whose grants move or disappear. `whole: true` marks a snapshot that includes every table identity. Older servers can omit `whole`.
 
-To reconnect, pass the last applied catalog or progress position. A `resync` is followed by a new snapshot. If disconnected before applying that snapshot, reconnect without `after`. With the directory feature `catalog_revision`, the exact current position can resume across a server restart.
+On reconnect the iterator requests a fresh snapshot. A catalog position carries no information about which records the previous login could see. If the application already has a catalog view, the iterator emits `resync` before the new snapshot. Replace the old view with the snapshot, including when its `whole` flag is false because the server could not read every table identity.
+
+An explicit `after` applies to the first attachment. Supply it only when you can verify that the saved view and the current watch use the same login identity and MANAGES USERS setting. When that visibility is uncertain, omit `after` and rebuild from a snapshot. The same rule applies when reopening `client.watchCatalog(...)` or `pool.watchCatalog(...)` yourself. With the directory feature `catalog_revision`, the exact current position can resume across a server restart if the view is still valid.
 
 ## Watch replication
 
@@ -118,7 +120,7 @@ To reconnect, pass the last applied catalog or progress position. A `resync` is 
 
 For a follower seeded at the appropriate cut and schema, pass the received `wire` of a `replication` or `progress` event to `followerClient.applyReplication(event.wire)`. This sends `APPLY $1` and returns `"applied"` or `"skipped"`. APPLY accepts commit and progress frames. Handle schema changes, collection, compaction and resync according to the server reference.
 
-Close either stream explicitly or break out of `for await`. Reconnect by opening a new stream with your saved position. See the [server feed reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/FEED.md#watch-replication) for capture, restore and resume rules.
+Close the replication stream explicitly or break out of `for await`. Reconnect by opening a new stream with your saved position. See the [server feed reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/FEED.md#watch-replication) for capture, restore and resume rules.
 
 ## Fill an area and watch a change
 

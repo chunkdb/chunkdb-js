@@ -199,7 +199,7 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
   private projection?: WatchProjection;
 
   static async open(createClient: () => ChunkClient, table: string, options: ChunkWatchOptions,
-    resume?: { signal: AbortSignal; projection?: WatchProjection }, mode: WatchMode = "table"): Promise<ChunkWatch> {
+    resume?: { signal: AbortSignal; projection?: WatchProjection; slotEpoch?: string }, mode: WatchMode = "table"): Promise<ChunkWatch> {
     let statement = statementOf(table, options, mode);
     let columnNames = options.columns === undefined ? undefined : [...options.columns];
     const stream = createClient();
@@ -233,6 +233,11 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
         else watch.receive(error);
       }, mode === "replication");
       const start = positionOf(reply);
+      if (resume?.slotEpoch !== undefined && start.epoch !== resume.slotEpoch) {
+        throw new ChunkProtocolError(`slot watch changed table epoch from ${resume.slotEpoch} to ${start.epoch}; rebuild state and open a new slot watch`, {
+          phase: "protocol", command: "WATCH",
+        });
+      }
       const receivesMessages = stream.serverInfo()?.features?.includes("messages") ?? false;
       watch = new ChunkWatch(stream, createClient, table, start, mode, options.slot !== undefined, receivesMessages);
       if (layout !== undefined) {
@@ -308,7 +313,7 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
   }
 
   /** @internal */
-  async [kWatchArea](areas: ChunkWatchAreas, accepted?: (position: ChunkPosition) => () => void): Promise<ChunkPosition> {
+  async [kWatchArea](areas: ChunkWatchAreas, accepted?: (position: ChunkPosition) => void): Promise<ChunkPosition> {
     if (this.failure !== null) throw this.failure;
     if (this.closing || this.ended) throw new ChunkConnectionError("watch is closed", { phase: "request", command: "WATCH AREA" });
     if (this.slot) throw requestError("a slot watch keeps the areas of its slot", "WATCH AREA");
@@ -322,9 +327,9 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
     await this.stream[kWatchArea](`WATCH${clause}`, (reply) => {
       cut = positionOf(reply);
       if (accepted !== undefined && !this.closing && !this.ended) {
-        const deliver = accepted(cut);
+        accepted(cut);
         this.queuedAreaCuts += 1;
-        this.receive(() => { this.queuedAreaCuts -= 1; deliver(); });
+        this.receive(() => { this.queuedAreaCuts -= 1; });
       }
     });
     return cut!;

@@ -25,6 +25,7 @@ One client sends concurrent calls on the same connection without a round trip be
 `pipelineBytes` defaults to 256 MiB and caps the combined wire size of ordinary requests awaiting replies, including statement lines and parameter frames.
 Both options take positive safe integers. A request above the byte limit fails locally. A request waiting for space stays in order, and its reply timeout starts when it is written.
 Use `await` between calls when a later call depends on the success or result of an earlier one. A statement error that leaves the connection open affects only that request.
+Send `cancel(id)` from a separate connection while the target statement is in flight. An accepted cancellation normally rejects only that statement with `ChunkCancelledError` and `keys.applied === "false"`. Later requests on the target connection still receive their own replies in order.
 
 Schema-changing statements drain earlier calls before running and release later calls after invalidating the schema cache.
 `transaction()` reserves the connection for its callback and sends its statements one at a time.
@@ -81,7 +82,7 @@ Closing a client or pool is final; create a new instance afterward.
 `connectTimeoutMs` bounds connection establishment and the login (HELLO and AUTH); `commandTimeoutMs` bounds each later reply.
 Both default to 5000 milliseconds.
 A timeout closes the connection; a later ordinary call reconnects.
-A watch ends and requires explicit resumption.
+Use a [resumable watch](CHANGE_FEED.md#resume) to reconnect a feed after transport loss.
 
 The client does not replay operations after connection loss.
 A request whose connection is lost or times out after it was written fails with `ChunkConnectionError`, `ChunkTlsError` or `ChunkTimeoutError` whose `retryClass` is `"unknown_outcome"`: it may have applied, so check before you repeat it.

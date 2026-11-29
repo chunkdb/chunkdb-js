@@ -26,9 +26,11 @@ Compare chunk versions only within the same table epoch; revisions can have gaps
 
 ## Watch controls
 
-`replaceAreas` sends `WATCH AREA` on an ordinary watch when HELLO advertises `watch_area_replace`. The position map arrives after old-filter pushes. The client tracks that cut in delivery order before it advances an ordinary watch's resume position. [Replace watched areas](CHANGE_FEED.md#replace-watched-areas)
+`replaceAreas` sends `WATCH AREA` on an ordinary watch when HELLO advertises `watch_area_replace`. The position map can arrive before a `resync` for dropped old-filter pushes. The resumable iterator keeps the accepted cut separate from its delivered position and reports `resync` if it loses the connection before delivery through that cut is established. [Replace watched areas](CHANGE_FEED.md#replace-watched-areas)
 
-Slot WATCH reconnects omit `AFTER` and use the slot's server position. ACK has no success frame. A validation or rate-limit refusal of a written ACK is reported by the iterator. The resumable iterator uses the application's ACK calls to remember applied revisions during reattachment. [Durable slots](SLOTS.md#acknowledgments)
+Slot WATCH reconnects omit `AFTER` and use the slot's server position after verifying that its epoch matches the original attachment. ACK has no success frame. A validation or rate-limit refusal of a written ACK is reported by the iterator. The resumable iterator uses the application's ACK calls to remember applied revisions during reattachment. [Durable slots](SLOTS.md#acknowledgments)
+
+`watchCatalogResumable` reconnects with `WATCH CATALOG` to request a snapshot under the current login's permissions. The start position contains the catalog epoch and revision. The iterator emits `resync` before the replacement snapshot when the application has a prior view. [Watch the catalog](CHANGE_FEED.md#watch-the-catalog)
 
 When HELLO advertises `messages`, the optional field after the change or CHUNKS prefix holds the commit's published message. The reader checks the 16 KiB payload bound from the bulk header before decoding it.
 
