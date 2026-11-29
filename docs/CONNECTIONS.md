@@ -14,7 +14,7 @@ Without one it fails locally; the client does not select an implicit table.
 `helloOptions` sends HELLO WITH options such as `{ client_name: "renderer", statement_timeout_ms: 500 }`.
 `serverInfo()` exposes `connectionId`, `features`, applied `options`, `notApplied`, `idleTimeoutMs`, `limits` and `replication` when the server provides them.
 
-`client_name` and `statement_timeout_ms` are applied; `default_tag` returns `implementation_pending` rather than changing runtime behavior.
+`client_name` and `statement_timeout_ms` are applied. With `write_tags` enabled, HELLO accepts `default_tag` as up to 256 bytes and reports the applied value as a Buffer in `serverInfo().options.default_tag`. Without the feature, `notApplied.default_tag.reason` is `feature_disabled`. Reconnect after activation to apply it.
 Inspect `notApplied` before relying on an option, including an unknown option's `unknown_option` reason.
 `commandTimeoutMs` remains the client's independent reply timeout.
 
@@ -172,7 +172,7 @@ On TLS 1.2 a server certificate signed with Ed25519 or Ed448 defines no binding,
 
 | Error | Meaning and action |
 |---|---|
-| `ChunkAuthError` | Check the user and password; for `reason` `channel_binding` see [channel binding](#channel-binding). |
+| `ChunkAuthError` | Check the user and password. Inspect `loginReason` for the login cause, including when `reason` is `auth_failure_limit`. See [channel binding](#channel-binding). |
 | `ChunkPermissionError` | Inspect `rights` and `rightsOn` for the required grants and their scope. |
 | `ChunkVersionMismatchError` | Re-read the chunk; `currentVersion` identifies its current state. |
 | `ChunkSchemaMismatchError` | Re-read the schema; `currentSchemaVersion` identifies its current layout. |
@@ -185,7 +185,7 @@ On TLS 1.2 a server certificate signed with Ed25519 or Ed448 defines no binding,
 | `ChunkCheckFailedError`, `ChunkCancelledError`, `ChunkStatementTimeoutError`, `ChunkKilledError` | Handle the failure explicitly; these are fatal retry classes. |
 | `ChunkSyntaxError`, `ChunkInvalidArgumentError`, `ChunkOutOfRangeError` | Correct the statement, its values or its size; `reason` names the cause. |
 | `ChunkNoTableError`, `ChunkTableExistsError` | Check the table name and rights; a table without rights is reported as missing. |
-| `ChunkSlotLostError` | The slot's retained history or a projected column is gone; rebuild state and recreate the slot. `reason` names the cause. |
+| `ChunkSlotLostError` | The slot's retained history or a projected column is gone. Inspect `slotReason` for the loss cause and rebuild state before recreating the slot. |
 | `ChunkResyncRequiredError` | The `since` revision is below the retained deletion floor; rescan without `since`. `reason` and `floor` describe it. |
 | `ChunkBadRequestError`, `ChunkServerProtocolError`, `ChunkInternalError` | The server refused the framing, the protocol negotiation, or failed; fatal retry classes. |
 | `ChunkUnknownCommandError` | Check command spelling and server capabilities. |

@@ -102,16 +102,12 @@ test("the byte bound counts UTF-8, frame headers, NULL and terminators without l
 
 for (const [code, detail] of [
   ["PROTOCOL", "reason=parameter_framing updated wording"],
-  ["PROTOCOL", "reason=protocol generic framing error"],
-  ["PROTOCOL", "legacy framing error"],
+  ["PROTOCOL", "reason=parameter_frame_limit updated wording"],
   ["BUSY", "reason=input_budget input byte budget is full"],
   ["BUSY", "reason=request_line_budget updated wording"],
   ["INVALID_ARGUMENT", "reason=statement_parameter_limit updated wording"],
   ["CANCELLED", "reason=connection_killed applied=false updated wording"],
-  ["BUSY", "reason=busy aggregate request line byte bound reached"],
-  ["BUSY", "aggregate request line byte bound reached"],
-  ["INVALID_ARGUMENT", "reason=invalid_argument the parameters of one statement take at most 67117056 bytes together"],
-  ["CANCELLED", "applied=false reason=cancelled connection killed before the statement commit decision"],
+  ["AUTH_REQUIRED", "reason=user_dropped user no longer exists"],
 ] as const) {
   test(`a closing ${code} reply (${detail}) rejects written, byte-blocked and queued tails before reconnect`, { timeout: 5000 }, async (t) => {
     const entered = gate(), release = gate();
@@ -164,8 +160,12 @@ test("ordinary error codes and former closing text leave the pipeline usable", a
   const errors = [
     "-ERR BUSY reason=reply_budget aggregate request line byte bound reached",
     "-ERR INVALID_ARGUMENT reason=parameter_width the parameters of one statement take at most 10 bytes together",
-    "-ERR BUSY reason=busy ordinary resource contention",
-    "-ERR CANCELLED applied=false reason=cancelled statement cancelled before its commit decision",
+    "-ERR BUSY reason=busy aggregate request line byte bound reached",
+    "-ERR INVALID_ARGUMENT reason=invalid_argument the parameters of one statement take at most 67117056 bytes together",
+    "-ERR CANCELLED applied=false reason=cancelled connection killed before the statement commit decision",
+    "-ERR PROTOCOL reason=protocol repeated greeting",
+    "-ERR BUSY aggregate request line byte bound reached",
+    "-ERR BUSY reason=watch_protocol unknown code and reason pair",
   ];
   const server = await startFakeServer(({ line }) => {
     if (line === "HELLO 3") return FAKE_HELLO;
@@ -325,10 +325,9 @@ test("a refused COMMIT rolls back before queued ordinary calls reuse the connect
 });
 
 test("a self-kill delivers its acknowledgment and discards queued calls", { timeout: 5000 }, async () => {
-  const hello = FAKE_HELLO.replace("%8\r\n", "%9\r\n") + "$13\r\nconnection_id\r\n:42\r\n";
   const server = await startFakeServer(({ line }) => {
-    if (line === "HELLO 3") return hello;
-    if (line === "KILL CONNECTION 42") return "%1\r\n$6\r\nkilled\r\n#t\r\n";
+    if (line === "HELLO 3") return FAKE_HELLO;
+    if (line === "KILL CONNECTION 42") return "%3\r\n$6\r\nkilled\r\n#t\r\n$6\r\nfuture\r\n*0\r\n$6\r\nreason\r\n$9\r\nself_kill\r\n";
     return "+PONG\r\n";
   });
   const client = await new ChunkClient({ port: server.port }).connect();

@@ -309,6 +309,8 @@ export interface ChunkSlot {
     areas?: bigint[][] | null;
     columns: Array<string | null> | null;
     columnIds: bigint[] | null;
+    /** Persisted channel filter, null for all channels, or absent on servers that omit it. */
+    channels?: string[] | null;
     noBefore: boolean;
     chunks: boolean;
   };

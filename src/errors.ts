@@ -1,5 +1,4 @@
 import type { ChunkErrorPhase, ChunkMigration, ChunkMigrationResult } from "./types.js";
-import type { ErrorReply } from "./protocol.js";
 
 export type ChunkRetryClass = "reread" | "rerun" | "backoff" | "unknown_outcome" | "fatal";
 
@@ -54,27 +53,9 @@ const CLOSING_REPLIES = new Map<string, readonly string[]>([
   ["slot_takeover", ["KILLED"]],
 ]);
 
-export function closesConnection(reply: ErrorReply, command: string, fields: ReturnType<typeof parseErrorFields>): boolean {
-  const { keys: { reason }, message } = fields;
-  if (reason === "auth_failure_limit") return true; // The code is that of the failed login.
-  if (reason !== undefined && CLOSING_REPLIES.get(reason)?.includes(reply.code)) return true;
-  // Servers predating the dedicated reasons use the generic code as a reason.
-  if (reason !== undefined && reason !== reply.code.toLowerCase()) return false;
-  switch (reply.code) {
-    case "BAD_REQUEST":
-    case "KILLED":
-      return true;
-    case "PROTOCOL":
-      return command !== "HELLO";
-    case "BUSY":
-      return message === "aggregate request line byte bound reached";
-    case "INVALID_ARGUMENT":
-      return /^the parameters of one statement take at most [0-9]+ bytes together$/.test(message);
-    case "CANCELLED":
-      return message === "connection killed before the statement commit decision";
-    default:
-      return false;
-  }
+export function closesConnection(code: string, reason: string | undefined): boolean {
+  // The code on the last failed authentication attempt varies.
+  return reason === "auth_failure_limit" || (reason !== undefined && CLOSING_REPLIES.get(reason)?.includes(code) === true);
 }
 
 export interface ChunkErrorOptions {
@@ -234,7 +215,12 @@ export class ChunkInvalidArgumentError extends ChunkServerError {}
 export class ChunkOutOfRangeError extends ChunkServerError {}
 export class ChunkNoTableError extends ChunkServerError {}
 export class ChunkTableExistsError extends ChunkServerError {}
-export class ChunkSlotLostError extends ChunkServerError {}
+export class ChunkSlotLostError extends ChunkServerError {
+  /** The loss cause at attach time or the more specific cause of a terminal slot failure. */
+  get slotReason(): string | undefined {
+    return this.reason === "slot_watch_failed" ? this.keys.slot_reason : this.reason;
+  }
+}
 export class ChunkResyncRequiredError extends ChunkServerError {}
 export class ChunkInternalError extends ChunkServerError {}
 /** A legacy packed form cannot locate a column with an unknown width. */
@@ -246,10 +232,12 @@ export class ChunkUnknownColumnTypeError extends ChunkProtocolError {}
  * user, or with `reason` `channel_binding` a login bound to another TLS
  * connection than the server's).
  */
-export class ChunkAuthError extends ChunkServerError {}
-
-const LEGACY_GRANT = "(?:READ|WRITE|ADMIN|MONITOR|BACKUP|REPLICATION|MANAGES USERS)";
-const LEGACY_PERMISSION = new RegExp(`^(${LEGACY_GRANT}(?: or ${LEGACY_GRANT})*)(?: on (\\*|[a-z_][a-z0-9_]*\\*?))?(?:; .*)?$`);
+export class ChunkAuthError extends ChunkServerError {
+  /** The login diagnosis, including when the last failed attempt closes the connection. */
+  get loginReason(): string | undefined {
+    return this.reason === "auth_failure_limit" ? this.keys.login_reason : this.reason;
+  }
+}
 
 /** `PERMISSION_DENIED`: the user lacks the right the statement needs; nothing changed. */
 export class ChunkPermissionError extends ChunkServerError {
@@ -260,13 +248,9 @@ export class ChunkPermissionError extends ChunkServerError {
 
   constructor(serverCode: string, serverMessage: string, options: Omit<ChunkErrorOptions, "code">) {
     super(serverCode, serverMessage, options);
-    // Older servers provided only a diagnostic. Recognize their simple grant forms.
-    const legacy = this.keys.right === undefined || this.keys.table === undefined
-      ? LEGACY_PERMISSION.exec(this.detail)
-      : null;
-    const right = this.keys.right ?? legacy?.[1];
+    const right = this.keys.right;
     this.rights = !right ? [] : right.includes(" and ") ? [right] : right.split(" or ");
-    this.rightsOn = (this.keys.table ?? legacy?.[2]) || undefined;
+    this.rightsOn = this.keys.table || undefined;
   }
 }
 

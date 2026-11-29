@@ -249,7 +249,6 @@ interface PendingRequest {
   command: string;
   bytes: number;
   endsRawTransaction: boolean;
-  killsSelf: boolean;
   // Whether the request may apply when its reply is lost: false for the
   // login and for a transaction's statements before COMMIT, which the
   // server rolls back when the connection closes.
@@ -308,6 +307,10 @@ function commandOf(statement: string): string {
   return ["GET", "SET", "DELETE", "CREATE", "ALTER", "DROP", "SHOW", "SCAN", "FLUSH", "KILL", "CHECK"].includes(words[0])
     ? words.join(" ")
     : words[0];
+}
+
+function replyText(reply: ChunkReply): string | undefined {
+  return reply.type === "bulk" ? reply.value.toString("utf8") : reply.type === "simple" ? reply.value : undefined;
 }
 
 function resolveTlsServerName(options: ResolvedOptions, host: string): string | undefined {
@@ -2808,7 +2811,7 @@ export class ChunkClient {
         : new ChunkSchemaMismatchError(reply.message, BigInt(current), { phase: "response", command });
     }
     if (reply.code === "CONFLICT") {
-      return new ChunkConflictError(reply.message, fields.reason ?? reply.message.split(" ", 1)[0], { phase: "response", command });
+      return new ChunkConflictError(reply.message, fields.reason ?? "conflict", { phase: "response", command });
     }
     const classes: Record<string, typeof ChunkServerError> = {
       CONDITION_FAILED: ChunkConditionFailedError, BUSY: ChunkBusyError, DISK_FULL: ChunkDiskFullError,
@@ -2929,11 +2932,8 @@ export class ChunkClient {
     onConnection?.(socket, performance.now() + this.options.commandTimeoutMs);
     // Before COMMIT a transaction's statements roll back with the connection.
     const mayApply = command === "COMMIT" || (tx === undefined && this.rawTransaction === null && command !== "BEGIN");
-    const killTarget = command === "KILL CONNECTION"
-      ? /^[ \t]*KILL[ \t]+CONNECTION[ \t]+\+?([0-9]+)[ \t]*$/i.exec(statement)?.[1] : undefined;
-    const killsSelf = killTarget !== undefined && BigInt(killTarget) === this.info?.connectionId;
     const replyPromise = this.writeRequest(socket, wire, command, mayApply, this.options.commandTimeoutMs,
-      replyLimits, endsRawTransaction, killsSelf);
+      replyLimits, endsRawTransaction);
     if (main && turn?.release !== undefined) {
       turn.release();
       turn.release = undefined;
@@ -2952,7 +2952,7 @@ export class ChunkClient {
   // most `timeoutMs` when given. A request that `mayApply` fails with an
   // unknown outcome when its connection is lost before the reply.
   private writeRequest(socket: TransportSocket, wire: Buffer, command: string, mayApply: boolean, timeoutMs?: number,
-    replyLimits?: ReplyLimits, endsRawTransaction = false, killsSelf = false): Promise<ChunkReply> {
+    replyLimits?: ReplyLimits, endsRawTransaction = false): Promise<ChunkReply> {
     const replyPromise = new Promise<ChunkReply>((resolve, reject) => {
       const timer: NodeJS.Timeout | undefined = timeoutMs === undefined ? undefined : setTimeout(() => {
         const index = this.pendingQueue.findIndex((pending) => pending.timer === timer);
@@ -2972,7 +2972,7 @@ export class ChunkClient {
         });
         reject(mayApply ? outcomeUnknown(error, command) : error);
       }, timeoutMs);
-      this.pendingQueue.push({ timer, resolve, reject, replyLimits, command, mayApply, bytes: wire.length, endsRawTransaction, killsSelf });
+      this.pendingQueue.push({ timer, resolve, reject, replyLimits, command, mayApply, bytes: wire.length, endsRawTransaction });
       this.pendingBytes += wire.length;
     });
 
@@ -3012,9 +3012,8 @@ export class ChunkClient {
         this.watchReceiver(reply);
         continue;
       }
-      const fields = reply.type === "error" ? parseErrorFields(reply.message) : undefined;
-      const reason = fields?.keys.reason;
-      const terminal = reply.type === "error" && fields !== undefined && closesConnection(reply, this.pendingQueue[0]?.command ?? "WATCH", fields);
+      const reason = reply.type === "error" ? parseErrorFields(reply.message).keys.reason : undefined;
+      const terminal = reply.type === "error" && closesConnection(reply.code, reason);
       if (reply.type === "error" && !terminal && this.unconfirmedWatchAcks > 0 && this.watchAckError !== null &&
           (reply.code === "INVALID_ARGUMENT" || (reply.code === "RATE_LIMITED" &&
           (reason === undefined || reason === "rate_limited" || reason === "statements_per_sec")))) {
@@ -3071,9 +3070,9 @@ export class ChunkClient {
         pending.reject(refused);
         return;
       }
-      const killedSelf = pending.killsSelf && reply.type === "map" && reply.entries.some(([key, value]) =>
-        (key.type === "bulk" ? key.value.toString("utf8") : key.type === "simple" ? key.value : null) === "killed" &&
-        value.type === "boolean" && value.value);
+      const killedSelf = pending.command === "KILL CONNECTION" && reply.type === "map" &&
+        reply.entries.some(([key, value]) => replyText(key) === "killed" && value.type === "boolean" && value.value) &&
+        reply.entries.some(([key, value]) => replyText(key) === "reason" && replyText(value) === "self_kill");
       if ((terminal && this.connected) || killedSelf || rawEndFailed) {
         const socket = this.socket;
         const rejected = reply.type === "error" ? this.serverError(reply, pending.command) : undefined;

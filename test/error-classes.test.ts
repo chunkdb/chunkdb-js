@@ -95,16 +95,18 @@ test("disk limits and durability errors use the server code and structured keys"
   } finally { await client.close(); await server.close(); }
 });
 
-test("permission denials use their grant and table keys with a narrow legacy fallback", async () => {
+test("permission denials use grant and table keys, independently of diagnostic wording", async () => {
   const cases = [
     { detail: "right=WRITE table=t reason=permission_denied localized text", rights: ["WRITE"], table: "t" },
-    { detail: "right=MONITOR%20or%20ADMIN table=* wording changed", rights: ["MONITOR", "ADMIN"], table: "*" },
-    { detail: "right=(MONITOR%20or%20ADMIN)%20and%20MANAGES%20USERS table=* wording changed",
+    { detail: "reason=permission_denied right=MONITOR%20or%20ADMIN table=* wording changed", rights: ["MONITOR", "ADMIN"], table: "*" },
+    { detail: "reason=permission_denied right=(MONITOR%20or%20ADMIN)%20and%20MANAGES%20USERS table=* wording changed",
       rights: ["(MONITOR or ADMIN) and MANAGES USERS"], table: "*" },
-    { detail: "right=MANAGES%20USERS table= WRITE on another", rights: ["MANAGES USERS"], table: undefined },
-    { detail: "table=actual READ on legacy", rights: ["READ"], table: "actual" },
-    { detail: "MONITOR or ADMIN on *", rights: ["MONITOR", "ADMIN"], table: "*" },
-    { detail: "MANAGES USERS", rights: ["MANAGES USERS"], table: undefined },
+    { detail: "reason=permission_denied right=MANAGES%20USERS table= WRITE on another", rights: ["MANAGES USERS"], table: undefined },
+    { detail: "reason=permission_denied right=MIGRATION%20ACCESS table= READ on private_table", rights: ["MIGRATION ACCESS"], table: undefined },
+    { detail: "reason=permission_denied right=MANAGES%20USERS%20or%20ADMIN%20on%20*%20or%20(BACKUP%20and%20ADMIN%20on%20table) table=t diagnostic",
+      rights: ["MANAGES USERS or ADMIN on * or (BACKUP and ADMIN on table)"], table: "t" },
+    { detail: "table=actual READ on legacy", rights: [], table: "actual" },
+    { detail: "MONITOR or ADMIN on *", rights: [], table: undefined },
     { detail: "MONITOR or ADMIN on *, and MANAGES USERS for a watch that shows users", rights: [], table: undefined },
   ];
   const server = await startFakeServer(({ line }) => line === "HELLO 3" ? FAKE_HELLO :
@@ -119,5 +121,24 @@ test("permission denials use their grant and table keys with a narrow legacy fal
         return true;
       });
     }
+  } finally { await client.close(); await server.close(); }
+});
+
+test("terminal errors preserve the independent login or slot diagnosis", async () => {
+  const auth = new chunk.ChunkAuthError("AUTH_FAILED", "reason=auth_failure_limit login_reason=channel_binding future=preserved wrong password",
+    { phase: "auth", command: "AUTH" });
+  assert.equal(auth.reason, "auth_failure_limit");
+  assert.equal(auth.loginReason, "channel_binding");
+  assert.equal(auth.keys.future, "preserved");
+  const opened = new chunk.ChunkSlotLostError("SLOT_LOST", "reason=schema_filter slot_reason=unused slot is lost", { phase: "response" });
+  assert.equal(opened.slotReason, "schema_filter");
+  const ended = new chunk.ChunkSlotLostError("SLOT_LOST", "reason=slot_watch_failed slot_reason=retention_limit slot is lost", { phase: "response" });
+  assert.equal(ended.reason, "slot_watch_failed");
+  assert.equal(ended.slotReason, "retention_limit");
+  const server = await startFakeServer(({ line }) => line === "HELLO 3" ? FAKE_HELLO :
+    "-ERR CONFLICT chunk_changed a reason is missing from this reply\r\n");
+  const client = new chunk.ChunkClient({ port: server.port });
+  try {
+    await assert.rejects(client.execute("COMMIT"), { reason: "conflict", retryClass: "rerun" });
   } finally { await client.close(); await server.close(); }
 });

@@ -198,7 +198,7 @@ test("catalog reconnect rebuilds a restricted view after MANAGES USERS is grante
     // The old watch retains its restricted view and advances past the grant.
     first.write(progress(5));
     assert.deepEqual(await next(watch), { kind: "progress", position: position(5) });
-    first.end("-ERR INTERNAL reason=internal the catalog feed failed; watch the catalog again\r\n");
+    first.end("-ERR INTERNAL reason=watch_feed_failed the catalog feed failed; watch the catalog again\r\n");
     assert.deepEqual(await next(watch), { kind: "resync", position: position(5), parentEpoch: null, forkRevision: null });
     const snapshot = await next(watch);
     assert.equal(snapshot.kind, "catalog");
@@ -352,7 +352,7 @@ test("slot reconnect refuses a same-named slot on a replacement table", { timeou
   const watch = await client.watchResumable("t", { ...fast, slot: "s" });
   try {
     assert.deepEqual((await next(watch)).position, position(2));
-    first.end("-ERR INTERNAL reason=internal watched table was renamed; watch it again\r\n");
+    first.end("-ERR INTERNAL reason=watch_feed_failed watched table was renamed; watch it again\r\n");
     for (let read = 0; read < 2; read++) {
       await assert.rejects(watch.next(), (error: unknown) => error instanceof ChunkProtocolError &&
         error.command === "WATCH" && error.message.includes(`from ${epoch} to ${nextEpoch}`));

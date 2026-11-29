@@ -85,6 +85,7 @@ export function parseSlots(reply: ChunkReply): ChunkSlot[] {
       if ((columns === null) !== (columnIds === null) || columns?.length !== columnIds?.length) return malformed("column names and ids do not align");
       const bool = (key: string) => { const value = required(key); if (value.type !== "boolean") return malformed(`${key} is not boolean`); return value.value; };
       slot.filters = { area, columns, columnIds, noBefore: bool("no_before"), chunks: bool("chunks") };
+      if (filters.has("channels")) slot.filters.channels = list("channels", (item) => textOf(item, "channel name", command));
       if (filters.has("areas")) {
         const wire = required("areas");
         if (wire.type !== "null" && (wire.type !== "array" || wire.items.length === 0 || wire.items.length > 64)) {
