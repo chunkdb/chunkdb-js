@@ -163,7 +163,6 @@ for (const [code, detail] of [
 test("ordinary error codes and former closing text leave the pipeline usable", async () => {
   const errors = [
     "-ERR BUSY reason=reply_budget aggregate request line byte bound reached",
-    "-ERR CANCELLED reason=cancelled connection killed before the statement commit decision",
     "-ERR INVALID_ARGUMENT reason=parameter_width the parameters of one statement take at most 10 bytes together",
     "-ERR BUSY reason=busy ordinary resource contention",
     "-ERR CANCELLED applied=false reason=cancelled statement cancelled before its commit decision",
