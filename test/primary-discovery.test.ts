@@ -327,10 +327,18 @@ test("a follower refusal retires a pipeline and the next write uses the new epoc
         error.cause instanceof ChunkConnectionError && /retired after a follower refusal/.test(error.cause.message)),
     ]);
     assert.equal(writes(next).length, 0);
-    assert.equal(await client.setBlock(3, 0, { h: 7 }), 12n);
-    assert.deepEqual(writes(old).map(({ line, frames }) => [line, frames[0]?.length]),
-      [["SET BLOCK 1 0 IN t h = $1", 1], ["SET BLOCK 2 0 IN t h = $1", 1]]);
-    assert.deepEqual(writes(next).map(({ line, frames }) => [line, frames[0]?.length]), [["SET BLOCK 3 0 IN t h = $1", 2]]);
+    // Both integer types use eight-byte parameter frames. Only the new u16
+    // column accepts 256, so the third write also checks the schema refresh.
+    assert.equal(await client.setBlock(3, 0, { h: 256 }), 12n);
+    const originalFrame = Buffer.from("0700000000000000", "hex");
+    assert.deepEqual(writes(old), [
+      { line: "SET BLOCK 1 0 IN t h = $1", frames: [originalFrame] },
+      { line: "SET BLOCK 2 0 IN t h = $1", frames: [originalFrame] },
+    ]);
+    assert.deepEqual(writes(next), [
+      { line: "SET BLOCK 3 0 IN t h = $1", frames: [Buffer.from("0001000000000000", "hex")] },
+    ]);
+    assert.equal(lines(next).at(-2), "DESCRIBE t");
   } finally { await client.close(); }
 });
 
