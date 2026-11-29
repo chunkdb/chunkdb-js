@@ -12,11 +12,52 @@ Without one it fails locally; the client does not select an implicit table.
 `serverInfo()` is null until login completes.
 
 `helloOptions` sends HELLO WITH options such as `{ client_name: "renderer", statement_timeout_ms: 500 }`.
-`serverInfo()` exposes `connectionId`, `features`, applied `options`, `notApplied`, `idleTimeoutMs` and `limits` when the server provides them.
+`serverInfo()` exposes `connectionId`, `features`, applied `options`, `notApplied`, `idleTimeoutMs`, `limits` and `replication` when the server provides them.
 
-`client_name` and `statement_timeout_ms` are applied; `default_tag` returns `implementation_pending` rather than changing runtime behavior.
+`client_name` and `statement_timeout_ms` are applied. With `write_tags` enabled, HELLO accepts `default_tag` as up to 256 bytes and reports the applied value as a Buffer in `serverInfo().options.default_tag`. Without the feature, `notApplied.default_tag.reason` is `feature_disabled`. Reconnect after activation to apply it.
 Inspect `notApplied` before relying on an option, including an unknown option's `unknown_option` reason.
 `commandTimeoutMs` remains the client's independent reply timeout.
+
+## Find a primary
+
+For a manually promoted table, put two to eight comma-separated addresses in the URI authority. The addresses share the scheme, login and table. Each address takes its own optional port, defaulting to 4242. Enclose IPv6 hosts in brackets.
+
+```text
+chunks://bot:PASSWORD@db-a.example:4242,[2001:db8::2]:4242/world
+```
+
+The same target can be supplied to `ChunkClient`, `connect` or `connectPool` with options. Use unbracketed IPv6 addresses in `addresses`. The following example configures the target and prints its URI without opening a connection.
+
+```ts docs-check
+import { ChunkClient } from "@chunkdb/client";
+
+const client = new ChunkClient({
+  addresses: [{ host: "db-a.example" }, { host: "2001:db8::2", port: 4242 }],
+  table: "world",
+  tls: true,
+  user: "bot",
+  password: process.env.CHUNKDB_PASSWORD,
+});
+console.log(client.uri());
+```
+
+```output
+chunks://bot@db-a.example:4242,[2001:db8::2]:4242/world
+```
+
+Call `await client.connect()` to open the configured target.
+
+`addresses` replaces URI addresses and cannot be combined with the `host` or `port` options. With one address, the client uses its usual single-server connection behavior. With several addresses, set the table in the URI path or `table` option. A client or pool resolves this one table. Use a separate target for another independently promoted table. Table and replication watch methods resolve the table passed to the watch. Catalog watches resolve the connection's table to choose a source directory.
+
+Discovery visits the addresses in order, with a separate authenticated HELLO and TLS identity check for each. TLS uses the hostname or IP of each address unless `tlsServerName` supplies a shared override. HELLO must advertise `failover` and report a writable access mode. The client skips follower-only servers. It uses `SHOW STATUS` to confirm that the named table is an unfenced primary with a reported epoch. Discovery requires MONITOR or ADMIN on `*` in addition to the grants needed by the application's statements. `serverInfo().replication` reports the HELLO directory role and `readOnly`. `showStatus().tables` entries expose the reported table `role` and `epoch`.
+
+Each pass closes its probe connections as it goes and rejects two qualifying addresses with `ChunkConnectionError`. If one qualifies, the client opens a fresh connection and rechecks that the table is still serving as a primary. Discovery makes at most two passes, with at most one revalidation per pass. Rate-limited probes leave the candidate's role unresolved while the client checks the remaining addresses. The second pass waits at least 50 ms and honors the largest `retry_after_ms` in the first pass. A hint above 2000 ms or rate limiting in the second pass surfaces the server error. `connectTimeoutMs` bounds each dial, login and status probe together, including revalidation. Authentication, certificate and malformed protocol errors abort discovery. Call `close()` to cancel discovery or its delay.
+
+Fence the former primary before promoting a follower. The role fields describe what each server sees locally, and ambiguity detection covers the endpoints that respond during discovery.
+
+A follower refusal (`INVALID_ARGUMENT reason=follower`) is returned to the caller and retires the connection. After a refusal or connection loss, the next operation or explicit `connect()` rediscovers the primary and fetches schema again as needed. Sent requests without replies still report an unknown outcome. Refresh conditional-write versions and row mappers after an epoch change.
+
+Use `watchResumable` or `watchReplicationResumable` to rediscover while consuming events. The [watch reconnect policy](CHANGE_FEED.md#resume) bounds these attempts. Process each event before requesting the next. For watches without a slot, the iterator sends `AFTER` with the last delivered position and returns any server `resync` event with its lineage fields. Rebuild state when the server reports a gap. A slot from the former primary may be missing on the replacement. `watchCatalogResumable` requests a fresh catalog snapshot after a disconnect.
 
 ## Pipelining
 
@@ -131,7 +172,7 @@ On TLS 1.2 a server certificate signed with Ed25519 or Ed448 defines no binding,
 
 | Error | Meaning and action |
 |---|---|
-| `ChunkAuthError` | Check the user and password; for `reason` `channel_binding` see [channel binding](#channel-binding). |
+| `ChunkAuthError` | Check the user and password. Inspect `loginReason` for the login cause, including when `reason` is `auth_failure_limit`. See [channel binding](#channel-binding). |
 | `ChunkPermissionError` | Inspect `rights` and `rightsOn` for the required grants and their scope. |
 | `ChunkVersionMismatchError` | Re-read the chunk; `currentVersion` identifies its current state. |
 | `ChunkSchemaMismatchError` | Re-read the schema; `currentSchemaVersion` identifies its current layout. |
@@ -144,7 +185,7 @@ On TLS 1.2 a server certificate signed with Ed25519 or Ed448 defines no binding,
 | `ChunkCheckFailedError`, `ChunkCancelledError`, `ChunkStatementTimeoutError`, `ChunkKilledError` | Handle the failure explicitly; these are fatal retry classes. |
 | `ChunkSyntaxError`, `ChunkInvalidArgumentError`, `ChunkOutOfRangeError` | Correct the statement, its values or its size; `reason` names the cause. |
 | `ChunkNoTableError`, `ChunkTableExistsError` | Check the table name and rights; a table without rights is reported as missing. |
-| `ChunkSlotLostError` | The slot's retained history or a projected column is gone; rebuild state and recreate the slot. `reason` names the cause. |
+| `ChunkSlotLostError` | The slot's retained history or a projected column is gone. Inspect `slotReason` for the loss cause and rebuild state before recreating the slot. |
 | `ChunkResyncRequiredError` | The `since` revision is below the retained deletion floor; rescan without `since`. `reason` and `floor` describe it. |
 | `ChunkBadRequestError`, `ChunkServerProtocolError`, `ChunkInternalError` | The server refused the framing, the protocol negotiation, or failed; fatal retry classes. |
 | `ChunkUnknownCommandError` | Check command spelling and server capabilities. |

@@ -73,9 +73,10 @@ test("users and rights end to end", async () => {
       assert.ok(error instanceof ChunkPermissionError);
       assert.equal(error.serverCode, "PERMISSION_DENIED");
       assert.equal(error.reason, "permission_denied");
-      assert.equal(error.detail, "WRITE on world; ask an administrator to grant this right");
-      assert.match(error.serverMessage, /(?:^| )reason=permission_denied(?: |$)/);
-      assert.ok(error.serverMessage.endsWith(error.detail));
+      assert.deepEqual(error.rights, ["WRITE"]);
+      assert.equal(error.rightsOn, "world");
+      assert.equal(error.keys.right, "WRITE");
+      assert.equal(error.keys.table, "world");
       assert.equal(error.command, "SET BLOCK");
       return true;
     });

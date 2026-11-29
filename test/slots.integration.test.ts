@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { setTimeout as wait } from "node:timers/promises";
-import { ChunkServerError, connect, connectPool, connectUri, type ChunkChangeEvent, type ChunkWatch } from "../src/index";
+import { ChunkServerError, ChunkSlotLostError, connect, connectPool, connectUri, type ChunkChangeEvent, type ChunkWatch } from "../src/index";
 import { startServer } from "./server-harness";
 
 async function changed(watch: ChunkWatch): Promise<ChunkChangeEvent> {
@@ -64,7 +64,8 @@ for (const tls of [false, true]) {
         assert.ok(Date.now() < deadline, "slot did not become lost after exceeding its retention limit");
         await wait(50);
       }
-      await assert.rejects(client.watch("world", { slot: "consumer" }), (error: unknown) => error instanceof ChunkServerError && error.serverCode === "SLOT_LOST");
+      await assert.rejects(client.watch("world", { slot: "consumer" }),
+        (error: unknown) => error instanceof ChunkSlotLostError && error.slotReason === "retention_limit");
       await client.dropSlot("world", "consumer"); await client.createSlot("world", "consumer");
       assert.equal((await client.listSlots("world"))[0].lost, false);
       const watch = await client.watch("world", { slot: "consumer" }); await watch.close();

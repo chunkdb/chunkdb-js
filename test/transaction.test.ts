@@ -131,7 +131,7 @@ test("a CONFLICT at COMMIT runs the callback again", async () => {
   const { server, statements } = await startTxServer((request) => {
     if (request.line === "COMMIT") {
       commits += 1;
-      return commits === 1 ? "-ERR CONFLICT chunk_changed chunk (0, 0) changed after the snapshot\r\n" : ":42\r\n";
+      return commits === 1 ? "-ERR CONFLICT reason=chunk_changed chunk (0, 0) changed after the snapshot\r\n" : ":42\r\n";
     }
     return null;
   });
@@ -187,7 +187,7 @@ for (const reason of ["duration", "history_limit", "table_changed"]) {
 
 test("a CONFLICT stops after the retry limit with ChunkConflictError", async () => {
   const { server, statements } = await startTxServer((request) =>
-    request.line === "COMMIT" ? "-ERR CONFLICT history_limit the table kept too many chunk states\r\n" : null,
+    request.line === "COMMIT" ? "-ERR CONFLICT reason=history_limit the table kept too many chunk states\r\n" : null,
   );
   try {
     const client = await connect({ port: server.port, table: "t" });
@@ -244,7 +244,7 @@ test("after a CONFLICT inside the transaction its statements are not sent, and i
   const { server, statements } = await startTxServer((request) => {
     if (request.line.startsWith("SET BLOCK 0 0")) {
       sets += 1;
-      return sets === 1 ? "-ERR CONFLICT duration the transaction is open longer than 5000 ms\r\n" : null;
+      return sets === 1 ? "-ERR CONFLICT reason=duration the transaction is open longer than 5000 ms\r\n" : null;
     }
     return null;
   });
@@ -288,7 +288,7 @@ test("a CONFLICT the callback catches is still rolled back before the transactio
   const { server, statements } = await startTxServer((request) => {
     if (request.line.startsWith("GET")) {
       gets += 1;
-      return gets === 1 ? "-ERR CONFLICT table_changed the table was altered\r\n" : null;
+      return gets === 1 ? "-ERR CONFLICT reason=table_changed the table was altered\r\n" : null;
     }
     return null;
   });

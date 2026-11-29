@@ -8,7 +8,8 @@ Known array prefixes accept trailing fields, including nested entries and rows.
 Known map fields decode independently of unknown keys.
 Unknown push kinds are fully consumed and ignored; they cannot take an ordinary request's reply or change ACK eligibility.
 An error reply only answers a whole statement; one nested inside an array, map or push fails with `ChunkProtocolError`.
-An ordinary error reply uses its request's place in the pipeline. The server's closing reasons and their reply codes end matching on that connection. Older replies with an absent or generic reason can use the original exact framing, request-budget or kill diagnostics. Ambiguous replies use normal transport-loss handling.
+An ordinary error reply uses its request's place in the pipeline. A terminal reply is recognized by its code and structured closing reason. A successful self-kill carries `killed: true` and `reason: "self_kill"` in its reply map. When a socket closes without a recognized terminal reply, unanswered requests use normal transport-loss handling.
+For permission errors, the `right` and `table` keys carry the grant and its scope. A closing login or slot error can report its specific cause in `login_reason` or `slot_reason` while using `reason` for the terminal condition.
 See [pipelining](CONNECTIONS.md#pipelining) for the connection bounds and failure behavior.
 
 An unknown column type returns raw bytes for that row column while known neighbors stay typed.
@@ -32,7 +33,9 @@ Slot WATCH reconnects omit `AFTER` and use the slot's server position after veri
 
 `watchCatalogResumable` reconnects with `WATCH CATALOG` to request a snapshot under the current login's permissions. The start position contains the catalog epoch and revision. The iterator emits `resync` before the replacement snapshot when the application has a prior view. [Watch the catalog](CHANGE_FEED.md#watch-the-catalog)
 
-When HELLO advertises `messages`, the optional field after the change or CHUNKS prefix holds the commit's published message. The reader checks the 16 KiB payload bound from the bulk header before decoding it.
+Change and CHUNKS pushes carry the commit's tag as bulk bytes, including an empty tag, or null. When HELLO advertises `messages`, the optional field after the change or CHUNKS prefix holds the commit's published message. The reader checks the 16 KiB payload bound from the bulk header before decoding it.
+
+A raw member WATCH start reply adds the opaque bulk `generation` and the sorted array of assigned `partitions` to `epoch` and `revision`. On the wire, ACK includes that generation. The terminal push `[rebalance, epoch, revision]` ends the old assignment before the server returns to ordinary statements. See the [server member protocol](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/FEED.md#member-groups).
 
 Replication commits use the ten-field single-table WATCH envelope. The client retains its exact bytes and those of progress pushes for APPLY. See [watch replication](CHANGE_FEED.md#watch-replication).
 

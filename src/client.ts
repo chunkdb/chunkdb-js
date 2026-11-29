@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import net from "node:net";
+import timers from "node:timers/promises";
 import tls from "node:tls";
 
 import {
@@ -47,6 +48,7 @@ import { connectionId, controlAcknowledgment, parseConnections } from "./connect
 import { AreaDecodeLimitError, checkAreaDecodedCells, checkScale, decodeSectionedChunk, encodeSectionedChunk } from "./sectioned-chunk.js";
 import { captureAreaPage, decodeAreaPage, rawAreaReplyOptions, type AreaPageRequest } from "./area-page.js";
 import { parseSectionedForm } from "./chunk-sections.js";
+import { statusShowsPrimary, unavailableEndpoint } from "./primary-discovery.js";
 import { decodeChunkScanPage, scanAllChunks, scanAllChunks3D } from "./chunk-scan.js";
 import { ChunkExpr, encodeArgs, whereClause } from "./conditions.js";
 import { countParameters, encodeStatement, isWatchPushKind, MAX_WATCH_MESSAGE_BYTES, ReplyReader, type ChunkParameter, type ChunkReply, type ErrorReply, type PushReply, type ReplyLimits } from "./protocol.js";
@@ -82,7 +84,7 @@ import {
   type ScramLogin,
 } from "./scram.js";
 import { int64Of, integerOf, isInt64, mapOf, parseDescribe, parseServerInfo, parseStatus, uint64Of, textOf, type TableLayout } from "./schema.js";
-import { formatChunkUri, parseChunkUri, tableFromUriPath } from "./uri.js";
+import { DEFAULT_PORT, formatChunkUri, parseChunkUri, resolveAddresses, tableFromUriPath, type Endpoint } from "./uri.js";
 import type {
   ChunkAggregateFunction,
   ChunkAggregateResult,
@@ -178,6 +180,7 @@ type TransportSocket = net.Socket | tls.TLSSocket;
 interface ResolvedOptions {
   host: string;
   port: number;
+  addresses?: readonly Endpoint[];
   user: string;
   password: string;
   verifierIterations: number;
@@ -246,7 +249,6 @@ interface PendingRequest {
   command: string;
   bytes: number;
   endsRawTransaction: boolean;
-  killsSelf: boolean;
   // Whether the request may apply when its reply is lost: false for the
   // login and for a transaction's statements before COMMIT, which the
   // server rolls back when the connection closes.
@@ -260,8 +262,9 @@ interface AreaResponse { reply: ChunkReply; socket: TransportSocket; expiresAt: 
 
 const PROTOCOL_VERSION = 3;
 const DEFAULT_HOST = "127.0.0.1";
-const DEFAULT_PORT = 4242;
 const DEFAULT_TIMEOUT_MS = 5000;
+const DISCOVERY_BACKOFF_MS = 50;
+const MAX_DISCOVERY_BACKOFF_MS = 2000n;
 const DEFAULT_TABLE = "";
 const DEFAULT_TRANSACTION_RETRIES = 5;
 const DEFAULT_PIPELINE_DEPTH = 8;
@@ -306,18 +309,27 @@ function commandOf(statement: string): string {
     : words[0];
 }
 
-function resolveTlsServerName(options: ResolvedOptions): string | undefined {
+function replyText(reply: ChunkReply): string | undefined {
+  return reply.type === "bulk" ? reply.value.toString("utf8") : reply.type === "simple" ? reply.value : undefined;
+}
+
+function resolveTlsServerName(options: ResolvedOptions, host: string): string | undefined {
   if (options.tlsServerName !== undefined && options.tlsServerName !== "") {
     return options.tlsServerName;
   }
-  return net.isIP(options.host) === 0 ? options.host : undefined;
+  return net.isIP(host) === 0 ? host : undefined;
 }
 
 function resolveOptions(options: ChunkClientOptions = {}): ResolvedOptions {
   const parsed = options.uri ? parseChunkUri(options.uri) : null;
   const secure = options.tls ?? parsed?.secure ?? false;
-  const host = options.host ?? parsed?.host ?? DEFAULT_HOST;
-  const port = options.port ?? parsed?.port ?? DEFAULT_PORT;
+  const addresses = options.addresses === undefined ? parsed?.addresses : resolveAddresses(options.addresses);
+  if (addresses !== undefined && (options.host !== undefined || options.port !== undefined)) {
+    throw new ChunkConnectionError("use addresses or host and port to set the connection target", { phase: "connect" });
+  }
+  const host = addresses?.[0].host ?? options.host ?? parsed?.host ?? DEFAULT_HOST;
+  const port = addresses?.[0].port ?? options.port ?? parsed?.port ?? DEFAULT_PORT;
+  const discovery = addresses !== undefined && addresses.length > 1 ? addresses : undefined;
   const user = options.user ?? parsed?.user ?? "";
   const password = options.password ?? parsed?.password ?? "";
   if (user === "" && password !== "") {
@@ -343,6 +355,14 @@ function resolveOptions(options: ChunkClientOptions = {}): ResolvedOptions {
   }
   const named =
     options.table !== undefined && options.table !== "" ? options.table : tableFromUriPath(parsed?.path ?? "/");
+  const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_TIMEOUT_MS;
+  if (discovery !== undefined) {
+    if (named === null) throw new ChunkConnectionError("several addresses require a table in the URI path or table option", { phase: "connect" });
+    checkName(named, "a table name");
+    if (!Number.isInteger(connectTimeoutMs) || connectTimeoutMs < 1 || connectTimeoutMs > 0x7fff_ffff) {
+      throw new TypeError("connectTimeoutMs must be an integer from 1 to 2147483647 with several addresses");
+    }
+  }
   const helloOptions: Record<string, ChunkValue> = Object.create(null);
   for (const [key, value] of Object.entries(options.helloOptions ?? {})) {
     const name = checkName(key.toLowerCase(), "a HELLO option");
@@ -361,11 +381,12 @@ function resolveOptions(options: ChunkClientOptions = {}): ResolvedOptions {
   return {
     host,
     port,
+    addresses: discovery,
     user,
     password,
     verifierIterations,
     secure,
-    connectTimeoutMs: options.connectTimeoutMs ?? DEFAULT_TIMEOUT_MS,
+    connectTimeoutMs,
     commandTimeoutMs: options.commandTimeoutMs ?? DEFAULT_TIMEOUT_MS,
     tlsInsecure: options.tlsInsecure ?? false,
     tlsServerName: options.tlsServerName,
@@ -382,6 +403,7 @@ function resolveOptions(options: ChunkClientOptions = {}): ResolvedOptions {
       secure,
       host,
       port,
+      addresses: discovery,
       user,
       // uri() never shows the password.
       password: "",
@@ -688,6 +710,8 @@ export class ChunkClient {
   private rawTransaction: "open" | "lost" | null = null;
   private connectPromise: Promise<this> | null = null;
   private connectAbort: (() => void) | null = null;
+  private discovery: AbortController | null = null;
+  private candidateSocket: TransportSocket | null = null;
   private readonly reader = new ReplyReader();
   private schemaChangesAllowed = true;
   private connected = false;
@@ -771,6 +795,7 @@ export class ChunkClient {
 
   async close(): Promise<void> {
     this.disposed = true;
+    this.discovery?.abort();
     this.connectAbort?.();
     const socket = this.socket;
     this.clearConnectionState(new ChunkConnectionError("connection closed", { phase: "connect" }));
@@ -884,34 +909,43 @@ export class ChunkClient {
   /** Changes on a dedicated connection with the same transport and login options. */
   watch(table: string, options: ChunkWatchOptions = {}): Promise<ChunkWatch> {
     if (this.disposed) return Promise.reject(new ChunkConnectionError("client is closed", { phase: "connect" }));
-    return ChunkWatch.open(() => new ChunkClient({ ...this.options, uri: undefined, tls: this.options.secure }), table, options);
+    return ChunkWatch.open(() => this.watchClient(table), table, options, undefined, "table", this.options.addresses !== undefined);
   }
 
   /** Catalog changes on a dedicated connection. */
   watchCatalog(options: ChunkWatchPositionOptions = {}): Promise<ChunkWatch> {
     if (this.disposed) return Promise.reject(new ChunkConnectionError("client is closed", { phase: "connect" }));
-    return ChunkWatch.open(() => new ChunkClient({ ...this.options, uri: undefined, tls: this.options.secure }),
-      "", { after: options.after }, undefined, "catalog");
+    return ChunkWatch.open(() => this.watchClient(), "", { after: options.after }, undefined, "catalog");
   }
 
   /** A dedicated catalog watch that resumes after connection loss. Close it separately. */
   watchCatalogResumable(options: ChunkResumableWatchPositionOptions = {}): Promise<ChunkResumableWatch> {
     if (this.disposed) return Promise.reject(new ChunkConnectionError("client is closed", { phase: "connect" }));
-    return ChunkResumableWatch.open(() => new ChunkClient({ ...this.options, uri: undefined, tls: this.options.secure }),
-      "", options, "catalog");
+    return ChunkResumableWatch.open(() => this.watchClient(), "", options, "catalog");
   }
 
   /** Single-table replication events on a dedicated connection. */
   watchReplication(table: string, options: ChunkWatchPositionOptions = {}): Promise<ChunkWatch> {
     if (this.disposed) return Promise.reject(new ChunkConnectionError("client is closed", { phase: "connect" }));
-    return ChunkWatch.open(() => new ChunkClient({ ...this.options, uri: undefined, tls: this.options.secure }),
-      table, { after: options.after }, undefined, "replication");
+    return ChunkWatch.open(() => this.watchClient(table), table, { after: options.after }, undefined, "replication");
+  }
+
+  /** A dedicated replication watch that resumes after connection loss. Close it separately. */
+  watchReplicationResumable(table: string, options: ChunkResumableWatchPositionOptions = {}): Promise<ChunkResumableWatch> {
+    if (this.disposed) return Promise.reject(new ChunkConnectionError("client is closed", { phase: "connect" }));
+    return ChunkResumableWatch.open(() => this.watchClient(table), table, options, "replication");
   }
 
   /** A dedicated watch that reattaches after connection loss. Close it separately. */
   watchResumable(table: string, options: ChunkResumableWatchOptions = {}): Promise<ChunkResumableWatch> {
     if (this.disposed) return Promise.reject(new ChunkConnectionError("client is closed", { phase: "connect" }));
-    return ChunkResumableWatch.open(() => new ChunkClient({ ...this.options, uri: undefined, tls: this.options.secure }), table, options);
+    return ChunkResumableWatch.open(() => this.watchClient(table), table, options, "table", this.options.addresses !== undefined);
+  }
+
+  private watchClient(table = this.options.table): ChunkClient {
+    const { host, port, addresses, ...options } = this.options;
+    const target = addresses === undefined ? { host, port } : { addresses };
+    return new ChunkClient({ ...options, ...target, uri: undefined, table, tls: options.secure });
   }
 
   /** @internal */
@@ -2466,8 +2500,87 @@ export class ChunkClient {
     // Calls queued behind the one that started this connect wait for it.
     this.clearConnectionState(undefined, true);
     this.info = null;
+    const info = this.options.addresses === undefined
+      ? await this.openCandidate(this.options)
+      : await this.discoverPrimary(this.options.addresses);
+    if (info === null || this.socket === null || this.disposed) {
+      throw new ChunkConnectionError("connection closed during login", { phase: "connect" });
+    }
+    this.candidateSocket = null;
+    this.info = info;
+    this.connected = true;
+    return this;
+  }
+
+  private async discoverPrimary(addresses: readonly Endpoint[]): Promise<ChunkServerInfo> {
+    const controller = new AbortController();
+    this.discovery = controller;
+    const { signal } = controller;
+    const table = this.options.table;
+    let lastLoss: unknown;
+    try {
+      for (let round = 0; round < 2; round++) {
+        const failures: { rateLimit?: ChunkRateLimitedError } = {};
+        const recordFailure = (error: unknown) => {
+          if (error instanceof ChunkRateLimitedError) {
+            const previous = failures.rateLimit;
+            if (previous === undefined || (error.retryAfterMs ?? 0n) > (previous.retryAfterMs ?? 0n)) failures.rateLimit = error;
+          } else if (unavailableEndpoint(error) || (error instanceof ChunkInternalError && error.command === "SHOW STATUS")) {
+            lastLoss = error;
+          } else {
+            throw error;
+          }
+        };
+        let primary: Endpoint | undefined;
+        for (const address of addresses) {
+          signal.throwIfAborted();
+          let info: ChunkServerInfo | null;
+          try {
+            info = await this.openCandidate(address, table);
+          } catch (error) {
+            recordFailure(error);
+            continue;
+          } finally {
+            if (this.candidateSocket !== null) this.discardCandidate(this.candidateSocket);
+          }
+          if (info !== null) {
+            if (primary !== undefined) {
+              throw new ChunkConnectionError(`multiple endpoints report a writable primary for table ${table}`, { phase: "connect" });
+            }
+            primary = address;
+          }
+        }
+        signal.throwIfAborted();
+        if (primary !== undefined && failures.rateLimit === undefined) {
+          try {
+            const info = await this.openCandidate(primary, table);
+            signal.throwIfAborted();
+            if (info !== null) return info;
+          } catch (error) {
+            recordFailure(error);
+          }
+        }
+        signal.throwIfAborted();
+        const limited = failures.rateLimit;
+        if (round === 1 || (limited?.retryAfterMs ?? 0n) > MAX_DISCOVERY_BACKOFF_MS) {
+          if (limited !== undefined) throw limited;
+          break;
+        }
+        await timers.setTimeout(Math.max(DISCOVERY_BACKOFF_MS, Number(limited?.retryAfterMs ?? 0n)), undefined, { signal });
+      }
+      throw new ChunkConnectionError(`no writable primary found for table ${table}`, { phase: "connect", cause: lastLoss });
+    } catch (error) {
+      if (this.candidateSocket !== null) this.discardCandidate(this.candidateSocket);
+      if (signal.aborted) throw new ChunkConnectionError("connection closed while connecting", { phase: "connect" });
+      throw error;
+    } finally {
+      this.discovery = null;
+    }
+  }
+
+  private async openCandidate(address: Endpoint, table?: string): Promise<ChunkServerInfo | null> {
     const started = performance.now();
-    const socket = await this.openSocket();
+    const socket = await this.openSocket(address);
     if (this.disposed) {
       socket.destroy();
       throw new ChunkConnectionError("client is closed", { phase: "connect" });
@@ -2475,6 +2588,7 @@ export class ChunkClient {
     // The client counts as connected only after the login: until then
     // other calls wait for this connect instead of writing on the socket.
     this.socket = socket;
+    if (table !== undefined) this.candidateSocket = socket;
 
     socket.on("data", (chunk: Buffer) => {
       if (this.socket !== socket) {
@@ -2486,8 +2600,7 @@ export class ChunkClient {
 
     socket.on("error", (error) => {
       if (this.socket === socket) {
-        this.clearConnectionState(this.wrapTransportError(error, this.options.secure ? "tls" : "connect"));
-        socket.destroy();
+        this.failSocket(socket, this.wrapTransportError(error, this.options.secure ? "tls" : "connect", undefined, address));
       }
     });
 
@@ -2496,8 +2609,7 @@ export class ChunkClient {
         // After a completed login the scheme matched; KILL CONNECTION, the
         // idle timeout or a shutdown closes the connection instead.
         const hint = this.info === null ? " and that chunk:// uses plaintext and chunks:// uses TLS" : "";
-        this.clearConnectionState(new ChunkConnectionError(`connection closed; check the server log${hint}`, { phase: "connect" }));
-        socket.destroy();
+        this.failSocket(socket, new ChunkConnectionError(`connection closed; check the server log${hint}`, { phase: "connect" }));
       }
     };
     socket.on("end", onClose);
@@ -2505,27 +2617,43 @@ export class ChunkClient {
 
     // A failed handshake (failed login, older server, timeout) must not
     // leave the socket open behind a client the caller never received.
-    let info: ChunkServerInfo;
     try {
-      info = await this.login(socket, this.options.connectTimeoutMs - (performance.now() - started));
+      const info = await this.login(socket, address, this.options.connectTimeoutMs - (performance.now() - started), table);
+      if (this.socket !== socket) throw new ChunkConnectionError("connection closed during login", { phase: "connect" });
+      if (info === null) this.discardCandidate(socket);
+      return info;
     } catch (error) {
       // A login that timed out or was closed may still wait for a reply.
-      this.failAllPending(error instanceof Error ? error : new Error(String(error)));
-      socket.destroy();
+      this.discardCandidate(socket, error instanceof Error ? error : new Error(String(error)));
       throw error;
     }
-    if (this.socket !== socket) throw new ChunkConnectionError("connection closed during login", { phase: "connect" });
-    this.info = info;
-    this.connected = true;
-    return this;
+  }
+
+  private discardCandidate(socket: TransportSocket, error?: Error): void {
+    if (this.socket === socket) {
+      this.socket = null;
+      this.candidateSocket = null;
+      this.reader.clear();
+      if (error !== undefined) this.failAllPending(error);
+    }
+    socket.destroy();
+  }
+
+  private failSocket(socket: TransportSocket, error: Error): void {
+    if (this.candidateSocket === socket) {
+      this.discardCandidate(socket, error);
+    } else {
+      this.clearConnectionState(error);
+      socket.destroy();
+    }
   }
 
   // The connect timeout covers the login too: HELLO, the SCRAM proof and
   // AUTH end within what is left of it, and close() ends the login.
-  private login(socket: TransportSocket, timeoutMs: number): Promise<ChunkServerInfo> {
-    return new Promise<ChunkServerInfo>((resolve, reject) => {
+  private login(socket: TransportSocket, address: Endpoint, timeoutMs: number, table?: string): Promise<ChunkServerInfo | null> {
+    return new Promise<ChunkServerInfo | null>((resolve, reject) => {
       let settled = false;
-      const finish = (error: unknown, info?: ChunkServerInfo) => {
+      const finish = (error: unknown, info?: ChunkServerInfo | null) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
@@ -2534,14 +2662,32 @@ export class ChunkClient {
       };
       const timer = setTimeout(() => {
         finish(new ChunkTimeoutError(
-          `connection timeout after ${this.options.connectTimeoutMs}ms to ${this.options.host}:${this.options.port} during the login; check the server log and network, then adjust connectTimeoutMs if needed`,
+          `connection timeout after ${this.options.connectTimeoutMs}ms to ${address.host}:${address.port} during the login; check the server log and network, then adjust connectTimeoutMs if needed`,
           { phase: "timeout", command: "CONNECT" },
         ));
       }, Math.max(0, timeoutMs));
       const abort = () => finish(new ChunkConnectionError("connection closed while connecting", { phase: "connect" }));
       this.connectAbort = abort;
-      this.hello(socket).then((info) => finish(undefined, info), (error: unknown) => finish(error));
+      this.hello(socket).then(async (info) => {
+        if (table === undefined) return info;
+        return await this.probeTable(socket, info, table) ? info : null;
+      }).then((info) => finish(undefined, info), (error: unknown) => finish(error));
     });
+  }
+
+  private async probeTable(socket: TransportSocket, info: ChunkServerInfo, table: string): Promise<boolean> {
+    if (info.replication === undefined || info.replication.readOnly || info.replication.role === "follower" ||
+        !info.features?.includes("failover")) return false;
+    // A DESCRIBE can acquire its lease after the server's fence check.
+    const status = await this.handshake(socket, "SHOW STATUS", [], "SHOW STATUS");
+    if (status.type !== "error") return statusShowsPrimary(status, table);
+    const error = this.serverError(status, "SHOW STATUS");
+    if (error instanceof ChunkPermissionError) {
+      throw new ChunkConnectionError(`multi-address discovery for table ${table} requires MONITOR or ADMIN on * for SHOW STATUS`, {
+        phase: "auth", command: "SHOW STATUS", cause: error,
+      });
+    }
+    throw error;
   }
 
   // HELLO is the first statement on every connection; with a user it starts
@@ -2665,7 +2811,7 @@ export class ChunkClient {
         : new ChunkSchemaMismatchError(reply.message, BigInt(current), { phase: "response", command });
     }
     if (reply.code === "CONFLICT") {
-      return new ChunkConflictError(reply.message, fields.reason ?? reply.message.split(" ", 1)[0], { phase: "response", command });
+      return new ChunkConflictError(reply.message, fields.reason ?? "conflict", { phase: "response", command });
     }
     const classes: Record<string, typeof ChunkServerError> = {
       CONDITION_FAILED: ChunkConditionFailedError, BUSY: ChunkBusyError, DISK_FULL: ChunkDiskFullError,
@@ -2786,11 +2932,8 @@ export class ChunkClient {
     onConnection?.(socket, performance.now() + this.options.commandTimeoutMs);
     // Before COMMIT a transaction's statements roll back with the connection.
     const mayApply = command === "COMMIT" || (tx === undefined && this.rawTransaction === null && command !== "BEGIN");
-    const killTarget = command === "KILL CONNECTION"
-      ? /^[ \t]*KILL[ \t]+CONNECTION[ \t]+\+?([0-9]+)[ \t]*$/i.exec(statement)?.[1] : undefined;
-    const killsSelf = killTarget !== undefined && BigInt(killTarget) === this.info?.connectionId;
     const replyPromise = this.writeRequest(socket, wire, command, mayApply, this.options.commandTimeoutMs,
-      replyLimits, endsRawTransaction, killsSelf);
+      replyLimits, endsRawTransaction);
     if (main && turn?.release !== undefined) {
       turn.release();
       turn.release = undefined;
@@ -2809,7 +2952,7 @@ export class ChunkClient {
   // most `timeoutMs` when given. A request that `mayApply` fails with an
   // unknown outcome when its connection is lost before the reply.
   private writeRequest(socket: TransportSocket, wire: Buffer, command: string, mayApply: boolean, timeoutMs?: number,
-    replyLimits?: ReplyLimits, endsRawTransaction = false, killsSelf = false): Promise<ChunkReply> {
+    replyLimits?: ReplyLimits, endsRawTransaction = false): Promise<ChunkReply> {
     const replyPromise = new Promise<ChunkReply>((resolve, reject) => {
       const timer: NodeJS.Timeout | undefined = timeoutMs === undefined ? undefined : setTimeout(() => {
         const index = this.pendingQueue.findIndex((pending) => pending.timer === timer);
@@ -2829,14 +2972,13 @@ export class ChunkClient {
         });
         reject(mayApply ? outcomeUnknown(error, command) : error);
       }, timeoutMs);
-      this.pendingQueue.push({ timer, resolve, reject, replyLimits, command, mayApply, bytes: wire.length, endsRawTransaction, killsSelf });
+      this.pendingQueue.push({ timer, resolve, reject, replyLimits, command, mayApply, bytes: wire.length, endsRawTransaction });
       this.pendingBytes += wire.length;
     });
 
     socket.write(wire, (error) => {
       if (error && this.socket === socket) {
-        this.clearConnectionState(this.wrapTransportError(error, "request", command));
-        socket.destroy();
+        this.failSocket(socket, this.wrapTransportError(error, "request", command));
       }
     });
     return replyPromise;
@@ -2850,8 +2992,7 @@ export class ChunkClient {
       } catch (error) {
         // The stream cannot be read further.
         const socket = this.socket;
-        this.clearConnectionState(error instanceof Error ? error : new Error(String(error)));
-        socket?.destroy();
+        if (socket !== null) this.failSocket(socket, error instanceof Error ? error : new Error(String(error)));
         return;
       }
       if (reply === null) {
@@ -2871,9 +3012,8 @@ export class ChunkClient {
         this.watchReceiver(reply);
         continue;
       }
-      const fields = reply.type === "error" ? parseErrorFields(reply.message) : undefined;
-      const reason = fields?.keys.reason;
-      const terminal = reply.type === "error" && fields !== undefined && closesConnection(reply, this.pendingQueue[0]?.command ?? "WATCH", fields);
+      const reason = reply.type === "error" ? parseErrorFields(reply.message).keys.reason : undefined;
+      const terminal = reply.type === "error" && closesConnection(reply.code, reason);
       if (reply.type === "error" && !terminal && this.unconfirmedWatchAcks > 0 && this.watchAckError !== null &&
           (reply.code === "INVALID_ARGUMENT" || (reply.code === "RATE_LIMITED" &&
           (reason === undefined || reason === "rate_limited" || reason === "statements_per_sec")))) {
@@ -2886,8 +3026,7 @@ export class ChunkClient {
         const error = reply.type === "error" ? this.serverError(reply, "WATCH") :
           new ChunkProtocolError("unexpected non-push WATCH reply", { phase: "protocol", command: "WATCH" });
         const socket = this.socket;
-        this.clearConnectionState(error);
-        socket?.destroy();
+        if (socket !== null) this.failSocket(socket, error);
         return;
       }
       const pending = this.pendingQueue.shift()!;
@@ -2919,9 +3058,21 @@ export class ChunkClient {
       const rawEndFailed = pending.endsRawTransaction && reply.type === "error" &&
         !(pending.command === "COMMIT" && (reply.code === "CONFLICT" || reply.code === "OUTCOME_UNKNOWN"));
       if (pending.endsRawTransaction) this.rawTransaction = null;
-      const killedSelf = pending.killsSelf && reply.type === "map" && reply.entries.some(([key, value]) =>
-        (key.type === "bulk" ? key.value.toString("utf8") : key.type === "simple" ? key.value : null) === "killed" &&
-        value.type === "boolean" && value.value);
+      if (reason === "follower" && reply.type === "error" && reply.code === "INVALID_ARGUMENT" &&
+          this.connected && this.options.addresses !== undefined) {
+        const refused = this.serverError(reply, pending.command);
+        const socket = this.socket!;
+        // The refusal proves only this request was refused. Later requests
+        // already on the wire still have to be treated as uncertain.
+        this.failSocket(socket, new ChunkConnectionError("connection retired after a follower refusal", {
+          phase: "response", command: pending.command, cause: refused,
+        }));
+        pending.reject(refused);
+        return;
+      }
+      const killedSelf = pending.command === "KILL CONNECTION" && reply.type === "map" &&
+        reply.entries.some(([key, value]) => replyText(key) === "killed" && value.type === "boolean" && value.value) &&
+        reply.entries.some(([key, value]) => replyText(key) === "reason" && replyText(value) === "self_kill");
       if ((terminal && this.connected) || killedSelf || rawEndFailed) {
         const socket = this.socket;
         const rejected = reply.type === "error" ? this.serverError(reply, pending.command) : undefined;
@@ -2942,20 +3093,20 @@ export class ChunkClient {
     }
   }
 
-  private async openSocket(): Promise<TransportSocket> {
+  private async openSocket(address: Endpoint): Promise<TransportSocket> {
     const timeoutMs = this.options.connectTimeoutMs;
     return await new Promise<TransportSocket>((resolve, reject) => {
       let socket: TransportSocket | null = null;
 
       const onError = (error: Error) => {
         cleanup();
-        reject(this.wrapTransportError(error, this.options.secure ? "tls" : "connect"));
+        reject(this.wrapTransportError(error, this.options.secure ? "tls" : "connect", undefined, address));
       };
 
       const timer = setTimeout(() => {
         cleanup();
         socket?.destroy();
-        reject(new ChunkTimeoutError(`connection timeout after ${timeoutMs}ms to ${this.options.host}:${this.options.port}; check the address, firewall and chunk:// versus chunks://, then adjust connectTimeoutMs if needed`, { phase: "timeout", command: "CONNECT" }));
+        reject(new ChunkTimeoutError(`connection timeout after ${timeoutMs}ms to ${address.host}:${address.port}; check the address, firewall and chunk:// versus chunks://, then adjust connectTimeoutMs if needed`, { phase: "timeout", command: "CONNECT" }));
       }, timeoutMs);
 
       const cleanup = () => {
@@ -2975,10 +3126,10 @@ export class ChunkClient {
         socket = this.options.secure
           ? tls.connect(
               {
-                host: this.options.host,
-                port: this.options.port,
+                host: address.host,
+                port: address.port,
                 rejectUnauthorized: !this.options.tlsInsecure,
-                servername: resolveTlsServerName(this.options),
+                servername: resolveTlsServerName(this.options, address.host),
                 ca: this.options.ca,
                 cert: this.options.cert,
                 key: this.options.key,
@@ -2988,13 +3139,13 @@ export class ChunkClient {
                 resolve(socket!);
               },
             )
-          : net.connect({ host: this.options.host, port: this.options.port }, () => {
+          : net.connect({ host: address.host, port: address.port }, () => {
               cleanup();
               resolve(socket!);
             });
       } catch (error) {
         cleanup();
-        reject(this.wrapTransportError(error, this.options.secure ? "tls" : "connect"));
+        reject(this.wrapTransportError(error, this.options.secure ? "tls" : "connect", undefined, address));
         return;
       }
 
@@ -3063,11 +3214,16 @@ export class ChunkClient {
     this.reader.clear();
     this.connected = false;
     this.socket = null;
+    this.candidateSocket = null;
     const connErr = error ?? new ChunkConnectionError("connection closed", { phase: "connect" });
     if (error !== undefined) {
       this.connection.failure = error;
       this.connection = {};
       this.schemaFetches.clear();
+      if (this.options.addresses !== undefined) {
+        this.schemas.clear();
+        this.info = null;
+      }
       if (this.rawTransaction === "open") this.rawTransaction = "lost";
     }
     // Reject enqueue waiters that haven't started yet
@@ -3081,13 +3237,13 @@ export class ChunkClient {
     }
   }
 
-  private wrapTransportError(error: unknown, phase: "connect" | "request" | "tls", command?: string): ChunkError {
+  private wrapTransportError(error: unknown, phase: "connect" | "request" | "tls", command?: string, address: Endpoint = this.options): ChunkError {
     const original = error instanceof Error ? error.message : String(error);
     const code = typeof error === "object" && error !== null && "code" in error && typeof error.code === "string" ? error.code : undefined;
     const message = code === "ECONNREFUSED"
-      ? `connection refused at ${this.options.host}:${this.options.port}; start the server and check its listen address and port (${original})`
+      ? `connection refused at ${address.host}:${address.port}; start the server and check its listen address and port (${original})`
       : code === "ECONNRESET" && phase === "connect"
-        ? `connection reset by ${this.options.host}:${this.options.port}; check that chunk:// uses plaintext and chunks:// uses TLS, and the server log (${original})`
+        ? `connection reset by ${address.host}:${address.port}; check that chunk:// uses plaintext and chunks:// uses TLS, and the server log (${original})`
         : phase === "tls"
           ? `TLS connection failed; use chunks:// with a TLS-enabled server and check the CA certificate and server name (${original})`
           : `${original}; check the server address, network and server log`;

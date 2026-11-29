@@ -6,7 +6,7 @@ import { requestError } from "./values.js";
 import { ChunkWatch, copyWatchAreas, kWatchAck, kWatchArea, kWatchCleanup, kWatchProjection } from "./watch.js";
 
 interface ReconnectPolicy { attempts: number; initialMs: number; maxMs: number }
-type ResumableMode = "table" | "catalog";
+type ResumableMode = "table" | "catalog" | "replication";
 
 function reconnectPolicy(options: ChunkResumableWatchPositionOptions): ReconnectPolicy {
   const attempts = options.maxReconnectAttempts ?? 8;
@@ -26,7 +26,7 @@ function shouldReconnect(error: unknown, attached: boolean): boolean {
 }
 
 function connectionLost(error: unknown): boolean {
-  return error instanceof ChunkConnectionError || error instanceof ChunkTimeoutError ||
+  return error instanceof ChunkConnectionError && error.phase !== "auth" || error instanceof ChunkTimeoutError ||
     error instanceof ChunkStatementTimeoutError && error.reason === "ack_timeout" ||
     error instanceof ChunkTlsError && error.code !== undefined &&
       ["ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT", "ENETUNREACH", "EHOSTUNREACH", "ERR_SSL_UNEXPECTED_EOF_WHILE_READING"].includes(error.code);
@@ -60,12 +60,13 @@ export class ChunkResumableWatch implements AsyncIterableIterator<ChunkWatchEven
     private readonly options: ChunkWatchOptions,
     private readonly policy: ReconnectPolicy,
     private readonly mode: ResumableMode,
+    private readonly describeOnStream: boolean,
     initial: ChunkWatch,
   ) {
     this.start = { ...initial.start };
     // A start reply can precede a resync or catalog snapshot. Keep the
     // caller's cut until a push establishes a new one.
-    this.position = options.after ?? (mode === "table" ? { ...initial.start } : undefined);
+    this.position = options.after ?? (mode !== "catalog" ? { ...initial.start } : undefined);
     this.current = initial;
     this.areas = copyWatchAreas(options);
     this.slotEpoch = options.slot === undefined ? undefined : initial.start.epoch;
@@ -74,13 +75,13 @@ export class ChunkResumableWatch implements AsyncIterableIterator<ChunkWatchEven
 
   /** @internal */
   static async open(createClient: () => ChunkClient, table: string, options: ChunkResumableWatchOptions,
-    mode: ResumableMode = "table"): Promise<ChunkResumableWatch> {
+    mode: ResumableMode = "table", describeOnStream = false): Promise<ChunkResumableWatch> {
     const policy = reconnectPolicy(options);
     const after = options.after === undefined ? undefined : { ...options.after };
-    const captured = mode === "catalog" ? { after } : { ...options, ...copyWatchAreas(options), columns: options.columns?.slice(),
+    const captured = mode !== "table" ? { after } : { ...options, ...copyWatchAreas(options), columns: options.columns?.slice(),
       partitions: options.partitions?.slice(), after };
-    const initial = await ChunkWatch.open(createClient, table, captured, undefined, mode);
-    return new ChunkResumableWatch(createClient, table, captured, policy, mode, initial);
+    const initial = await ChunkWatch.open(createClient, table, captured, undefined, mode, describeOnStream);
+    return new ChunkResumableWatch(createClient, table, captured, policy, mode, describeOnStream, initial);
   }
 
   [Symbol.asyncIterator](): AsyncIterableIterator<ChunkWatchEvent> { return this; }
@@ -163,7 +164,7 @@ export class ChunkResumableWatch implements AsyncIterableIterator<ChunkWatchEven
             ? { ...this.options, ...this.areas, after: areaGap ?? this.position }
             : { slot: this.options.slot, partitions: this.options.partitions, ackTimeoutMs: this.options.ackTimeoutMs };
           const watch = await ChunkWatch.open(this.createClient, this.table, options,
-            { signal, projection: this.projection, slotEpoch: this.slotEpoch }, this.mode);
+            { signal, projection: this.projection, slotEpoch: this.slotEpoch }, this.mode, this.describeOnStream);
           if (signal.aborted) { await watch.close(); return done(); }
           this.current = watch;
           this.sentAck = watch.start.revision;
@@ -193,6 +194,7 @@ export class ChunkResumableWatch implements AsyncIterableIterator<ChunkWatchEven
           // The resync position is only usable after receiving the snapshot.
           this.position = undefined;
         } else if (event.kind === "catalog" || event.kind === "change" || event.kind === "chunks" || event.kind === "resync" ||
+            (event.kind === "schema" && this.mode !== "catalog") || event.kind === "replication" || event.kind === "collect" || event.kind === "compact" ||
             event.kind === "progress" && this.position !== undefined) {
           this.position = { ...event.position };
           const cut = this.pendingCut;

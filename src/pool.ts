@@ -126,6 +126,7 @@ function toClientOptions(options: ChunkPoolOptions): ChunkClientOptions {
   return {
     host: options.host,
     port: options.port,
+    addresses: options.addresses?.map((address) => ({ ...address })),
     uri: options.uri,
     user: options.user,
     password: options.password,
@@ -288,6 +289,12 @@ export class ChunkPool {
   watchReplication(table: string, options: ChunkWatchPositionOptions = {}): Promise<ChunkWatch> {
     if (this.closing) return Promise.reject(new ChunkConnectionError("pool is closing", { phase: "connect" }));
     return new ChunkClient(this.clientOptions).watchReplication(table, options);
+  }
+
+  /** A dedicated replication watch that resumes after connection loss. Close it separately. */
+  watchReplicationResumable(table: string, options: ChunkResumableWatchPositionOptions = {}): Promise<ChunkResumableWatch> {
+    if (this.closing) return Promise.reject(new ChunkConnectionError("pool is closing", { phase: "connect" }));
+    return new ChunkClient(this.clientOptions).watchReplicationResumable(table, options);
   }
 
   /** A dedicated resumable watch, independent of pooled leases; close it separately. */

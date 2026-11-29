@@ -83,7 +83,7 @@ Close watches separately from their originating client or pool.
 
 `start` reports the first attachment. Each connection checks event epochs against its own start and accepts an ordinary `resync` into the table's current epoch.
 
-Use `client.watchResumable(table, { after: savedPosition })` or `pool.watchResumable(...)` to reconnect a plain watch from the most recent delivered change, chunks, progress or resync position. Process each event before asking for the next one, as in a `for await` loop. Start without `after` to watch from the current frontier. When you restart your application, pass the position you saved with its output.
+Use `client.watchResumable(table, { after: savedPosition })` or `pool.watchResumable(...)` to reconnect a plain watch from the most recent delivered change, chunks, schema, progress or resync position. Process each event before asking for the next one, as in a `for await` loop. Start without `after` to watch from the current frontier. When you restart your application, pass the position you saved with its output.
 
 The first attach returns connection and server errors directly. After a transport loss, a slot ACK timeout or an `INTERNAL` reply from an established watch, each `next()` that needs to reconnect tries up to `maxReconnectAttempts` times (default 8, zero disables reconnects). The delay starts at `initialReconnectDelayMs` (default 50) and doubles up to `maxReconnectDelayMs` (default 2000). `BUSY`, `DISK_FULL`, `RATE_LIMITED` and `SLOT_BUSY` during reattachment use the same attempt budget. When the server sends `retry_after_ms`, the next delay is at least that long. A hint above the ceiling or an exhausted budget surfaces the last error. A delivered event gives the next read a fresh budget. `close()` and breaking out of `for await` stop the iterator. Closing cancels its pending delay or connection attempt.
 
@@ -111,6 +111,8 @@ An explicit `after` applies to the first attachment. Supply it only when you can
 
 `client.watchReplication(table, { after: savedPosition })` and `pool.watchReplication(...)` open a dedicated single-table replication stream. The server needs to advertise `replication_watch`, and the login needs REPLICATION on `*`. Omit `after` to start at the server's current position.
 
+With several addresses, both `watchReplication` and `watchReplicationResumable` also require MONITOR or ADMIN on `*` for the `SHOW STATUS` discovery probe. A single-address connection supports a login with REPLICATION alone.
+
 | Event | Data |
 |---|---|
 | `replication` | A commit's position, time, user, schema version and changed chunks. A chunk has a complete form or exact parameter bytes for its rows in schema order. A null form means the chunk became empty. A null block row means deletion. |
@@ -120,7 +122,9 @@ An explicit `after` applies to the first attachment. Supply it only when you can
 
 For a follower seeded at the appropriate cut and schema, pass the received `wire` of a `replication` or `progress` event to `followerClient.applyReplication(event.wire)`. This sends `APPLY $1` and returns `"applied"` or `"skipped"`. APPLY accepts commit and progress frames. Handle schema changes, collection, compaction and resync according to the server reference.
 
-Close the replication stream explicitly or break out of `for await`. Reconnect by opening a new stream with your saved position. See the [server feed reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/FEED.md#watch-replication) for capture, restore and resume rules.
+Use `client.watchReplicationResumable(table, { after: savedPosition })` or the pool method to reconnect as you consume the replication stream. It resumes from the latest delivered position and forwards any server `resync`. It accepts the same reconnect limits as `watchResumable` and discovers the new primary when [several addresses are configured](CONNECTIONS.md#find-a-primary).
+
+Close the stream explicitly or break out of `for await`. For a plain `watchReplication`, reconnect by opening a new stream with your saved position. See the [server feed reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/FEED.md#watch-replication) for capture, restore and resume rules.
 
 ## Fill an area and watch a change
 

@@ -102,18 +102,24 @@ test("foundation: keys of any name keep later known fields", () => {
 });
 
 test("foundation: optional HELLO metadata and unknown maps leave known fields intact", () => {
+  const capabilities = ["protocol_foundation", "messages", "slot_partitions", "replication_watch", "watch_channel",
+    "slot_members", "secondary_indexes", "failover", "write_tags", "future"];
   const reply = addFields(parsed(FAKE_HELLO), {
-    connection_id: integer((1n << 64n) - 1n), features: array(bulk("protocol_foundation"), bulk("future")),
-    options: map({ client_name: bulk("renderer"), future: array(map({ nested: bulk("ignored") })) }),
-    not_applied: map({ default_tag: map({ reason: bulk("implementation_pending"), extra: array() }) }),
+    connection_id: integer((1n << 64n) - 1n), features: array(...capabilities.map(bulk)),
+    options: map({ client_name: bulk("renderer"), default_tag: bulk(Buffer.from([0, 255])),
+      future: array(map({ nested: bulk("ignored") })) }),
+    not_applied: map({ future_option: map({ reason: bulk("unknown_option"), extra: array() }) }),
     idle_timeout_ms: integer(60000n), limits: map({ max_watches: integer(64n), future: map({ arbitrary: array() }) }),
+    replication: map({ role: bulk("mixed"), read_only: { type: "boolean", value: false }, future: array() }),
     future: map({ nested: array(integer(123n)) }),
   });
   const info = parseServerInfo(reply);
   assert.equal(info.connectionId, (1n << 64n) - 1n);
-  assert.deepEqual(info.features, ["protocol_foundation", "future"]);
-  assert.equal(info.notApplied?.default_tag.reason, "implementation_pending");
+  assert.deepEqual(info.features, capabilities);
+  assert.deepEqual(info.options, { client_name: "renderer", default_tag: Buffer.from([0, 255]) });
+  assert.deepEqual(info.notApplied, { future_option: { reason: "unknown_option" } });
   assert.equal(info.limits?.max_watches, 64);
+  assert.deepEqual(info.replication, { role: "mixed", readOnly: false });
 });
 
 test("foundation: unknown column is raw independently of known neighbors; legacy packed form is refused", () => {
@@ -158,15 +164,17 @@ test("foundation: rejected parameter frames keep the pipelined connection usable
 test("foundation: current metadata keeps existing typed errors; OUTCOME_UNKNOWN is explicit", { timeout: 5000 }, async () => {
   const server = await startFakeServer(({ line }) => {
     if (line === "HELLO 3") return FAKE_HELLO;
-    if (line === "VERSION") return "-ERR VERSION_MISMATCH table=t current=18446744073709551615 future=ignored changed\r\n";
-    if (line === "SCHEMA") return "-ERR SCHEMA_MISMATCH reason=schema current=9 changed\r\n";
-    return "-ERR OUTCOME_UNKNOWN stage=publish unknown result\r\n";
+    if (line === "VERSION") return "-ERR VERSION_MISMATCH current=18446744073709551615 reason=version_mismatch future=ignored\r\n";
+    if (line === "SCHEMA") return "-ERR SCHEMA_MISMATCH current=9 actual=8 table=t reason=schema_mismatch changed\r\n";
+    return "-ERR OUTCOME_UNKNOWN stage=wal_append_repair reason=outcome_unknown unknown result\r\n";
   });
   const client = new ChunkClient({ port: server.port });
   try {
     await assert.rejects(client.execute("VERSION"), (error: unknown) => error instanceof ChunkVersionMismatchError && error.currentVersion === (1n << 64n) - 1n);
-    await assert.rejects(client.execute("SCHEMA"), (error: unknown) => error instanceof ChunkSchemaMismatchError && error.currentSchemaVersion === 9n);
-    await assert.rejects(client.execute("COMMIT"), (error: unknown) => error instanceof ChunkOutcomeUnknownError && error.retryClass === "unknown_outcome" && error.stage === "publish");
+    await assert.rejects(client.execute("SCHEMA"), (error: unknown) => error instanceof ChunkSchemaMismatchError &&
+      error.currentSchemaVersion === 9n && error.actual === 8n && error.table === "t");
+    await assert.rejects(client.execute("COMMIT"), (error: unknown) => error instanceof ChunkOutcomeUnknownError &&
+      error.retryClass === "unknown_outcome" && error.stage === "wal_append_repair");
   } finally { await client.close(); await server.close(); }
 });
 
@@ -186,6 +194,23 @@ const changePush = (dims = 2, transaction: ChunkReply = integer((1n << 64n) - 1n
   array(array(integer(-1n), integer(2n), ...(dims === 3 ? [integer(3n)] : []), nullReply, array(integer(7n), integer(8n), bulk("trailing row")), bulk("trailing entry"))),
   bulk("tag"), transaction, array(), map({ ignored: bulk("trailing event") }),
 );
+
+test("raw member WATCH transcript retains assignments, tags, messages and the rebalance boundary", () => {
+  const assignment = map({ epoch: bulk(EPOCH), revision: integer(1n), generation: bulk(`${EPOCH}-1`),
+    partitions: array(integer(0n), integer(1n)) });
+  const tag = bulk(Buffer.from([0, 255]));
+  const messages = array(array(bulk("jobs.ready"), bulk(Buffer.from([13, 10]))));
+  const change = push(bulk("change"), bulk(EPOCH), integer(2n), integer(123n), nullReply, integer(1n),
+    array(array(integer(0n), integer(0n), nullReply, array(integer(7n)))), tag, nullReply, array(), messages);
+  const staleAck: ChunkReply = { type: "error", code: "INVALID_ARGUMENT", message: "reason=slot_generation ACK generation does not match the watch" };
+  const rebalance = push(bulk("rebalance"), bulk(EPOCH), integer(1n));
+  const pong: ChunkReply = { type: "simple", value: "PONG" };
+  const frames = [assignment, change, staleAck, rebalance, pong];
+  const reader = new ReplyReader();
+  reader.push(Buffer.from(frames.map(encode).join(""), "latin1"));
+  for (const frame of frames) assert.deepEqual(reader.next(undefined, true), frame);
+  assert.equal(reader.next(), null);
+});
 
 test("WATCH CATALOG carries complete snapshots and resumes with a supplied position", { timeout: 5000 }, async () => {
   const otherEpoch = "a".repeat(32);
@@ -508,26 +533,29 @@ test("foundation: unknown types leave known columns on both sides typed", () => 
   assert.deepEqual(layout.schema.columns.map((column, i) => valueFromReply(column, values[i])), [7, Buffer.from("unknown"), "typed"]);
 });
 
-test("foundation: HELLO WITH reports pending options and quotes literal parameter text", { timeout: 5000 }, async () => {
+test("foundation: HELLO WITH reports a disabled default tag and quotes literal parameter text", { timeout: 5000 }, async () => {
   const line = "HELLO 3 WITH client_name = 'renderer $1', statement_timeout_ms = 500, default_tag = x'00ff'";
   const server = await startFakeServer(({ line: request, frames }) => {
     assert.equal(request, line); assert.deepEqual(frames, []);
-    return encode(addFields(parsed(FAKE_HELLO), { options: map({ client_name: bulk("renderer $1") }), not_applied: map({
-      statement_timeout_ms: map({ reason: bulk("implementation_pending") }), default_tag: map({ reason: bulk("implementation_pending") }),
+    return encode(addFields(parsed(FAKE_HELLO), { options: map({ client_name: bulk("renderer $1"), statement_timeout_ms: integer(500n) }), not_applied: map({
+      default_tag: map({ reason: bulk("feature_disabled") }),
     }) }));
   });
   const client = new ChunkClient({ port: server.port, helloOptions: { client_name: "renderer $1", statement_timeout_ms: 500, default_tag: Buffer.from([0, 255]) } });
   try {
     await client.connect();
     assert.equal(client.serverInfo()?.options?.client_name, "renderer $1");
-    assert.equal(client.serverInfo()?.notApplied?.default_tag.reason, "implementation_pending");
+    assert.equal(client.serverInfo()?.options?.statement_timeout_ms, 500);
+    assert.equal(client.serverInfo()?.options?.default_tag, undefined);
+    assert.equal(client.serverInfo()?.notApplied?.default_tag.reason, "feature_disabled");
   } finally { await client.close(); await server.close(); }
 });
 
 test("foundation: STATUS and slot filters retain exact masks, dropped-column IDs and future reasons", { timeout: 5000 }, async () => {
   const features = map({ enabled: array(bulk("feed"), bulk("future_feature")), compat: integer((1n << 64n) - 1n), ro_compat: integer(1n), incompat: integer(1n << 63n), future: array() });
   const slot = map({ table: bulk("t"), name: bulk("consumer"), epoch: bulk(EPOCH), acked: integer(4n), retained_bytes: integer(6n), lost: { type: "boolean", value: true },
-    filters: map({ area: array(integer(-2n), integer(-3n), integer(1n), integer(2n)), columns: array(bulk("renamed"), nullReply), column_ids: array(integer(7n), integer((1n << 64n) - 1n)), no_before: { type: "boolean", value: true }, chunks: { type: "boolean", value: false }, future: map({ nested: array() }) }), lost_reason: bulk("future_reason"), future: array() });
+    filters: map({ area: array(integer(-2n), integer(-3n), integer(1n), integer(2n)), columns: array(bulk("renamed"), nullReply), column_ids: array(integer(7n), integer((1n << 64n) - 1n)), no_before: { type: "boolean", value: true }, chunks: { type: "boolean", value: false },
+      channels: array(bulk("jobs.ready")), future: map({ nested: array() }) }), lost_reason: bulk("future_reason"), future: array() });
   const server = await startFakeServer(({ line }) => {
     if (line === "HELLO 3") return FAKE_HELLO;
     if (line === "SHOW STATUS") return encode(map({ directory: features, tables: array(addFields(parsed(encode(features)), { name: bulk("t") })), activation_pending: { type: "boolean", value: true }, future: array() }));
@@ -541,7 +569,8 @@ test("foundation: STATUS and slot filters retain exact masks, dropped-column IDs
     assert.equal(status.directory.compat, (1n << 64n) - 1n); assert.equal(status.directory.incompat, 1n << 63n);
     assert.deepEqual(status.directory.enabled, ["feed", "future_feature"]); assert.equal(status.tables[0].name, "t"); assert.equal(status.activationPending, true);
     const [result] = await pool.listSlots("t");
-    assert.deepEqual(result.filters, { area: [-2n, -3n, 1n, 2n], columns: ["renamed", null], columnIds: [7n, (1n << 64n) - 1n], noBefore: true, chunks: false });
+    assert.deepEqual(result.filters, { area: [-2n, -3n, 1n, 2n], columns: ["renamed", null], columnIds: [7n, (1n << 64n) - 1n],
+      channels: ["jobs.ready"], noBefore: true, chunks: false });
     assert.equal(result.lostReason, "future_reason");
     await pool.enableFeature("feed");
   } finally { await pool.close(); await server.close(); }
@@ -950,7 +979,7 @@ test("progress consumer review: delivered progress precedes the actual NO_TABLE 
   const server = await startFakeServer(({ line }, socket) => {
     if (line === "HELLO 3") return FAKE_HELLO;
     if (line === "DESCRIBE t") return describeReply("u8");
-    if (line === "WATCH t") { terminate = () => { socket.write("-ERR NO_TABLE table=t dropped\r\n"); }; return encode(positionReply(EPOCH, 1n)) + encode(progressPush(EPOCH, 2n)); }
+    if (line === "WATCH t") { terminate = () => { socket.write("-ERR NO_TABLE reason=watch_table_dropped watched table was dropped\r\n"); }; return encode(positionReply(EPOCH, 1n)) + encode(progressPush(EPOCH, 2n)); }
     if (line === "UNWATCH") return "+OK\r\n";
     throw new Error(line);
   });

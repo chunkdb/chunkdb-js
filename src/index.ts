@@ -64,6 +64,7 @@ export { ChunkBits, encodeParameter, formatColumnType, parseColumnType } from ".
 export { formatChunkUri, parseChunkUri, tableFromUriPath } from "./uri.js";
 export { scramVerifier } from "./scram.js";
 export type {
+  ChunkAddress,
   ChunkConnectionInfo,
   ChunkConnectionProgress,
   ChunkAxis,

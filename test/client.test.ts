@@ -274,7 +274,7 @@ test("users statements send verifiers and map their errors", async () => {
       );
     }
     if (request.line === "DROP USER admin") {
-      return "-ERR PERMISSION_DENIED MANAGES USERS\r\n";
+      return "-ERR PERMISSION_DENIED reason=permission_denied right=MANAGES%20USERS table= ask an administrator to grant this right\r\n";
     }
     if (request.line === "DROP USER ghost") {
       return "-ERR INVALID_ARGUMENT user ghost does not exist\r\n";
@@ -301,7 +301,9 @@ test("users statements send verifiers and map their errors", async () => {
     await assert.rejects(client.dropUser("admin"), (error: unknown) => {
       assert.ok(error instanceof ChunkPermissionError && error instanceof ChunkServerError);
       assert.equal(error.serverCode, "PERMISSION_DENIED");
-      assert.equal(error.serverMessage, "MANAGES USERS");
+      assert.equal(error.reason, "permission_denied");
+      assert.deepEqual(error.rights, ["MANAGES USERS"]);
+      assert.equal(error.rightsOn, undefined);
       return true;
     });
     await assert.rejects(client.dropUser("ghost"), (error: unknown) => !(error instanceof ChunkPermissionError) && error instanceof ChunkServerError);
