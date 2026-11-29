@@ -50,6 +50,7 @@ A chunk version identifies committed state and orders writes within the same tab
 | `watchCatalog({ after? }?)`, `watchReplication(table, { after? }?)` | dedicated [catalog and replication streams](CHANGE_FEED.md#watch-the-catalog) |
 | `applyReplication(wire)` | `"applied"` or `"skipped"` for a replication commit or progress frame |
 | `watchResumable(table, watchOptions?)` | `ChunkResumableWatch` async iterator with bounded reconnects |
+| `watchCatalogResumable({ after?, maxReconnectAttempts?, initialReconnectDelayMs?, maxReconnectDelayMs? }?)` | `ChunkResumableWatch` async iterator for the catalog |
 | `createSlot(table, name, slotOptions?)`, `dropSlot(table, name)`, `listSlots(table?, prefix?)` | slot administration / `ChunkSlot[]` |
 | `enableFeature(name)`, `showStatus()` | feature activation with ADMIN on `*` / [server status](PROTOCOL.md#explicit-features) with MONITOR or ADMIN on `*` |
 | `execute(statement, parameters?)` | `ChunkReply` |
@@ -67,7 +68,7 @@ A block value may be `expr(text)`, a value the server computes from the block; s
 Block and chunk writes accept `publish: { channel, payload }` to attach an application message to the commit. See [change feed](CHANGE_FEED.md).
 `watchOptions` accepts `slot`, `partitions`, `area`, `area3D`, `areas`, `areas3D`, `after`, `columns`, `noBefore`, `chunks`, `ackTimeoutMs` and `takeover`.
 `watchResumable` also accepts `maxReconnectAttempts`, `initialReconnectDelayMs` and `maxReconnectDelayMs`.
-Both watch iterators expose `start`, `replaceAreas(areas)` and `close()`.
+Both watch iterators expose `start` and `close()`. An ordinary table watch also supports `replaceAreas(areas)`.
 For a slot, `ChunkWatch.ack(revision)` takes a bigint and `ChunkResumableWatch.ack(position)` takes the event's epoch and revision.
 `slotOptions` accepts `area`, `area3D`, `columns`, `noBefore`, `chunks`, `ifNotExists` and `owner`.
 

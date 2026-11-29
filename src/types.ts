@@ -247,14 +247,16 @@ export interface ChunkWatchOptions extends ChunkWatchPositionOptions {
 /** The new inclusive chunk areas of an ordinary watch. Supply one field. */
 export type ChunkWatchAreas = Pick<ChunkWatchOptions, "area" | "area3D" | "areas" | "areas3D">;
 
-export interface ChunkResumableWatchOptions extends ChunkWatchOptions {
+export interface ChunkResumableWatchPositionOptions extends ChunkWatchPositionOptions {
   /** Reconnect attempts between delivered events, default 8. Zero disables reconnects. */
   maxReconnectAttempts?: number;
   /** Delay before the first reconnect, default 50 ms. */
   initialReconnectDelayMs?: number;
-  /** Maximum delay after doubling between attempts, default 2000 ms. */
+  /** Delay ceiling, default 2000 ms. A larger server retry hint ends the retry. */
   maxReconnectDelayMs?: number;
 }
+
+export interface ChunkResumableWatchOptions extends ChunkWatchOptions, ChunkResumableWatchPositionOptions {}
 
 /** Filters persisted when a durable slot is created. */
 export interface ChunkSlotOptions extends ChunkWatchAreas {

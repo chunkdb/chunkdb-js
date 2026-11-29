@@ -10,6 +10,7 @@ This client uses CQL protocol 3 with chunkdb 2.x; see the server's [compatibilit
 - Ordinary calls pipeline by default, with up to eight requests and 256 MiB of framed requests awaiting replies per connection. Set `pipelineDepth: 1` for sequential operation or use `pipelineBytes` to change the wire-size limit. Transactions and WATCH transitions remain sequential. ([chunkdb#151](https://github.com/chunkdb/chunkdb/issues/151))
 
 ### Added
+- `watchCatalogResumable` on clients and pools reattaches from the last delivered catalog or progress position and requests a fresh snapshot when a disconnect interrupts a rebuild. ([chunkdb#151](https://github.com/chunkdb/chunkdb/issues/151))
 - Watch the catalog with its snapshot completeness flag. Watch single-table replication with typed schema, row, chunk and tombstone events. Forward exact commit and progress frames with `applyReplication`, and create follower tables by primary epoch. ([chunkdb#151](https://github.com/chunkdb/chunkdb/issues/151))
 - Create slots with several areas or a partition count. Hold selected partitions in a watch, keep the same selection on reconnect and inspect per-partition acknowledgments in `listSlots`. ([chunkdb#151](https://github.com/chunkdb/chunkdb/issues/151))
 - Show migration unit outcomes and ordered steps, WAL archive status, frozen slot frontiers and table byte counters. Add typed table file limits and `DISK_FULL` byte diagnostics. ([chunkdb#151](https://github.com/chunkdb/chunkdb/issues/151))
@@ -38,6 +39,7 @@ This client uses CQL protocol 3 with chunkdb 2.x; see the server's [compatibilit
 - Generic `BACKUP TO` integration coverage checks summaries and copied data over plain TCP and TLS
 
 ### Fixed
+- Resumable watches honor `retry_after_ms` within their reconnect delay ceiling. A table watch keeps its saved cursor until a push confirms a new position, so a disconnect before a resync cannot skip the gap. ([chunkdb#151](https://github.com/chunkdb/chunkdb/issues/151))
 - Rate-limited slot ACKs surface through the watch iterator without ending the stream. Closing a failed slot watch with an unconfirmed ACK reports failure. ([chunkdb#353](https://github.com/chunkdb/chunkdb/issues/353))
 - Connection-closing replies prefer structured reasons and recognize exact legacy diagnostics. Unexecuted pipeline requests retain their own command when available and the triggering server error. Permission errors prefer the server's grant and table keys. ([chunkdb#353](https://github.com/chunkdb/chunkdb/issues/353))
 - Pooled schema changes drain other leases and invalidate caches before releasing queued work. Use `withClient(fn, { schemaChanges: true })` for schema changes in a leased callback. Pool execution refuses raw session statements, and both client and pool execution refuse `BACKUP STREAM`. ([chunkdb#353](https://github.com/chunkdb/chunkdb/issues/353))
