@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { setTimeout as wait } from "node:timers/promises";
 import { ChunkServerError, connect, connectPool, connectUri, type ChunkChangeEvent, type ChunkWatch } from "../src/index";
-import { startServer } from "./helpers";
+import { startServer } from "./server-harness";
 
 async function changed(watch: ChunkWatch): Promise<ChunkChangeEvent> {
   while (true) {

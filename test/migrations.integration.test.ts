@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { ChunkMigrationError, ChunkServerError, connectUri } from "../src/index";
-import { startServer } from "./helpers";
+import { startServer } from "./server-harness";
 
 for (const tls of [false, true]) {
   test(`migrations: ${tls ? "TLS" : "plain"} concurrent application, repeat and conflict`, { timeout: 15000 }, async () => {

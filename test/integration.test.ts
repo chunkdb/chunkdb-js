@@ -10,7 +10,7 @@ import {
   connectUri,
   type ChunkClient as Client,
 } from "../src/index";
-import { startServer } from "./helpers";
+import { startServer } from "./server-harness";
 
 function serverError(code: string, message?: RegExp) {
   return (error: unknown) =>

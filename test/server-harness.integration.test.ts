@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { connectUri } from "../src/index";
-import { chunkdbRepoRoot, resolveServerBinary, startServer } from "./helpers";
+import { chunkdbRepoRoot, resolveServerBinary, startServer } from "./server-harness";
 
 for (const tls of [false, true]) {
   test(`test server: explicit ${tls ? "TLS" : "plain"} binary works without a sibling source tree`, async () => {

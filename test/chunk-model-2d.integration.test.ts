@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { connectUri, emptyChunk } from "../src/index";
-import { startServer } from "./helpers";
+import { startServer } from "./server-harness";
 
 for (const tls of [false, true]) test(`checked 2D: ${tls ? "TLS" : "plain"} metadata, partial writes, raw copies and transactions`, async () => {
   const server = await startServer({ tls });

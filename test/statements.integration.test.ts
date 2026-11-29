@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { ChunkCheckFailedError, ChunkConditionFailedError, ChunkInvalidArgumentError, ChunkNoTableError, ChunkOutOfRangeError, connectPool, connectUri, expr, type ChunkChangeEvent, type ChunkWatch } from "../src/index";
-import { startServer } from "./helpers";
+import { startServer } from "./server-harness";
 
 async function changed(watch: ChunkWatch): Promise<ChunkChangeEvent> {
   while (true) {

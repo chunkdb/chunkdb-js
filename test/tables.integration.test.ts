@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { ChunkServerError, connectUri } from "../src/index";
-import { startServer } from "./helpers";
+import { startServer } from "./server-harness";
 
 function serverError(code: string, message?: RegExp) {
   return (error: unknown) =>

@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { ChunkBits, ChunkConnectionError, ChunkTlsError, connectUri } from "../src/index";
-import { startServer } from "./helpers";
+import { startServer } from "./server-harness";
 
 test("TLS: login, typed blocks and a chunk round trip", async () => {
   const server = await startServer({ tls: true });

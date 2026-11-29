@@ -70,3 +70,14 @@ A plain watch can exhaust its retained history between connections. The iterator
 Both watch iterators accept `replaceAreas({ area })`, `replaceAreas({ area3D })`, `replaceAreas({ areas })` or `replaceAreas({ areas3D })` on an ordinary watch when the server advertises `watch_area_replace`. Keep consuming while the replacement is pending so earlier pushes can drain. The promise returns the cut `{ epoch, revision }` between the old and new filters. Earlier pushes may still be in the iterator's queue. Read newly watched areas after the reply and apply pushes above the chunk versions you read. [WATCH AREA reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/FEED.md)
 
 If the connection drops before confirming a replacement, `watchResumable` reattaches with the previous confirmed areas. After confirmation it drains the queued old-filter pushes through the cut before reattaching with the new areas. If a connection loss prevents decoding an earlier push, the iterator returns `resync` at the cut so the application can rebuild state.
+
+## Fill an area and watch a change
+
+Use the same installation and `CHUNKDB_URI` as in [First write and read](../README.md#first-write-and-read). Save [the world example](../examples/world.ts) as `world.mts` and run `npx tsx world.mts`. It fills a 4 × 4 patch of blocks, reads the containing chunk with `getArea()` and uses `watch()` to observe one update.
+
+```output
+area chunks 1 block 3 3 { id: 1, light: 6 }
+change { id: 2, light: 9 }
+```
+
+On a second run, the server skips the recorded migration and the program prints the same output.

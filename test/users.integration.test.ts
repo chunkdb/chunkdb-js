@@ -11,7 +11,7 @@ import {
   connectUri,
   scramVerifier,
 } from "../src/index";
-import { startServer } from "./helpers";
+import { startServer } from "./server-harness";
 
 function authError(code: string, command: string) {
   return (error: unknown) => {

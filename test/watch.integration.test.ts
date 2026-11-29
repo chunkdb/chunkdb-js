@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { ChunkBits, ChunkServerError, connectPool, connectUri, type ChunkChangeEvent, type ChunkClient, type ChunkWatch, type ChunkWatchEvent } from "../src/index";
-import { startServer, type StartedServer } from "./helpers";
+import { startServer, type StartedServer } from "./server-harness";
 import { noTableAfterProgress, schemaAfterProgress } from "./watch-consumers";
 
 async function next(watch: ChunkWatch): Promise<ChunkWatchEvent> {

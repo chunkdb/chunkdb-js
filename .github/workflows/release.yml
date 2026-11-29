@@ -55,7 +55,7 @@ jobs:
 
       - name: Run tests
         env:
-          # test:server (via scripts/build-test-server.mjs) and test/helpers.ts
+          # test:server (via scripts/build-test-server.mjs) and test/server-harness.ts
           # both resolve the chunkdb tree from CHUNKDB_REPO_ROOT and build/run the
           # server under <root>/build-js-tests, so no separate pre-build is needed.
           CHUNKDB_REPO_ROOT: ${{ github.workspace }}/chunkdb

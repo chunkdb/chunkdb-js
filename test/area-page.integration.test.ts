@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { ChunkInvalidArgumentError, connectUri } from "../src/index";
-import { startServer } from "./helpers";
+import { startServer } from "./server-harness";
 
 for (const tls of [false, true]) for (const dims of [2, 3] as const) test(`configured area pages ${dims}D over ${tls ? "TLS" : "plain"}`, async () => {
   const server = await startServer({ tls, maxAreaChunks: 2, maxAreaResponseBytes: 256, txnMaxWrittenChunks: 1, txnMaxReadChunks: 2 });

@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { repoRoot, startServer, type StartedServer } from "./helpers";
+import { repoRoot, startServer, type StartedServer } from "./server-harness";
 
 const run = promisify(execFile);
 const root = repoRoot();
@@ -34,8 +34,8 @@ for (const page of pages) {
     try {
       server = await startServer({ backupDir });
       const boundary = "--chunkdb-doc-example-end--\n";
-      // Each README example is a complete program and runs on its own; the
-      // snippets of a guide run together in one program.
+      // The README quick start is a complete program. Guide snippets run
+      // together in one program.
       const groups = page === "README.md" ? blocks.map((block) => [block]) : [blocks];
       const programs = groups.map((group, number) => {
         const snippets = group.map((block) => `${block[1]}\nprocess.stdout.write(${JSON.stringify(boundary)});`).join("\n");

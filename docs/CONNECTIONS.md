@@ -32,8 +32,8 @@ Raw `BEGIN`, `COMMIT` and `ROLLBACK` also run alone. While a raw transaction is 
 If a raw transaction loses its connection before it sends `COMMIT` or `ROLLBACK`, call one of those commands to report the loss and release the client for new operations.
 If a raw transaction-ending statement returns an error that leaves the session state uncertain, the client closes the connection.
 
-`watch()` uses a dedicated connection. WATCH waits for earlier replies. Ordinary statements can resume after UNWATCH succeeds.
-Use `watch()` to consume pushes and `ChunkWatch.ack()` to acknowledge slot changes. A raw WATCH returns the start reply and keeps the connection in watch mode until UNWATCH.
+`watch()` uses a dedicated connection. Use it to consume pushes and call `ChunkWatch.ack()` to acknowledge slot changes.
+A raw WATCH waits for earlier replies on its connection. It returns the start reply and keeps that connection in watch mode until UNWATCH succeeds.
 
 ## Use a pool
 
