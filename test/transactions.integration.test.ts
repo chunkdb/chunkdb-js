@@ -140,12 +140,16 @@ test("transactions: a callback that throws rolls back", async () => {
 
 test("transactions: refused statements leave the transaction open", async () => {
   await withWorld(async (_, client, other) => {
+    await other.setBlock(0, 0, { n: 7 }, { table: "other" });
     await client.transaction(async (tx) => {
+      assert.deepEqual(await tx.getBlock(0, 0, { table: "other" }), { n: 7 });
       await tx.setBlock(0, 0, { n: 1 });
-      await assert.rejects(tx.getBlock(0, 0, { table: "other" }), (error: unknown) => {
+      assert.deepEqual(await tx.getBlock(0, 0, { table: "other" }), { n: 7 });
+      await assert.rejects(tx.setBlock(0, 0, { n: 3 }, { table: "other" }), (error: unknown) => {
         assert.ok(error instanceof ChunkServerError);
         assert.equal(error.serverCode, "INVALID_ARGUMENT");
-        assert.match(error.serverMessage, /a transaction covers one table/);
+        assert.equal(error.reason, "invalid_argument");
+        assert.equal(error.detail, "a transaction can write to at most one table; this transaction writes to 'world'");
         return true;
       });
       await assert.rejects(tx.setBlock(1, 0, { n: 70000 }), /u16/);
@@ -153,6 +157,7 @@ test("transactions: refused statements leave the transaction open", async () => 
     });
     assert.deepEqual(await other.getBlock(0, 0), { n: 1 });
     assert.deepEqual(await other.getBlock(1, 0), { n: 2 });
+    assert.deepEqual(await other.getBlock(0, 0, { table: "other" }), { n: 7 });
 
     // The server refuses other statements inside a transaction.
     assert.equal((await client.execute("BEGIN")).type, "simple");

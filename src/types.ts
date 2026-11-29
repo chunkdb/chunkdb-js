@@ -818,11 +818,11 @@ export interface ChunkTransactionOptions {
 }
 
 /**
- * The statements of one transaction (`transaction()`). Reads see one snapshot
- * of the table and the transaction's own writes; writes apply together at
- * `COMMIT`, so they resolve nothing. A transaction covers one table, the one
- * its first call names. `ifVersion` is not taken: `COMMIT` checks every
- * chunk the transaction read or wrote.
+ * The statements of one transaction (`transaction()`). Reads use one snapshot
+ * of the tables the session can read and include the transaction's staged writes.
+ * The first staged write selects the write table. Writes resolve with no value
+ * and apply together at `COMMIT`, which checks block and whole-chunk dependencies
+ * across participating tables when there are writes. Write options exclude `ifVersion`.
  */
 export interface ChunkTransaction {
   getAreaPage(area: ChunkArea2D, options?: ChunkAreaPageOptions): Promise<ChunkAreaPage>;
