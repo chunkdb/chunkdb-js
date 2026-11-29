@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import type { Socket } from "node:net";
 import test from "node:test";
-import { ChunkClient, ChunkConnectionError, ChunkPool, ChunkRateLimitedError, ChunkSlotBusyError, ChunkSlotLostError, type ChunkResumableWatch, type ChunkWatchEvent } from "../src/index";
-import { describeReply, FAKE_HELLO, startFakeServer } from "./fake-server";
+import timers from "node:timers/promises";
+import { ChunkClient, ChunkConnectionError, ChunkPool, ChunkProtocolError, ChunkRateLimitedError, ChunkSlotBusyError, ChunkSlotLostError, type ChunkResumableWatch, type ChunkWatchEvent } from "../src/index";
+import { describeReply, FAKE_HELLO, scramResponder, startFakeServer } from "./fake-server";
 
 const epoch = "a".repeat(32), nextEpoch = "b".repeat(32);
 const fast = { initialReconnectDelayMs: 1, maxReconnectDelayMs: 2 };
@@ -16,8 +17,9 @@ const progress = (revision: number, id = epoch) => `>3\r\n${bulk("progress")}${b
 const resync = (revision: number, id = epoch) => `>5\r\n${bulk("resync")}${bulk(id)}:${revision}\r\n_\r\n_\r\n`;
 const catalog = (revision: number, id: string, whole: boolean, events: string[] = []) =>
   `>8\r\n${bulk("catalog")}${bulk(id)}:${revision}\r\n:1\r\n_\r\n*${events.length}\r\n${events.join("")}_\r\n#${whole ? "t" : "f"}\r\n`;
-const dropTable = `%5\r\n${bulk("kind")}${bulk("table")}${bulk("action")}${bulk("drop")}${bulk("name")}${bulk("t")}` +
-  `${bulk("table")}_\r\n${bulk("data")}_\r\n`;
+const catalogUser = `%5\r\n${bulk("kind")}${bulk("user")}${bulk("action")}${bulk("create")}${bulk("name")}${bulk("observer")}` +
+  `${bulk("table")}_\r\n${bulk("data")}%6\r\n${bulk("name")}${bulk("observer")}${bulk("manages_users")}#t\r\n` +
+  `${bulk("requires_channel_binding")}#f\r\n${bulk("verifiers")}:1\r\n${bulk("grants")}%0\r\n${bulk("server_rights")}*1\r\n${bulk("MONITOR")}`;
 const change = (revision: number, id = epoch, version = 1) =>
   `>10\r\n${bulk("change")}${bulk(id)}:${revision}\r\n:1\r\n_\r\n:${version}\r\n*1\r\n*4\r\n:0\r\n:0\r\n_\r\n*2\r\n:3\r\n:7\r\n_\r\n_\r\n*0\r\n`;
 const chunks = (revision: number, ...versions: number[]) =>
@@ -63,72 +65,53 @@ test("plain reconnect uses delivered progress and then the resync epoch", { time
   } finally { await watch.close(); await client.close(); await server.close(); }
 });
 
-test("a table start reply cannot replace the saved cursor before resync", { timeout: 5000 }, async () => {
+for (const translated of [false, true]) test(`table reconnect keeps the saved cursor ${translated ? "after a parent epoch translation" : "before a resync push"}`, { timeout: 5000 }, async () => {
   const resume = `WATCH t AFTER ${epoch} 1`;
+  const resyncEpoch = translated ? "c".repeat(32) : nextEpoch;
   let attempts = 0;
   const server = await startFakeServer(({ line }, socket) => {
     if (line === "HELLO 3") return FAKE_HELLO;
     if (line === "DESCRIBE t") return describeReply("u8");
     if (line === "UNWATCH") return "+OK\r\n";
     assert.equal(line, resume);
-    const start = replyPosition(9, nextEpoch);
-    if (++attempts === 1) { socket.end(start); return null; }
-    return start + resync(9, nextEpoch);
+    if (++attempts === 1) {
+      socket.end(replyPosition(1, translated ? nextEpoch : epoch));
+      return null;
+    }
+    return replyPosition(1) + resync(9, resyncEpoch);
   });
   const client = new ChunkClient({ port: server.port });
   const watch = await client.watchResumable("t", { ...fast, after: position(1) });
   try {
-    assert.deepEqual(watch.start, position(9, nextEpoch));
-    assert.deepEqual(await next(watch), { kind: "resync", position: position(9, nextEpoch), parentEpoch: null, forkRevision: null });
+    assert.deepEqual(watch.start, position(1, translated ? nextEpoch : epoch));
+    assert.deepEqual(await next(watch), { kind: "resync", position: position(9, resyncEpoch), parentEpoch: null, forkRevision: null });
     assert.equal(attempts, 2);
   } finally { await watch.close(); await client.close(); await server.close(); }
 });
 
-test("catalog reconnect tracks snapshots, catalog changes and progress and surfaces resync", { timeout: 5000 }, async () => {
-  const streams: Socket[] = [];
+for (const after of [undefined, position(1)]) test(`catalog reconnect requests a snapshot interrupted ${after ? "after server resync" : "on first attach"}`, { timeout: 5000 }, async () => {
+  let first!: Socket;
+  let attempts = 0;
   const server = await startFakeServer(({ line }, socket) => {
     if (line === "HELLO 3") return FAKE_HELLO;
     if (line === "UNWATCH") return "+OK\r\n";
-    const attempt = streams.push(socket);
-    if (attempt === 1) {
-      assert.equal(line, "WATCH CATALOG");
-      socket.end(replyPosition(1));
-      return null;
+    if (++attempts === 1) {
+      first = socket;
+      assert.equal(line, after === undefined ? "WATCH CATALOG" : `WATCH CATALOG AFTER ${epoch} 1`);
+      return replyPosition(8, nextEpoch) + (after === undefined ? "" : resync(8, nextEpoch));
     }
-    if (attempt === 2) {
-      assert.equal(line, "WATCH CATALOG");
-      return replyPosition(2) + catalog(2, epoch, false);
-    }
-    if (attempt === 3) {
-      assert.equal(line, `WATCH CATALOG AFTER ${epoch} 2`);
-      return replyPosition(2) + catalog(3, epoch, false, [dropTable]);
-    }
-    if (attempt === 4) {
-      assert.equal(line, `WATCH CATALOG AFTER ${epoch} 3`);
-      return replyPosition(3) + progress(5);
-    }
-    if (attempt === 5) {
-      assert.equal(line, `WATCH CATALOG AFTER ${epoch} 5`);
-      return replyPosition(8, nextEpoch) + resync(8, nextEpoch);
-    }
-    assert.equal(attempt, 6);
+    assert.equal(attempts, 2);
     assert.equal(line, "WATCH CATALOG");
     return replyPosition(9, nextEpoch) + catalog(9, nextEpoch, true);
   });
   const pool = new ChunkPool({ port: server.port, maxConnections: 1 });
-  const watch = await pool.watchCatalogResumable(fast);
+  const watch = await pool.watchCatalogResumable({ ...fast, after });
   try {
-    assert.deepEqual(watch.start, position(1));
-    assert.deepEqual(await next(watch), { kind: "catalog", position: position(2), commitTimeMs: 1n, user: null, events: [], txn: null, whole: false });
-    streams[1].end();
-    const drop = await next(watch);
-    assert.equal(drop.kind, "catalog");
-    assert.deepEqual(drop.events, [{ kind: "table", action: "drop", name: "t", table: null, data: null }]);
-    streams[2].end();
-    assert.deepEqual(await next(watch), { kind: "progress", position: position(5) });
-    streams[3].end("-ERR INTERNAL reason=internal the catalog feed failed; watch the catalog again\r\n");
-    assert.deepEqual(await next(watch), { kind: "resync", position: position(8, nextEpoch), parentEpoch: null, forkRevision: null });
-    streams[4].end();
+    assert.deepEqual(watch.start, position(8, nextEpoch));
+    if (after !== undefined) {
+      assert.deepEqual(await next(watch), { kind: "resync", position: position(8, nextEpoch), parentEpoch: null, forkRevision: null });
+    }
+    first.end();
     for await (const snapshot of watch) {
       assert.equal(snapshot.kind, "catalog");
       assert.deepEqual(snapshot.position, position(9, nextEpoch));
@@ -137,40 +120,101 @@ test("catalog reconnect tracks snapshots, catalog changes and progress and surfa
     }
     assert.deepEqual(await watch.next(), { done: true, value: undefined });
     assert.equal(server.requests.at(-1)?.line, "UNWATCH");
-    assert.equal(server.connections, 6);
+    assert.equal(server.connections, 2);
   } finally { await watch.close(); await pool.close(); await server.close(); }
 });
 
-for (const retryAfterMs of [50, 1000]) test(`reconnect handles a ${retryAfterMs} ms retry hint with a 100 ms ceiling`, { timeout: 5000 }, async () => {
+test("catalog reconnect rebuilds a restricted view after MANAGES USERS is granted", { timeout: 5000 }, async () => {
+  let first!: Socket;
+  let managesUsers = false;
+  const password = "catalog credentials";
+  const login = scramResponder("observer", password);
+  const server = await startFakeServer((request, socket) => {
+    const loginReply = login(request);
+    if (loginReply !== null) return loginReply;
+    const { line } = request;
+    if (line === "UNWATCH") return "+OK\r\n";
+    if (line === `WATCH CATALOG AFTER ${epoch} 5`) return replyPosition(5) + progress(6);
+    assert.equal(line, "WATCH CATALOG");
+    if (managesUsers) return replyPosition(5) + catalog(5, epoch, false, [catalogUser]);
+    first = socket;
+    return replyPosition(2) + catalog(2, epoch, true);
+  });
+  const client = new ChunkClient({ port: server.port, user: "observer", password });
+  const watch = await client.watchCatalogResumable(fast);
+  try {
+    assert.deepEqual(await next(watch), { kind: "catalog", position: position(2), commitTimeMs: 1n, user: null, events: [], txn: null, whole: true });
+    managesUsers = true;
+    // The old watch retains its restricted view and advances past the grant.
+    first.write(progress(5));
+    assert.deepEqual(await next(watch), { kind: "progress", position: position(5) });
+    first.end("-ERR INTERNAL reason=internal the catalog feed failed; watch the catalog again\r\n");
+    assert.deepEqual(await next(watch), { kind: "resync", position: position(5), parentEpoch: null, forkRevision: null });
+    const snapshot = await next(watch);
+    assert.equal(snapshot.kind, "catalog");
+    assert.equal(snapshot.whole, false);
+    assert.deepEqual(snapshot.events.map(({ kind, action, name, data }) => [kind, action, name, data?.type]), [["user", "create", "observer", "map"]]);
+    assert.deepEqual(server.requests.filter(({ line }) => line.startsWith("WATCH ")).map(({ line }) => line), ["WATCH CATALOG", "WATCH CATALOG"]);
+  } finally { await watch.close(); await client.close(); await server.close(); }
+});
+
+for (const retryAfterMs of [50, 1000]) test(`reconnect handles a ${retryAfterMs} ms retry hint with a 100 ms ceiling`, { timeout: 5000 }, async (t) => {
   let initial!: Socket;
   let attempts = 0;
-  let refusedAt = 0, retriedAt = 0;
   const server = await startFakeServer(({ line }, socket) => {
     if (line === "HELLO 3") return FAKE_HELLO;
     if (line === "UNWATCH") return "+OK\r\n";
-    assert.equal(line, `WATCH CATALOG AFTER ${epoch} 1`);
-    if (++attempts === 1) { initial = socket; return replyPosition(1); }
+    if (++attempts === 1) {
+      assert.equal(line, `WATCH CATALOG AFTER ${epoch} 1`);
+      initial = socket;
+      return replyPosition(1);
+    }
+    assert.equal(line, "WATCH CATALOG");
     if (attempts === 2) {
-      refusedAt = performance.now();
       return `-ERR RATE_LIMITED reason=statements_per_sec retry_after_ms=${retryAfterMs} the user's statement limit is reached\r\n`;
     }
-    retriedAt = performance.now();
-    return replyPosition(1) + progress(2);
+    return replyPosition(2) + catalog(2, epoch, true);
   });
   const client = new ChunkClient({ port: server.port });
   const watch = await client.watchCatalogResumable({ after: position(1), initialReconnectDelayMs: 1, maxReconnectDelayMs: 100 });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const scheduleTimeout = timers.setTimeout;
+  const registered = [deferred(), deferred()];
+  let registrations = 0;
+  let retryEligible = false;
+  const timer = t.mock.method(timers, "setTimeout", (...args: Parameters<typeof scheduleTimeout>) => {
+    const wait = scheduleTimeout(...args);
+    if (registrations === 1) void wait.then(() => { retryEligible = true; }, () => {});
+    registered[registrations++]?.resolve();
+    return wait;
+  });
   try {
     initial.end();
+    const reading = watch.next();
+    void reading.catch(() => {});
+    await registered[0].promise;
+    t.mock.timers.tick(1);
     if (retryAfterMs > 100) {
-      await assert.rejects(watch.next(), (error: unknown) => error instanceof ChunkRateLimitedError && error.retryAfterMs === BigInt(retryAfterMs));
+      await assert.rejects(reading, (error: unknown) => error instanceof ChunkRateLimitedError && error.retryAfterMs === BigInt(retryAfterMs));
       assert.equal(attempts, 2);
+      assert.equal(timer.mock.callCount(), 1);
     } else {
-      assert.deepEqual(await next(watch), { kind: "progress", position: position(2) });
-      // Allow for the timer's millisecond granularity.
-      assert.ok(retriedAt - refusedAt >= retryAfterMs - 2);
+      await registered[1].promise;
+      assert.equal(timer.mock.calls[1].arguments[0], retryAfterMs);
+      t.mock.timers.tick(retryAfterMs - 1);
+      await Promise.resolve();
+      assert.equal(retryEligible, false);
+      assert.equal(attempts, 2);
+      t.mock.timers.tick(1);
+      assert.deepEqual(await reading, { done: false, value: { kind: "resync", position: position(2), parentEpoch: null, forkRevision: null } });
+      assert.equal(retryEligible, true);
       assert.equal(attempts, 3);
     }
-  } finally { await watch.close(); await client.close(); await server.close(); }
+  } finally {
+    t.mock.reset();
+    t.mock.timers.reset();
+    await watch.close(); await client.close(); await server.close();
+  }
 });
 
 test("a reconnect keeps the plain column projection through a rename", { timeout: 5000 }, async () => {
@@ -235,6 +279,38 @@ test("slot reattaches at the server cut, redrives an applied ACK and replays an 
     sockets[1].end();
     assert.deepEqual((await next(watch)).position, position(3));
     assert.equal(server.requests.filter(({ line }) => line === "ACK 2").length, 2);
+  } finally { await watch.close(); await client.close(); await server.close(); }
+});
+
+test("slot reconnect refuses a same-named slot on a replacement table", { timeout: 5000 }, async () => {
+  let first!: Socket;
+  let attempts = 0;
+  const replacementClosed = deferred();
+  const server = await startFakeServer(({ line }, socket) => {
+    if (line === "HELLO 3") return FAKE_HELLO;
+    if (line === "DESCRIBE t") {
+      return describeReply("u8").replace("%6\r\n", "%7\r\n") + bulk("epoch") + bulk(attempts === 0 ? epoch : nextEpoch);
+    }
+    if (line === "UNWATCH") return "+OK\r\n";
+    assert.equal(line, "WATCH t SLOT 's'");
+    if (++attempts === 1) { first = socket; return replyPosition(1) + change(2); }
+    assert.equal(attempts, 2);
+    socket.once("close", replacementClosed.resolve);
+    return replyPosition(1, nextEpoch) + change(2, nextEpoch);
+  });
+  const client = new ChunkClient({ port: server.port });
+  const watch = await client.watchResumable("t", { ...fast, slot: "s" });
+  try {
+    assert.deepEqual((await next(watch)).position, position(2));
+    first.end("-ERR INTERNAL reason=internal watched table was renamed; watch it again\r\n");
+    for (let read = 0; read < 2; read++) {
+      await assert.rejects(watch.next(), (error: unknown) => error instanceof ChunkProtocolError &&
+        error.command === "WATCH" && error.message.includes(`from ${epoch} to ${nextEpoch}`));
+    }
+    await replacementClosed.promise;
+    await assert.rejects(watch.ack(position(1, nextEpoch)), { command: "ACK" });
+    assert.equal(attempts, 2);
+    assert.equal(server.requests.some(({ line }) => line.startsWith("ACK ")), false);
   } finally { await watch.close(); await client.close(); await server.close(); }
 });
 
@@ -337,6 +413,31 @@ test("WATCH AREA drains old pushes and retains only confirmed filters across rec
     await assert.rejects(watch.replaceAreas(oldArea), /INVALID_ARGUMENT/);
     first.end();
     assert.deepEqual((await next(watch)).position, position(73));
+  } finally { await watch.close(); await client.close(); await server.close(); }
+});
+
+test("disconnect just after a WATCH AREA reply reports missing old-area pushes", { timeout: 5000 }, async () => {
+  const server = await startFakeServer(({ line }, socket) => {
+    if (line === "HELLO 3") return areaHello;
+    if (line === "DESCRIBE t") return describeReply("u8");
+    if (line === `WATCH t ${oldFilter} CHUNKS`) return replyPosition(18) + progress(19);
+    if (line === `WATCH ${newFilter}`) {
+      // The server dropped the buffered old-area CHUNKS push at 20 and
+      // disconnects after the reply, before its resync reaches the client.
+      socket.end(replyPosition(20));
+      return null;
+    }
+    if (line === `WATCH t ${newFilter} CHUNKS AFTER ${epoch} 20`) return replyPosition(20) + progress(21);
+    if (line === "UNWATCH") return "+OK\r\n";
+    throw new Error(line);
+  });
+  const client = new ChunkClient({ port: server.port });
+  const watch = await client.watchResumable("t", { ...fast, ...oldArea, chunks: true });
+  try {
+    assert.deepEqual(await next(watch), { kind: "progress", position: position(19) });
+    assert.deepEqual(await watch.replaceAreas(newArea), position(20));
+    assert.deepEqual(await next(watch), { kind: "resync", position: position(20) });
+    assert.deepEqual(await next(watch), { kind: "progress", position: position(21) });
   } finally { await watch.close(); await client.close(); await server.close(); }
 });
 

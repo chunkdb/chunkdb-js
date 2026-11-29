@@ -63,6 +63,8 @@ After a crash, skip changes you already applied using your stored position.
 
 `watchResumable(table, { slot })` inherits the slot's filters and uses its server position on every reattach. An explicit `after` or `takeover` applies to the first attach only. `ack(position)` marks the position as applied for that iterator and sends an ACK. If the server replays through that position before the ACK is saved, the iterator skips the covered mutations and resends the requested ACK once the replay makes it eligible. For a merged CHUNKS push it keeps the chunk versions above the applied position. Changes the application has yet to acknowledge can replay. Use the position saved with your output when starting a new iterator after a process restart.
 
+If reattachment finds a different table epoch, `next()` rejects with `ChunkProtocolError` before changes or ACKs can reach the replacement stream. Identify the intended table and slot, rebuild your state as needed, and open a new watch.
+
 ## Filters and deadlines
 
 Pass `area`, `columns`, `noBefore` and `chunks` when creating a slot to persist its filters. Choose one of `area`, `area3D`, `areas` or `areas3D` for inclusive chunk bounds.

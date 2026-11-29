@@ -1,4 +1,4 @@
-import { setTimeout as delay } from "node:timers/promises";
+import timers from "node:timers/promises";
 import type { ChunkClient } from "./client.js";
 import { ChunkConnectionError, ChunkInternalError, ChunkInvalidArgumentError, ChunkRateLimitedError, ChunkServerError, ChunkSlotBusyError, ChunkStatementTimeoutError, ChunkTimeoutError, ChunkTlsError } from "./errors.js";
 import type { ChunkPosition, ChunkResumableWatchOptions, ChunkResumableWatchPositionOptions, ChunkWatchAreas, ChunkWatchEvent, ChunkWatchOptions } from "./types.js";
@@ -34,6 +34,10 @@ function connectionLost(error: unknown): boolean {
 
 function done(): IteratorResult<ChunkWatchEvent> { return { done: true, value: undefined }; }
 
+function covers(position: ChunkPosition | undefined, cut: ChunkPosition): boolean {
+  return position !== undefined && position.epoch.toLowerCase() === cut.epoch && position.revision >= cut.revision;
+}
+
 /** A dedicated watch that reconnects as the application reads it. */
 export class ChunkResumableWatch implements AsyncIterableIterator<ChunkWatchEvent> {
   readonly start: ChunkPosition;
@@ -46,6 +50,7 @@ export class ChunkResumableWatch implements AsyncIterableIterator<ChunkWatchEven
   private areas: ChunkWatchAreas;
   private pendingCut: ChunkPosition | null = null;
   private projection: ReturnType<ChunkWatch[typeof kWatchProjection]>;
+  private readonly slotEpoch?: string;
   private applied: ChunkPosition | null = null;
   private sentAck: bigint;
 
@@ -63,6 +68,7 @@ export class ChunkResumableWatch implements AsyncIterableIterator<ChunkWatchEven
     this.position = options.after ?? (mode === "table" ? { ...initial.start } : undefined);
     this.current = initial;
     this.areas = copyWatchAreas(options);
+    this.slotEpoch = options.slot === undefined ? undefined : initial.start.epoch;
     this.sentAck = initial.start.revision;
   }
 
@@ -109,13 +115,8 @@ export class ChunkResumableWatch implements AsyncIterableIterator<ChunkWatchEven
     if (watch === null || this.stop.signal.aborted) return Promise.reject(this.unavailable("WATCH AREA"));
     const captured = copyWatchAreas(areas);
     return watch[kWatchArea](captured, (position) => {
-      const cut = { ...position };
       this.areas = captured;
-      this.pendingCut = cut;
-      return () => {
-        this.position = cut;
-        if (this.pendingCut === cut) this.pendingCut = null;
-      };
+      this.pendingCut = { ...position };
     });
   }
 
@@ -148,29 +149,34 @@ export class ChunkResumableWatch implements AsyncIterableIterator<ChunkWatchEven
     let attempts = 0, wait = this.policy.initialMs;
     let loss: unknown;
     while (!signal.aborted) {
-      const cut = this.pendingCut;
       try {
         if (this.current === null) {
           if (attempts === this.policy.attempts) break;
           const retryAfter = loss instanceof ChunkServerError ? loss.retryAfterMs ?? 0n : 0n;
           if (retryAfter > BigInt(this.policy.maxMs)) break;
-          await delay(Math.max(wait, Number(retryAfter)), undefined, { signal });
+          await timers.setTimeout(Math.max(wait, Number(retryAfter)), undefined, { signal });
           attempts += 1;
           wait = Math.min(wait * 2, this.policy.maxMs);
-          const options = this.options.slot === undefined
-            ? { ...this.options, ...this.areas, after: cut ?? this.position }
+          const cut = this.pendingCut;
+          const areaGap = cut !== null && !covers(this.position, cut) ? cut : null;
+          const options = this.mode === "catalog" ? {} : this.options.slot === undefined
+            ? { ...this.options, ...this.areas, after: areaGap ?? this.position }
             : { slot: this.options.slot, partitions: this.options.partitions, ackTimeoutMs: this.options.ackTimeoutMs };
-          const watch = await ChunkWatch.open(this.createClient, this.table, options, { signal, projection: this.projection }, this.mode);
+          const watch = await ChunkWatch.open(this.createClient, this.table, options,
+            { signal, projection: this.projection, slotEpoch: this.slotEpoch }, this.mode);
           if (signal.aborted) { await watch.close(); return done(); }
           this.current = watch;
           this.sentAck = watch.start.revision;
-          if (cut !== null) {
-            // A confirmed replacement can outlive unread old-area pushes.
-            // The new filter cannot replay those pushes, so request a rebuild.
-            const gap = this.position === undefined || this.position.epoch.toLowerCase() !== cut.epoch || this.position.revision < cut.revision;
-            this.position = cut;
-            this.pendingCut = null;
-            if (gap) return { done: false, value: { kind: "resync", position: { ...cut } } };
+          this.pendingCut = null;
+          if (this.mode === "catalog" && this.position !== undefined) {
+            // A catalog cursor carries no proof that this login sees the same view.
+            this.position = undefined;
+            return { done: false, value: { kind: "resync", position: { ...watch.start }, parentEpoch: null, forkRevision: null } };
+          }
+          if (areaGap !== null) {
+            // The new filter cannot replay the missing old-area prefix.
+            this.position = areaGap;
+            return { done: false, value: { kind: "resync", position: { ...areaGap } } };
           }
         }
         const watch = this.current;
@@ -189,6 +195,10 @@ export class ChunkResumableWatch implements AsyncIterableIterator<ChunkWatchEven
         } else if (event.kind === "catalog" || event.kind === "change" || event.kind === "chunks" || event.kind === "resync" ||
             event.kind === "progress" && this.position !== undefined) {
           this.position = { ...event.position };
+          const cut = this.pendingCut;
+          if (cut !== null && (covers(this.position, cut) || event.kind === "resync" && event.position.epoch !== cut.epoch)) {
+            this.pendingCut = null;
+          }
         }
         return result;
       } catch (error) {

@@ -95,7 +95,7 @@ A plain watch can exhaust its retained history between connections. The iterator
 
 Both watch iterators accept `replaceAreas({ area })`, `replaceAreas({ area3D })`, `replaceAreas({ areas })` or `replaceAreas({ areas3D })` on an ordinary watch when the server advertises `watch_area_replace`. Keep consuming while the replacement is pending so earlier pushes can drain. The promise returns the cut `{ epoch, revision }` between the old and new filters. Earlier pushes may still be in the iterator's queue. Read newly watched areas after the reply and apply pushes above the chunk versions you read. [WATCH AREA reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/FEED.md)
 
-If the connection drops before confirming a replacement, `watchResumable` reattaches with the previous confirmed areas. After confirmation it drains the queued old-filter pushes through the cut before reattaching with the new areas. If a connection loss prevents decoding an earlier push, the iterator returns `resync` at the cut so the application can rebuild state.
+If the connection drops before confirming a replacement, `watchResumable` reattaches with the previous confirmed areas. After confirmation it drains the queued old-filter pushes and reattaches with the new areas. The cut reply can arrive before a server `resync`. If the connection drops before delivered pushes establish progress through the cut, the iterator emits `resync` at the cut so the application can rebuild state.
 
 ## Watch the catalog
 
@@ -103,9 +103,9 @@ If the connection drops before confirming a replacement, `watchResumable` reatta
 
 A `catalog` event contains table, user and slot entries, each with an action, name and the server's RESP3 `data` map (null for drops). A table rename or drop can include changes to the user records whose grants move or disappear. `whole: true` marks a snapshot that includes every table identity. Older servers can omit `whole`.
 
-The iterator reattaches with `AFTER` at the last delivered catalog or progress position. Handle `resync` by rebuilding from the following snapshot. If the connection drops before that snapshot or the initial snapshot arrives, the iterator requests a fresh snapshot. A snapshot can have `whole: false` when the server could not read every table identity. With the directory feature `catalog_revision`, the exact current position can resume across a server restart.
+On reconnect the iterator requests a fresh snapshot. A catalog position carries no information about which records the previous login could see. If the application already has a catalog view, the iterator emits `resync` before the new snapshot. Replace the old view with the snapshot, including when its `whole` flag is false because the server could not read every table identity.
 
-Use `client.watchCatalog(...)` or `pool.watchCatalog(...)` to handle reconnection yourself. Pass the last applied catalog or progress position, or omit `after` when you still need a snapshot.
+An explicit `after` applies to the first attachment. Supply it only when you can verify that the saved view and the current watch use the same login identity and MANAGES USERS setting. When that visibility is uncertain, omit `after` and rebuild from a snapshot. The same rule applies when reopening `client.watchCatalog(...)` or `pool.watchCatalog(...)` yourself. With the directory feature `catalog_revision`, the exact current position can resume across a server restart if the view is still valid.
 
 ## Watch replication
 
