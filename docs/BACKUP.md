@@ -31,6 +31,23 @@ Concurrent backups return `BUSY`.
 
 After a lost reply, check the destination before deciding whether the copy succeeded.
 
+## Check a table
+
+`checkTable(table, selector?)` checks the images and WAL files of a serving table. It requires ADMIN on the table or MONITOR. Omit the selector to check every chunk with files, or pass a chunk tuple, box or radius in chunk coordinates.
+
+```ts
+const { chunks, damaged } = await client.checkTable("world_js", { chunk: [0, 0] });
+console.log(chunks, damaged);
+```
+
+Each damaged entry includes exact bigint `chunk` coordinates, the file, diagnostic `code` and `detail`. Use `backup("world_snapshot", { skipDamaged: true })` to make a copy with the damaged chunks omitted. The backup reports those chunks in `skipped` with their table names. Restoring that backup leaves those chunks absent.
+
+## Monitor WAL archiving
+
+When the server runs with `--archive-dir` or `--archive-command`, `showStatus()` includes `archive` with its mode (`"dir"` or `"command"`), `lastSealMs`, the latest pass's `error` (null after a successful pass), `stagedBytes` awaiting shipment and the last seal revision for each listed table. Timestamps, byte counts and revisions are bigint.
+
+The server controls the seal interval with `--archive-interval-ms` and pruning with `--archive-retention-ms`.
+
 ## Restore
 
 `restoreTable(table, backup, { as? })` creates a new table from a completed copy and returns its `table`, `epoch`, `parentEpoch`, `forkRevision`, `files` and `bytes`.

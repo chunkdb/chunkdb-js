@@ -188,9 +188,9 @@ for await (const { cx, cy } of client.scanAllChunks()) console.log(cx, cy);
 0 0
 ```
 
-`scanChunks({ after, limit })` returns `{ chunks, more }`.
+`scanChunks({ area, after, limit })` returns `{ chunks, more }`. The optional `area` takes a box or radius in chunk coordinates. Keep passing the same area on subsequent pages. The `after` coordinate may be outside it.
 Pass the last returned coordinate as `after` for the next page.
-`scanChunksWithOptions({ after, limit, since, withData, columns, epoch, where })` includes retained versions and optional decoded forms.
+`scanChunksWithOptions({ area, after, limit, since, withData, columns, epoch, where })` includes retained versions and optional decoded forms.
 `where: { text, args }` keeps only matching blocks; a page can hold fewer chunks than `limit`, or none, so continue from the page's `after` while `more` is true.
 With `since`, `where` needs `withData`, and a changed chunk without a matching block is reported as deleted.
 `scanChunks3D` provides the same options with three-axis coordinates; `scanAllChunks3D` iterates populated coordinates.

@@ -26,7 +26,7 @@ A chunk version identifies committed state and orders writes within the same tab
 | `getAreaPage3D(area, pageOptions?)`, `getAreaRawPage3D(area, pageOptions?)` | The same page with a three-axis cursor |
 | `aggregate(selector, functions, { table?, where? }?)` | results keyed by function name; see [aggregates](AGGREGATES.md) |
 | `aggregateByChunk(selector, functions, { table?, where? }?)` | `ChunkAggregateRow[]`: `{ cx, cy, cz?, values }` per chunk |
-| `scanChunks({ table?, after?, limit? }?)` | `ChunkScanPage`: `{ chunks, more }` |
+| `scanChunks({ table?, area?, after?, limit? }?)` | `ChunkScanPage`: `{ chunks, more }` |
 | `scanAllChunks({ table?, limit? }?)` | async generator of `{ cx, cy }` |
 | `scanChunksWithOptions(scanOptions?)` | retained versions, optional data and snapshot frontier |
 | `scanChunks3D(scanOptions?)`, `scanAllChunks3D(scanOptions?)` | three-axis page / populated-coordinate iterator |
@@ -35,7 +35,7 @@ A chunk version identifies committed state and orders writes within the same tab
 | `listTables()`, `describe(table?)` | visible names / `ChunkTableSchema` |
 | `rowMapper(table, description)` | `ChunkRowMapper`, checked against `DESCRIBE` |
 | `swapTables(first, second)`, `recoverTable(name)` | exchange two table names / serve a fenced table again |
-| `tableStats(name)` | `{ epoch, revision, dims, tombstones, retainedDeletionFloor, chunks, loadedChunks, files, diskBytes, slots, watches }` |
+| `tableStats(name)`, `checkTable(name, selector?)` | [Table statistics](TABLES.md) and [chunk file diagnostics](BACKUP.md#check-a-table) |
 | `compactTombstones(name, before)` | retained-deletion floor (`bigint`) |
 | `clearSchemaCache(table?)` | synchronous cache invalidation |
 | `createUser(name, password, { managesUsers?, requiresChannelBinding? }?)` | create user |
@@ -44,15 +44,17 @@ A chunk version identifies committed state and orders writes within the same tab
 | `setUserLimits(name, { maxConnections?, statementsPerSec? })` | connection and statement-rate limits; zero disables a limit |
 | `listUsers()` | `ChunkUser[]` |
 | `transaction(fn, { retries? }?)` | commit version or null |
-| `migrate(steps)` | ordered `ChunkMigrationResult[]` |
-| `listMigrations()` | `{ name, appliedMs, user, statement }[]` in applied order |
+| `migrate(units)` | ordered `ChunkMigrationResult[]` |
+| `listMigrations()` | `{ name, appliedMs, user, statement, outcome?, steps? }[]` in applied order |
 | `watch(table, watchOptions?)` | `ChunkWatch` async iterator |
+| `watchCatalog({ after? }?)`, `watchReplication(table, { after? }?)` | dedicated [catalog and replication streams](CHANGE_FEED.md#watch-the-catalog) |
+| `applyReplication(wire)` | `"applied"` or `"skipped"` for a replication commit or progress frame |
 | `watchResumable(table, watchOptions?)` | `ChunkResumableWatch` async iterator with bounded reconnects |
 | `createSlot(table, name, slotOptions?)`, `dropSlot(table, name)`, `listSlots(table?, prefix?)` | slot administration / `ChunkSlot[]` |
-| `enableFeature(name)`, `showStatus()` | explicit feature activation, with ADMIN on `*` / protected feature masks, with MONITOR or ADMIN on `*` |
+| `enableFeature(name)`, `showStatus()` | feature activation with ADMIN on `*` / [server status](PROTOCOL.md#explicit-features) with MONITOR or ADMIN on `*` |
 | `execute(statement, parameters?)` | `ChunkReply` |
 | `ping()`, `flushWal()`, `metrics()` | `"PONG"` / durable prior WAL writes / Prometheus text |
-| `backup(destination)`, `restoreTable(table, backup, { as? }?)` | backup summary / restored table identity; see [backup](BACKUP.md) |
+| `backup(destination, { skipDamaged? }?)`, `restoreTable(table, backup, { as? }?)` | [Backup summary or restored table identity](BACKUP.md) |
 | `reloadTls()` | new connections use the reloaded certificate and key |
 | `showConnections()` | `ChunkConnectionInfo[]` with exact bigint IDs |
 | `cancel(id)`, `killConnection(id)` | boolean cancellation / termination acknowledgment |
@@ -62,7 +64,8 @@ A chunk version identifies committed state and orders writes within the same tab
 `readOptions` is `{ table?, columns? }`.
 `writeOptions` is `{ table?, ifVersion?: bigint, ifAbsent?: boolean, condition?: string, args?: ChunkArg[] }`; `ifVersion`, `ifAbsent` and `condition` exclude each other, `ifAbsent` applies only to chunk writes, and `condition` and `args` only to block writes.
 A block value may be `expr(text)`, a value the server computes from the block; see [conditional writes](VALUES.md#conditions-and-computed-values).
-`watchOptions` accepts `slot`, `area`, `area3D`, `areas`, `areas3D`, `after`, `columns`, `noBefore`, `chunks`, `ackTimeoutMs` and `takeover`.
+Block and chunk writes accept `publish: { channel, payload }` to attach an application message to the commit. See [change feed](CHANGE_FEED.md).
+`watchOptions` accepts `slot`, `partitions`, `area`, `area3D`, `areas`, `areas3D`, `after`, `columns`, `noBefore`, `chunks`, `ackTimeoutMs` and `takeover`.
 `watchResumable` also accepts `maxReconnectAttempts`, `initialReconnectDelayMs` and `maxReconnectDelayMs`.
 Both watch iterators expose `start`, `replaceAreas(areas)` and `close()`.
 For a slot, `ChunkWatch.ack(revision)` takes a bigint and `ChunkResumableWatch.ack(position)` takes the event's epoch and revision.

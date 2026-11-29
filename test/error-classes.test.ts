@@ -61,6 +61,40 @@ test("every server error code decodes to its own class", async () => {
   } finally { await server.close(); }
 });
 
+test("disk limits and durability errors use the server code and structured keys", async () => {
+  const replies = [
+    "-ERR DISK_FULL reason=min_free_disk available=0 limit=9007199254740993 wording reason=max_disk_bytes buried in detail\r\n",
+    "-ERR DISK_FULL reason=max_disk_bytes table=t used=9007199254740994 limit=9007199254740993 storage budget\r\n",
+    "-ERR DISK_FULL reason=disk_full the disk reported no space available=1 limit=2\r\n",
+    "-ERR DISK_FULL reason=max_disk_bytes table=t used=18446744073709551616 limit=-1 invalid counters\r\n",
+    "-ERR OUTCOME_UNKNOWN stage=barrier_sync table=t disk sync failed\r\n",
+    "-ERR OUTCOME_UNKNOWN stage=wal_append_repair table=t rollback failed\r\n",
+    "-ERR CONFLICT reason=history_limit the transaction can no longer read its snapshot\r\n",
+  ];
+  const server = await startFakeServer(({ line }) => line === "HELLO 3" ? FAKE_HELLO : replies.shift()!);
+  const client = new chunk.ChunkClient({ port: server.port });
+  try {
+    await assert.rejects(client.execute("SET BLOCK 0 0 IN t n = 1"), (error: unknown) =>
+      error instanceof chunk.ChunkDiskFullError && error.reason === "min_free_disk" && error.available === 0n &&
+      error.limit === 9007199254740993n && error.used === undefined && error.retryClass === "backoff");
+    await assert.rejects(client.execute("SET BLOCK 0 0 IN t n = 1"), (error: unknown) =>
+      error instanceof chunk.ChunkDiskFullError && error.reason === "max_disk_bytes" && error.table === "t" &&
+      error.used === 9007199254740994n && error.limit === 9007199254740993n && error.available === undefined);
+    for (const reason of ["disk_full", "max_disk_bytes"]) {
+      await assert.rejects(client.execute("SET BLOCK 0 0 IN t n = 1"), (error: unknown) =>
+        error instanceof chunk.ChunkDiskFullError && error.reason === reason &&
+        error.available === undefined && error.used === undefined && error.limit === undefined);
+    }
+    for (const stage of ["barrier_sync", "wal_append_repair"]) {
+      await assert.rejects(client.flushWal(), (error: unknown) =>
+        error instanceof chunk.ChunkOutcomeUnknownError && error.stage === stage && error.table === "t" &&
+        error.retryClass === "unknown_outcome");
+    }
+    await assert.rejects(client.execute("GET BLOCK 0 0 FROM t"), (error: unknown) =>
+      error instanceof chunk.ChunkConflictError && error.reason === "history_limit" && error.retryClass === "rerun");
+  } finally { await client.close(); await server.close(); }
+});
+
 test("permission denials use their grant and table keys with a narrow legacy fallback", async () => {
   const cases = [
     { detail: "right=WRITE table=t reason=permission_denied localized text", rights: ["WRITE"], table: "t" },

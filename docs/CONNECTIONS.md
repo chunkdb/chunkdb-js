@@ -96,6 +96,7 @@ This deadline is separate from `commandTimeoutMs`, which bounds the client trans
 The server advertises `statement_timeout` and reports effective milliseconds in `serverInfo().options`.
 
 `showConnections()` returns visible IDs, nullable user and statement text, peer addresses and state.
+When present, `progress` reports exact bigint counters `filesDone`, `filesTotal`, `bytesDone` and `bytesTotal`. During CHECK TABLE the file counters count chunks and both byte counters are zero. The server returns null when there is no active progress.
 `cancel(id)` returns false for an idle target or a statement past its decision boundary.
 `killConnection(id)` closes the target safely; a self-kill is acknowledged before the connection closes.
 IDs are exact uint64 bigint values and are not reused during a server run.
@@ -105,6 +106,10 @@ The pool exposes the same methods; use `withClient` when actions must originate 
 Control an in-flight request from a separate client connection; pooled controls require an available lease and follow the leased client's request ordering.
 `CANCELLED` and `TIMEOUT` with `applied=false` report that the statement did not apply.
 `RATE_LIMITED` names `max_connections`, `statements_per_sec` or `auth_ban` (repeated failed logins from the address) in `reason` and includes `retryAfterMs`.
+
+`ChunkDiskFullError` exposes the server's `reason`. With `min_free_disk`, read `available` and `limit`. With `max_disk_bytes`, read `table`, `used` and `limit`. Byte counts are bigint. Both limits refuse the operation before it changes data. With `disk_full`, the filesystem reported ENOSPC. For a catalog statement, inspect the catalog before retrying because publication may already have happened.
+
+A failed durability barrier can report `ChunkOutcomeUnknownError` with the affected `table` and `stage` set to `barrier_sync` or `wal_append_repair`. The table can remain fenced until recovery or restart.
 
 Use `chunks://` or `tls: true` for TLS.
 `ca`, `cert` and `key` accept PEM strings or Buffers.

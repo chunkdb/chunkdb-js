@@ -59,7 +59,7 @@ export class ChunkResumableWatch implements AsyncIterableIterator<ChunkWatchEven
   /** @internal */
   static async open(createClient: () => ChunkClient, table: string, options: ChunkResumableWatchOptions): Promise<ChunkResumableWatch> {
     const policy = reconnectPolicy(options);
-    const captured = { ...options, ...copyWatchAreas(options), columns: options.columns?.slice(),
+    const captured = { ...options, ...copyWatchAreas(options), columns: options.columns?.slice(), partitions: options.partitions?.slice(),
       after: options.after === undefined ? undefined : { ...options.after } };
     const initial = await ChunkWatch.open(createClient, table, captured);
     return new ChunkResumableWatch(createClient, table, captured, policy, initial);
@@ -145,7 +145,7 @@ export class ChunkResumableWatch implements AsyncIterableIterator<ChunkWatchEven
           wait = Math.min(wait * 2, this.policy.maxMs);
           const options = this.options.slot === undefined
             ? { ...this.options, ...this.areas, after: cut ?? this.position }
-            : { slot: this.options.slot, ackTimeoutMs: this.options.ackTimeoutMs };
+            : { slot: this.options.slot, partitions: this.options.partitions, ackTimeoutMs: this.options.ackTimeoutMs };
           const watch = await ChunkWatch.open(this.createClient, this.table, options, { signal, projection: this.projection });
           if (signal.aborted) { await watch.close(); return done(); }
           this.current = watch;

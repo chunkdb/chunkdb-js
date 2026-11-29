@@ -32,6 +32,8 @@ Slot WATCH reconnects omit `AFTER` and use the slot's server position. ACK has n
 
 When HELLO advertises `messages`, the optional field after the change or CHUNKS prefix holds the commit's published message. The reader checks the 16 KiB payload bound from the bulk header before decoding it.
 
+Replication commits use the ten-field single-table WATCH envelope. The client retains its exact bytes and those of progress pushes for APPLY. See [watch replication](CHANGE_FEED.md#watch-replication).
+
 ## Parameters
 
 Parameter frames follow numeric index order, independent of where their references occur in the statement.
@@ -45,7 +47,7 @@ Framing errors close it.
 
 ## Explicit features
 
-`showStatus()` returns protected directory and table feature snapshots, `activationPending`, the server `version`, `uptimeMs` and `readOnly`, each table's `state` (`"ok"` or `"fenced"`) and fence `reason`, and `fenced`, the fenced tables whose features cannot be read.
+`showStatus()` returns directory and table feature snapshots, `activationPending`, the server `version`, `uptimeMs` and `readOnly`. Each readable table has a `state` of `"ok"`, `"fenced"` or `"frozen"`. A frozen table's slot frontier is stopped after a durability failure. The status includes its `reason`, a `fenced` list for tables whose features cannot be read, and [archive status](BACKUP.md#monitor-wal-archiving) when enabled.
 Each snapshot includes `enabled` feature names and exact bigint `compat`, `roCompat` and `incompat` masks.
 Unknown feature names and mask bits remain visible.
 `enableFeature(name)` explicitly activates a feature and requires ADMIN on `*`.

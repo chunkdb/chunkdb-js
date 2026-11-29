@@ -124,6 +124,30 @@ test("slot reattaches at the server cut, redrives an applied ACK and replays an 
   } finally { await watch.close(); await client.close(); await server.close(); }
 });
 
+test("slot reconnect holds only the original requested partitions", { timeout: 5000 }, async () => {
+  let original: Socket | undefined;
+  const partitions = [0, 255];
+  const server = await startFakeServer(({ line }, socket) => {
+    if (line === "HELLO 3") return FAKE_HELLO;
+    if (line === "DESCRIBE t") return describeReply("u8");
+    if (line === "WATCH t SLOT 's' PARTITION 0, 255 TAKEOVER") {
+      original = socket;
+      return replyPosition(1) + change(2);
+    }
+    if (line === "WATCH t SLOT 's' PARTITION 0, 255") return replyPosition(2) + change(3);
+    if (line === "UNWATCH") return "+OK\r\n";
+    throw new Error(line);
+  });
+  const client = new ChunkClient({ port: server.port });
+  const watch = await client.watchResumable("t", { ...fast, slot: "s", partitions, takeover: true });
+  try {
+    assert.deepEqual((await next(watch)).position, position(2));
+    partitions.push(1);
+    original!.end();
+    assert.deepEqual((await next(watch)).position, position(3));
+  } finally { await watch.close(); await client.close(); await server.close(); }
+});
+
 test("a resumable slot cannot confirm close after losing a written ACK and exhausting reconnects", { timeout: 5000 }, async () => {
   const received = deferred();
   let stream!: Socket;

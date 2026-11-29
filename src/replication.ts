@@ -1,0 +1,122 @@
+import { ChunkProtocolError } from "./errors.js";
+import type { ChunkReply, PushReply } from "./protocol.js";
+import { int64Of, mapOf, schemaVersionOf, textOf, uint64Of } from "./schema.js";
+import type {
+  ChunkPosition,
+  ChunkReplicationChunk,
+  ChunkReplicationCollectEvent,
+  ChunkReplicationCompactEvent,
+  ChunkReplicationEvent,
+  ChunkReplicationRow,
+  ChunkReplicationSchemaStep,
+} from "./types.js";
+
+const COMMAND = "WATCH";
+
+function invalid(message: string): never {
+  throw new ChunkProtocolError(`malformed replication push: ${message}`, { phase: "protocol", command: COMMAND });
+}
+
+function array(reply: ChunkReply, what: string): ChunkReply[] {
+  if (reply.type !== "array") return invalid(`${what} is not an array`);
+  return reply.items;
+}
+
+function bytes(reply: ChunkReply): Buffer | null {
+  if (reply.type === "null") return null;
+  if (reply.type !== "bulk") return invalid("expected parameter bytes, form bytes or null");
+  return reply.value;
+}
+
+function row(reply: ChunkReply): ChunkReplicationRow | null {
+  return reply.type === "null" ? null : array(reply, "row").map(bytes);
+}
+
+function uint(reply: ChunkReply, what: string): bigint {
+  return uint64Of(reply, what, COMMAND);
+}
+
+function coordinates(items: ChunkReply[], dims: number): [bigint, bigint] | [bigint, bigint, bigint] {
+  const x = int64Of(items[0], "x coordinate", COMMAND);
+  const y = int64Of(items[1], "y coordinate", COMMAND);
+  return dims === 3 ? [x, y, int64Of(items[2], "z coordinate", COMMAND)] : [x, y];
+}
+
+export function replicationSteps(reply: ChunkReply): ChunkReplicationSchemaStep[] {
+  return array(reply, "step").map((item) => {
+    const fields = mapOf(item, COMMAND);
+    const field = (key: string) => fields.get(key) ?? invalid(`schema step missing ${key}`);
+    const kind = textOf(field("kind"), "step kind", COMMAND);
+    if (kind === "add_check" || kind === "drop_check") {
+      const check = mapOf(field("check"), COMMAND);
+      return { kind, check: {
+        name: textOf(check.get("name") ?? invalid("check missing name"), "check name", COMMAND),
+        expression: textOf(check.get("expression") ?? invalid("check missing expression"), "check expression", COMMAND),
+      } };
+    }
+    const column = { columnId: uint(field("column_id"), "column id"), default: bytes(field("default")) };
+    switch (kind) {
+      case "add": case "drop": case "rename": case "attributes":
+      case "chunk_add": case "chunk_drop": case "chunk_rename": case "chunk_attributes":
+        return { kind, ...column };
+      case "retype": case "chunk_retype": {
+        const conversion = textOf(field("conversion"), "conversion", COMMAND);
+        if (conversion !== "exact" && conversion !== "clamp" && conversion !== "default" && conversion !== "truncate") {
+          return invalid("unknown conversion");
+        }
+        return { kind, ...column, conversion };
+      }
+      default:
+        return invalid("unknown schema step kind");
+    }
+  });
+}
+
+export function decodeReplication(kind: "replication" | "collect" | "compact", push: PushReply, position: ChunkPosition):
+    ChunkReplicationEvent | ChunkReplicationCollectEvent | ChunkReplicationCompactEvent {
+  const { items, wire } = push;
+  if (kind === "compact") {
+    if (items.length !== 4) return invalid("incorrect compact length");
+    return { kind, position, before: uint(items[3], "compaction bound") };
+  }
+  if (kind === "collect") {
+    if (items.length !== 4) return invalid("incorrect collect length");
+    const chunks = array(items[3], "collected chunks").map((item) => {
+      const values = array(item, "collected chunk");
+      const dims = values.length - 2;
+      if (dims !== 2 && dims !== 3) return invalid("incorrect collected chunk length");
+      const [cx, cy, cz] = coordinates(values, dims);
+      return { cx, cy, ...(cz === undefined ? {} : { cz }), version: uint(values[dims], "chunk version"),
+        commitTimeMs: uint(values[dims + 1], "chunk commit time") };
+    });
+    return { kind, position, chunks };
+  }
+  if (wire === undefined || items.length !== 10 || items[7].type !== "null" || items[8].type !== "null" || items[9].type !== "null") {
+    return invalid("expected a single-table commit with null tag, txn and txn_tables");
+  }
+  const chunks = array(items[6], "chunks").map((item): ChunkReplicationChunk => {
+    const fields = array(item, "chunk");
+    const dims = fields.length - 3;
+    if (dims !== 2 && dims !== 3) return invalid("incorrect chunk length");
+    const [cx, cy, cz] = coordinates(fields, dims);
+    const version = uint(fields[dims], "chunk version");
+    if (version !== position.revision) return invalid("chunk version differs from commit revision");
+    const chunk = { cx, cy, ...(cz === undefined ? {} : { cz }), version };
+    const encoding = textOf(fields[dims + 1], "chunk encoding", COMMAND);
+    const data = fields[dims + 2];
+    if (encoding === "form") return { ...chunk, kind: "form", form: bytes(data) };
+    if (encoding !== "rows") return invalid("unknown chunk encoding");
+    const rows = array(data, "chunk rows");
+    if (rows.length !== 2) return invalid("incorrect chunk rows length");
+    const blocks = array(rows[0], "blocks").map((item) => {
+      const block = array(item, "block");
+      if (block.length !== dims + 1) return invalid("incorrect block length");
+      const [x, y, z] = coordinates(block, dims);
+      return { x, y, ...(z === undefined ? {} : { z }), after: row(block[dims]) };
+    });
+    return { ...chunk, kind: "rows", blocks, chunkRow: row(rows[1]) };
+  });
+  return { kind, position, chunks, wire, commitTimeMs: uint(items[3], "commit time"),
+    user: items[4].type === "null" ? null : textOf(items[4], "user", COMMAND),
+    schemaVersion: schemaVersionOf(items[5], COMMAND) };
+}

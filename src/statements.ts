@@ -1,6 +1,6 @@
 import { ChunkProtocolError } from "./errors.js";
 import type { ChunkReply } from "./protocol.js";
-import { epochOf, mapOf, textOf, uint64Of } from "./schema.js";
+import { epochOf, int64Of, mapOf, textOf, uint64Of } from "./schema.js";
 import type {
   ChunkAggregateFunction,
   ChunkAggregateResult,
@@ -9,6 +9,8 @@ import type {
   ChunkAggregateValue,
   ChunkAxis,
   ChunkBackupResult,
+  ChunkCheckTableResult,
+  ChunkDamage,
   ChunkMigrationRecord,
   ChunkRestoreResult,
   ChunkTableStats,
@@ -43,16 +45,16 @@ function point(values: readonly ChunkAxis[], names: readonly string[]): string {
   return values.map((value, index) => checkInt64Coordinate(value, names[index]).toString()).join(" ");
 }
 
-/** The selector of an AGGREGATE statement: `CHUNK ...`, `AREA ... TO ...` or `AREA AROUND ... RADIUS ...`. */
-export function aggregateSelector(selector: ChunkAggregateSelector): string {
+/** A chunk, box or radius selector shared by AGGREGATE and CHECK TABLE. */
+export function aggregateSelector(selector: ChunkAggregateSelector, command = AGGREGATE): string {
   if ("chunk" in selector) {
     const chunk = selector.chunk;
-    if (chunk.length !== 2 && chunk.length !== 3) throw requestError("a chunk needs two or three coordinates", AGGREGATE);
+    if (chunk.length !== 2 && chunk.length !== 3) throw requestError("a chunk needs two or three coordinates", command);
     return `CHUNK ${point(chunk, ["cx", "cy", "cz"])}`;
   }
   if ("radius" in selector) {
     const radius = checkInt64Coordinate(selector.radius, "radius");
-    if (radius < 0n) throw requestError("radius must be non-negative", AGGREGATE);
+    if (radius < 0n) throw requestError("radius must be non-negative", command);
     const center = "cz" in selector ? [selector.cx, selector.cy, selector.cz] : [selector.cx, selector.cy];
     return `AREA AROUND ${point(center, ["cx", "cy", "cz"])} RADIUS ${radius}`;
   }
@@ -128,8 +130,12 @@ export function parseTableStats(reply: ChunkReply): ChunkTableStats {
     dims: dims === 2n ? 2 : 3,
     tombstones: uint64Of(fieldOf(fields, "tombstones", command), "tombstones", command),
     retainedDeletionFloor: uint64Of(fieldOf(fields, "retained_deletion_floor", command), "retained_deletion_floor", command),
-    ...Object.fromEntries(([["chunks", "chunks"], ["loaded_chunks", "loadedChunks"], ["files", "files"], ["disk_bytes", "diskBytes"], ["slots", "slots"], ["watches", "watches"]] as const)
-      .filter(([key]) => fields.has(key)).map(([key, name]) => [name, uint64Of(fieldOf(fields, key, command), key, command)])),
+    ...Object.fromEntries(([
+      ["chunks", "chunks"], ["loaded_chunks", "loadedChunks"], ["files", "files"], ["disk_bytes", "diskBytes"],
+      ["slots", "slots"], ["watches", "watches"], ["cache_bytes", "cacheBytes"], ["history_bytes", "historyBytes"],
+      ["open_transactions", "openTransactions"], ["image_bytes", "imageBytes"], ["wal_bytes", "walBytes"],
+      ["archive_bytes", "archiveBytes"], ["index_bytes", "indexBytes"], ["feed_bytes", "feedBytes"],
+    ] as const).filter(([key]) => fields.has(key)).map(([key, name]) => [name, uint64Of(fieldOf(fields, key, command), key, command)])),
   };
 }
 
@@ -139,21 +145,63 @@ export function parseMigrations(reply: ChunkReply): ChunkMigrationRecord[] {
   return reply.items.map((item) => {
     const fields = mapOf(item, command);
     const user = fieldOf(fields, "user", command);
-    return {
+    const record: ChunkMigrationRecord = {
       name: textOf(fieldOf(fields, "name", command), "name", command),
       appliedMs: uint64Of(fieldOf(fields, "applied_ms", command), "applied_ms", command),
       user: user.type === "null" ? null : textOf(user, "user", command),
       statement: textOf(fieldOf(fields, "statement", command), "statement", command),
     };
+    if (fields.has("outcome") || fields.has("steps")) {
+      const outcome = textOf(fieldOf(fields, "outcome", command), "outcome", command);
+      if (outcome !== "applied") return malformed("invalid migration outcome", command);
+      const steps = fieldOf(fields, "steps", command);
+      record.outcome = outcome;
+      if (steps.type === "null") {
+        record.steps = null;
+      } else {
+        const ordered = arrayOf(steps, "steps", command);
+        if (ordered.length < 1 || ordered.length > 64) return malformed("invalid migration step count", command);
+        record.steps = ordered.map((step) => textOf(step, "step", command));
+      }
+    }
+    return record;
   });
 }
 
-export function parseBackup(reply: ChunkReply): ChunkBackupResult {
+function arrayOf(reply: ChunkReply, what: string, command: string): ChunkReply[] {
+  if (reply.type !== "array") return malformed(`${what} is not an array`, command);
+  return reply.items;
+}
+
+function damageOf(fields: Map<string, ChunkReply>, command: string): ChunkDamage {
+  const chunk = arrayOf(fieldOf(fields, "chunk", command), "chunk", command);
+  if (chunk.length !== 2 && chunk.length !== 3) return malformed("invalid chunk coordinates", command);
+  const x = int64Of(chunk[0], "cx", command);
+  const y = int64Of(chunk[1], "cy", command);
+  return {
+    chunk: chunk.length === 3 ? [x, y, int64Of(chunk[2], "cz", command)] : [x, y],
+    file: textOf(fieldOf(fields, "file", command), "file", command),
+    code: textOf(fieldOf(fields, "code", command), "code", command),
+    detail: textOf(fieldOf(fields, "detail", command), "detail", command),
+  };
+}
+
+export function parseCheckTable(reply: ChunkReply): ChunkCheckTableResult {
+  const command = "CHECK TABLE";
+  const fields = mapOf(reply, command);
+  return {
+    chunks: uint64Of(fieldOf(fields, "chunks", command), "chunks", command),
+    damaged: arrayOf(fieldOf(fields, "damaged", command), "damaged", command)
+      .map((item) => damageOf(mapOf(item, command), command)),
+  };
+}
+
+export function parseBackup(reply: ChunkReply, expectSkipped = false): ChunkBackupResult {
   const command = "BACKUP";
   const fields = mapOf(reply, command);
   const cuts = fieldOf(fields, "cuts", command);
   if (cuts.type !== "array") return malformed("cuts is not an array", command);
-  return {
+  const result: ChunkBackupResult = {
     tables: uint64Of(fieldOf(fields, "tables", command), "tables", command),
     files: uint64Of(fieldOf(fields, "files", command), "files", command),
     bytes: uint64Of(fieldOf(fields, "bytes", command), "bytes", command),
@@ -166,6 +214,13 @@ export function parseBackup(reply: ChunkReply): ChunkBackupResult {
       };
     }),
   };
+  if (expectSkipped || fields.has("skipped")) {
+    result.skipped = arrayOf(fieldOf(fields, "skipped", command), "skipped", command).map((item) => {
+      const fields = mapOf(item, command);
+      return { table: textOf(fieldOf(fields, "table", command), "table", command), ...damageOf(fields, command) };
+    });
+  }
+  return result;
 }
 
 export function parseRestore(reply: ChunkReply): ChunkRestoreResult {

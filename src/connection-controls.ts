@@ -29,7 +29,18 @@ export function parseConnections(reply: ChunkReply): ChunkConnectionInfo[] {
       if (value?.type !== "bulk" || !isUtf8(value.value)) return bad();
       return value.value.toString("utf8");
     };
-    return { id, user: text("user", true), peer: text("peer", false)!, state: text("state", false)!, statement: text("statement", true) };
+    const connection: ChunkConnectionInfo = { id, user: text("user", true), peer: text("peer", false)!,
+      state: text("state", false)!, statement: text("statement", true) };
+    const progress = fields.get("progress");
+    if (progress?.type === "null") {
+      connection.progress = null;
+    } else if (progress !== undefined) {
+      const counters = mapOf(progress, command);
+      const count = (key: string) => uint64Of(counters.get(key) ?? bad(), key, command);
+      connection.progress = { filesDone: count("files_done"), filesTotal: count("files_total"),
+        bytesDone: count("bytes_done"), bytesTotal: count("bytes_total") };
+    }
+    return connection;
   });
 }
 
