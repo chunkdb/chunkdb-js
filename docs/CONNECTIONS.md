@@ -26,19 +26,26 @@ For a manually promoted table, put two to eight comma-separated addresses in the
 chunks://bot:PASSWORD@db-a.example:4242,[2001:db8::2]:4242/world
 ```
 
-The same target can be supplied to `ChunkClient`, `connect` or `connectPool` with options. Use unbracketed IPv6 addresses in `addresses`.
+The same target can be supplied to `ChunkClient`, `connect` or `connectPool` with options. Use unbracketed IPv6 addresses in `addresses`. The following example configures the target and prints its URI without opening a connection.
 
-```ts
-import { connect } from "@chunkdb/client";
+```ts docs-check
+import { ChunkClient } from "@chunkdb/client";
 
-const client = await connect({
+const client = new ChunkClient({
   addresses: [{ host: "db-a.example" }, { host: "2001:db8::2", port: 4242 }],
   table: "world",
   tls: true,
   user: "bot",
   password: process.env.CHUNKDB_PASSWORD,
 });
+console.log(client.uri());
 ```
+
+```output
+chunks://bot@db-a.example:4242,[2001:db8::2]:4242/world
+```
+
+Call `await client.connect()` to open the configured target.
 
 `addresses` replaces URI addresses and cannot be combined with the `host` or `port` options. With one address, the client uses its usual single-server connection behavior. With several addresses, set the table in the URI path or `table` option. A client or pool resolves this one table. Use a separate target for another independently promoted table. Table and replication watch methods resolve the table passed to the watch. Catalog watches resolve the connection's table to choose a source directory.
 
