@@ -115,7 +115,7 @@ test("catalog reconnect tracks snapshots, catalog changes and progress and surfa
     assert.equal(line, "WATCH CATALOG");
     return replyPosition(9, nextEpoch) + catalog(9, nextEpoch, true);
   });
-  const pool = new ChunkPool({ port: server.port });
+  const pool = new ChunkPool({ port: server.port, maxConnections: 1 });
   const watch = await pool.watchCatalogResumable(fast);
   try {
     assert.deepEqual(watch.start, position(1));
