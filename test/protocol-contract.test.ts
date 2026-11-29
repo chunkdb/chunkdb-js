@@ -14,7 +14,10 @@ import { encodeSectionedChunk } from "../src/sectioned-chunk";
 import { chunkFormLimit, decodeChunkForm } from "../src/chunk-form";
 import { describeReply, FAKE_HELLO, startFakeServer } from "./fake-server";
 
-const bulk = (value: string): ChunkReply => ({ type: "bulk", value: Buffer.from(value) });
+const bulk = (value: string | Buffer): ChunkReply => ({
+  type: "bulk",
+  value: typeof value === "string" ? Buffer.from(value) : value,
+});
 const integer = (value: bigint): ChunkReply => ({ type: "integer", value });
 const map = (fields: Record<string, ChunkReply>): ChunkReply => ({ type: "map", entries: Object.entries(fields).map(([key, value]) => [bulk(key), value]) });
 const array = (...items: ChunkReply[]): ChunkReply => ({ type: "array", items });
@@ -218,17 +221,20 @@ test("WATCH CATALOG carries complete snapshots and resumes with a supplied posit
 });
 
 test("WATCH REPLICATION delivers schema steps, parameter rows, forms, collection and compaction", { timeout: 5000 }, async () => {
-  const description = parsed(describeReply("u8"));
-  assert.equal(description.type, "map");
-  const columns = description.entries.find(([key]) => key.type === "bulk" && key.value.toString() === "columns")![1];
-  const parameter = bulk("\xff\x00\x00\x00\x00\x00\x00\x00");
+  const column = (id: bigint, name: string, type: string, required: boolean, value: ChunkReply) => map({
+    id: integer(id), name: bulk(name), type: bulk(type), null: { type: "boolean", value: false },
+    required: { type: "boolean", value: required }, default: value,
+  });
+  const columns = array(column(1n, "id", "u10", true, nullReply), column(2n, "h", "u8", false, integer(255n)));
+  const parameterBytes = Buffer.from([0xff, 0, 0, 0, 0, 0, 0, 0]);
+  const rowBytes = Buffer.from([7, 0, 0, 0, 0, 0, 0, 0]);
   const namedCheck = map({ name: bulk("height_check"), expression: bulk("h < 200") });
   const schema = push(bulk("schema"), map({ epoch: bulk(EPOCH), revision: integer(4n), schema_version: integer(2n),
     dims: integer(2n), columns, chunk_columns: array(), checks: array(namedCheck),
-    step: array(map({ kind: bulk("retype"), column_id: integer(2n), default: parameter, conversion: bulk("clamp") }),
+    step: array(map({ kind: bulk("retype"), column_id: integer(2n), default: bulk(parameterBytes), conversion: bulk("clamp") }),
       map({ kind: bulk("add_check"), check: namedCheck })) }));
   const rowChunk = array(integer(-1n), integer(2n), integer(5n), bulk("rows"),
-    array(array(array(integer(-4n), integer(8n), array(parameter, bulk("\x07\x00\x00\x00\x00\x00\x00\x00")))), nullReply));
+    array(array(array(integer(-4n), integer(8n), array(bulk(parameterBytes), bulk(rowBytes)))), nullReply));
   const formChunk = array(integer(1n), integer(2n), integer(6n), bulk("form"), nullReply);
   const commit = (revision: bigint, chunk: ChunkReply) => push(bulk("replication"), bulk(EPOCH), integer(revision),
     integer(9007199254740993n), bulk("writer"), integer(2n), array(chunk), nullReply, nullReply, nullReply);
@@ -258,8 +264,8 @@ test("WATCH REPLICATION delivers schema steps, parameter rows, forms, collection
     const first = (await watch.next()).value;
     assert.equal(first.kind, "schema");
     assert.deepEqual(first.columnIds, [1, 2]);
+    assert.equal(first.columns[1].default, 255);
     assert.deepEqual(first.checks, [{ name: "height_check", expression: "h < 200" }]);
-    const parameterBytes = Buffer.from([255, 0, 0, 0, 0, 0, 0, 0]);
     assert.deepEqual(first.step, [
       { kind: "retype", columnId: 2n, default: parameterBytes, conversion: "clamp" },
       { kind: "add_check", check: { name: "height_check", expression: "h < 200" } },
@@ -267,7 +273,7 @@ test("WATCH REPLICATION delivers schema steps, parameter rows, forms, collection
     const rows = (await watch.next()).value;
     assert.deepEqual(rows, { kind: "replication", position: { epoch: EPOCH, revision: 5n }, commitTimeMs: 9007199254740993n,
       user: "writer", schemaVersion: 2, wire: commitWire, chunks: [{ cx: -1n, cy: 2n, version: 5n, kind: "rows", blocks: [
-        { x: -4n, y: 8n, after: [parameterBytes, Buffer.from([7, 0, 0, 0, 0, 0, 0, 0])] },
+        { x: -4n, y: 8n, after: [parameterBytes, rowBytes] },
       ], chunkRow: null }] });
     assert.deepEqual((await watch.next()).value.chunks, [{ cx: 1n, cy: 2n, version: 6n, kind: "form", form: null }]);
     assert.deepEqual((await watch.next()).value, { kind: "collect", position: { epoch: EPOCH, revision: 7n },
