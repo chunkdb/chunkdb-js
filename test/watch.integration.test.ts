@@ -103,6 +103,35 @@ test("WATCH: ordered typed before/after rows, writer identity and deletion", { t
   });
 });
 
+test("WATCH and WATCH CHUNKS deliver a published payload without a block change", { timeout: 15000 }, async () => {
+  await withWorld(async (_, client) => {
+    await client.setBlock(0, 0, { n: 7 }, { table: "world" });
+    const payload = Buffer.from([0, 13, 10, 255]);
+    for (const chunks of [false, true]) {
+      const watch = await client.watch("world", { chunks });
+      try {
+        const reply = await client.execute("SET BLOCK 0 0 IN world n = 7 PUBLISH 'jobs.ready' $1", [payload]);
+        assert.equal(reply.type, "integer");
+        assert.ok(reply.value > watch.start.revision);
+        let event = await next(watch);
+        while (event.kind === "progress") {
+          assert.ok(event.position.revision < reply.value, "progress skipped the published message");
+          event = await next(watch);
+        }
+        if (chunks) {
+          assert.equal(event.kind, "chunks");
+        } else {
+          assert.equal(event.kind, "change");
+          assert.deepEqual(event.blocks, []);
+        }
+        assert.ok(event.kind === "chunks" || event.kind === "change");
+        assert.equal(event.position.revision, reply.value);
+        assert.deepEqual(event.messages, [{ channel: "jobs.ready", payload }]);
+      } finally { await watch.close(); }
+    }
+  });
+});
+
 test("WATCH: inclusive chunk area clips a transaction", { timeout: 15000 }, async () => {
   await withWorld(async (_, client) => {
     const watch = await client.watch("world", { area: { cx0: -1, cy0: 0, cx1: 0, cy1: 0 } });

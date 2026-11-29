@@ -101,19 +101,28 @@ test("the byte bound counts UTF-8, frame headers, NULL and terminators without l
 });
 
 for (const [code, detail] of [
-  ["PROTOCOL", "reason=protocol invalid frame"],
-  ["BUSY", "reason=input_budget input byte budget is full"],
-  ["INVALID_ARGUMENT", "reason=invalid_argument the parameters of one statement take at most 10 bytes together"],
+  ["PROTOCOL", "reason=parameter_framing updated wording"],
+  ["PROTOCOL", "reason=protocol generic framing error"],
+  ["PROTOCOL", "legacy framing error"],
+  ["BUSY", "reason=input_budget updated wording"],
+  ["BUSY", "reason=request_line_budget updated wording"],
+  ["INVALID_ARGUMENT", "reason=statement_parameter_limit updated wording"],
+  ["CANCELLED", "reason=connection_killed applied=false updated wording"],
+  ["BUSY", "reason=busy aggregate request line byte bound reached"],
+  ["BUSY", "aggregate request line byte bound reached"],
+  ["INVALID_ARGUMENT", "reason=invalid_argument the parameters of one statement take at most 67117056 bytes together"],
+  ["CANCELLED", "applied=false reason=cancelled connection killed before the statement commit decision"],
 ] as const) {
-  test(`a closing ${code} reply rejects written, byte-blocked and queued tails before reconnect`, { timeout: 5000 }, async (t) => {
+  test(`a closing ${code} reply (${detail}) rejects written, byte-blocked and queued tails before reconnect`, { timeout: 5000 }, async (t) => {
     const entered = gate(), release = gate();
-    const server = await startFakeServer(async ({ line }) => {
+    const server = await startFakeServer(async ({ line }, socket) => {
       if (line === "HELLO 3") return FAKE_HELLO;
       if (line === "FIRST") {
         entered.open();
         await release.wait;
-        return `:1\r\n-ERR ${code} ${detail}\r\n:999\r\n`;
+        return null;
       }
+      if (line === "FAIL") { socket.end(`:1\r\n-ERR ${code} ${detail}\r\n`); return null; }
       return line === "PING" ? "+PONG\r\n" : null;
     });
     const client = new ChunkClient({ port: server.port, pipelineDepth: 4, pipelineBytes: 19 });
@@ -132,11 +141,17 @@ for (const [code, detail] of [
       assert.equal(failed.status, "rejected");
       assert.ok(failed.reason instanceof ChunkServerError);
       assert.equal(failed.reason.serverCode, code);
-      for (const [result, retryClass] of [[tail, "unknown_outcome"], [byteBlocked, undefined], [queued, undefined]] as const) {
+      for (const result of [tail, byteBlocked, queued]) {
         assert.equal(result.status, "rejected");
         assert.ok(result.reason instanceof ChunkConnectionError);
-        assert.equal(result.reason.retryClass, retryClass);
+        assert.equal(result.reason.retryClass, undefined);
+        assert.match(result.reason.message, /request was not executed/);
+        assert.equal(result.reason.cause, failed.reason);
       }
+      assert.equal(tail.status, "rejected");
+      assert.equal(tail.reason.command, "TAIL");
+      assert.equal(byteBlocked.status, "rejected");
+      assert.equal(byteBlocked.reason.command, "HOLD_LONG_CREDIT");
       assert.equal(server.connections, 1);
       assert.equal(await client.ping(), "PONG");
       assert.equal(server.connections, 2);
@@ -144,6 +159,33 @@ for (const [code, detail] of [
     } finally { release.open(); await client.close(); await server.close(); }
   });
 }
+
+test("ordinary error codes and former closing text leave the pipeline usable", async () => {
+  const errors = [
+    "-ERR BUSY reason=reply_budget aggregate request line byte bound reached",
+    "-ERR INVALID_ARGUMENT reason=parameter_width the parameters of one statement take at most 10 bytes together",
+    "-ERR BUSY reason=busy ordinary resource contention",
+    "-ERR CANCELLED applied=false reason=cancelled statement cancelled before its commit decision",
+  ];
+  const server = await startFakeServer(({ line }) => {
+    if (line === "HELLO 3") return FAKE_HELLO;
+    if (line === "HELLO 2") return "-ERR PROTOCOL reason=protocol repeated greeting\r\n";
+    if (line === "PING") return "+PONG\r\n";
+    return errors[Number(line)] + "\r\n";
+  });
+  const client = new ChunkClient({ port: server.port });
+  try {
+    for (const [i, wire] of errors.entries()) {
+      await Promise.all([
+        assert.rejects(client.execute(String(i)), { serverCode: wire.split(" ")[1] }),
+        client.ping().then((pong) => assert.equal(pong, "PONG")),
+      ]);
+    }
+    await assert.rejects(client.execute("HELLO 2"), { serverCode: "PROTOCOL" });
+    assert.equal(await client.ping(), "PONG");
+    assert.equal(server.connections, 1);
+  } finally { await client.close(); await server.close(); }
+});
 
 test("raw BEGIN, its statements and COMMIT run one at a time", { timeout: 5000 }, async (t) => {
   const entered = gate(), release = gate();

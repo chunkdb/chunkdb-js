@@ -1,16 +1,19 @@
 import {
   ChunkConnectionError,
   ChunkTimeoutError,
-  ChunkTlsError,
+  isTransportError,
 } from "./errors.js";
-import { ChunkClient, tableOfStatement } from "./client.js";
+import { ChunkClient, kPoolSchemaChanges } from "./client.js";
 import { copyAreaPageArguments } from "./area-page.js";
+import { scanAllChunks, scanAllChunks3D } from "./chunk-scan.js";
 import type { ChunkWatch } from "./watch.js";
 import type { ChunkResumableWatch } from "./resumable-watch.js";
 import { ChunkRowMapper, kRowLayout, type ChunkRowDescription } from "./row-mapper.js";
 import type { ChunkParameter, ChunkReply } from "./protocol.js";
 import type { TableLayout } from "./schema.js";
 import type { ChunkExpr } from "./conditions.js";
+import { RAW_BACKUP_STREAM, RAW_SESSION_STATEMENT, schemaChanges, unsupportedBackupStream } from "./statements.js";
+import { requestError } from "./values.js";
 import type {
   ChunkAggregateFunction,
   ChunkAggregateResult,
@@ -80,6 +83,7 @@ interface ResolvedPoolOptions {
 }
 
 interface Waiter {
+  exclusive: boolean;
   timer: NodeJS.Timeout;
   resolve: (client: ChunkClient) => void;
   reject: (error: Error) => void;
@@ -137,14 +141,6 @@ function toClientOptions(options: ChunkPoolOptions): ChunkClientOptions {
   };
 }
 
-function isTransportFailure(error: unknown): boolean {
-  return (
-    error instanceof ChunkConnectionError ||
-    error instanceof ChunkTimeoutError ||
-    error instanceof ChunkTlsError
-  );
-}
-
 export class ChunkPool {
   private readonly options: ResolvedPoolOptions;
   private readonly clientOptions: ChunkClientOptions;
@@ -152,6 +148,7 @@ export class ChunkPool {
   private readonly idleClients: ChunkClient[] = [];
   private readonly waiters: Waiter[] = [];
   private activeLeases = 0;
+  private exclusiveLease = false;
   private drainingCloses = 0;
   private closing = false;
   private closePromise: Promise<void> | null = null;
@@ -222,29 +219,35 @@ export class ChunkPool {
     return this.closePromise;
   }
 
-  async withClient<T>(fn: (client: ChunkClient) => Promise<T>): Promise<T> {
-    const client = await this.acquire();
+  withClient<T>(fn: (client: ChunkClient) => Promise<T>, options?: { schemaChanges?: boolean }): Promise<T> {
+    if (options?.schemaChanges) return this.tableStatement(undefined, fn);
+    return this.withLease(fn, false);
+  }
+
+  private async withLease<T>(fn: (client: ChunkClient) => Promise<T>, exclusive: boolean): Promise<T> {
+    const client = await this.acquire(exclusive);
     let discard = false;
     try {
       return await fn(client);
     } catch (error) {
-      discard = isTransportFailure(error);
+      discard = isTransportError(error);
       throw error;
     } finally {
+      if (exclusive) client[kPoolSchemaChanges](false);
       await this.release(client, discard);
     }
   }
 
-  /** `ChunkClient.execute` on a pooled connection. */
+  /** Executes one statement that can run on a shared connection. */
   async execute(statement: string, parameters: readonly ChunkParameter[] = []): Promise<ChunkReply> {
-    const table = tableOfStatement(statement);
-    try {
-      return await this.withClient(async (client) => await client.execute(statement, parameters));
-    } finally {
-      if (table !== null) {
-        this.clearSchemaCache(table.toLowerCase());
-      }
+    if (RAW_BACKUP_STREAM.test(statement)) throw unsupportedBackupStream();
+    if (RAW_SESSION_STATEMENT.test(statement)) {
+      throw requestError("pool.execute requires a standalone statement; use a dedicated client for session statements", "EXECUTE");
     }
+    const changed = schemaChanges(statement);
+    const execute = (client: ChunkClient) => client.execute(statement, parameters);
+    if (changed === null) return this.withClient(execute);
+    return this.tableStatement(changed === "*" ? undefined : [changed], execute);
   }
 
   describe(table?: string): Promise<ChunkTableSchema> {
@@ -312,27 +315,24 @@ export class ChunkPool {
   }
 
   createTable(name: string, definition: ChunkTableDefinition): Promise<void> {
-    return this.tableStatement(name, async (client) => await client.createTable(name, definition));
+    return this.tableStatement([name], (client) => client.createTable(name, definition));
   }
 
   alterTable(name: string, change: ChunkTableChange): Promise<void> {
-    return this.tableStatement(name, async (client) => await client.alterTable(name, change));
+    const captured = { ...change };
+    return this.tableStatement(captured.kind === "renameTable" ? [name, captured.to] : [name], (client) => client.alterTable(name, captured));
   }
 
   dropTable(name: string): Promise<void> {
-    return this.tableStatement(name, async (client) => await client.dropTable(name));
+    return this.tableStatement([name], (client) => client.dropTable(name));
   }
 
   recoverTable(name: string): Promise<void> {
-    return this.tableStatement(name, async (client) => await client.recoverTable(name));
+    return this.tableStatement([name], (client) => client.recoverTable(name));
   }
 
-  async swapTables(first: string, second: string): Promise<void> {
-    try {
-      await this.tableStatement(first, async (client) => await client.swapTables(first, second));
-    } finally {
-      this.clearSchemaCache(second);
-    }
+  swapTables(first: string, second: string): Promise<void> {
+    return this.tableStatement([first, second], (client) => client.swapTables(first, second));
   }
 
   tableStats(name: string): Promise<ChunkTableStats> {
@@ -499,25 +499,13 @@ export class ChunkPool {
     return this.withClient(async (client) => client.scanChunks3D(options));
   }
 
-  async *scanAllChunks3D(options: Omit<ChunkScanOptions3D, "after" | "since" | "withData" | "columns" | "where"> = {}): AsyncGenerator<ChunkCoord3D, void, undefined> {
-    let after: ChunkCoord3D | undefined;
-    let epoch = options.epoch;
-    while (true) {
-      const page = await this.scanChunks3D({ table: options.table, limit: options.limit, epoch, after });
-      epoch ??= page.epoch;
-      for (const { cx, cy, cz } of page.chunks) { after = { cx, cy, cz }; yield { cx, cy, cz }; }
-      if (!page.more) return;
-    }
+  scanAllChunks3D(options: Omit<ChunkScanOptions3D, "after" | "since" | "withData" | "columns" | "where"> = {}): AsyncGenerator<ChunkCoord3D, void, undefined> {
+    return scanAllChunks3D(this, options);
   }
 
   /** Every chunk that has a present block, one pooled call per page. */
-  async *scanAllChunks(options: Omit<ChunkScanOptions, "after"> = {}): AsyncGenerator<ChunkCoord, void, undefined> {
-    let after: ChunkCoord | undefined;
-    while (true) {
-      const page = await this.scanChunks({ ...options, after });
-      for (const { cx, cy } of page.chunks) { after = { cx, cy }; yield { cx, cy }; }
-      if (!page.more || page.chunks.length === 0) return;
-    }
+  scanAllChunks(options: Omit<ChunkScanOptions, "after"> = {}): AsyncGenerator<ChunkCoord, void, undefined> {
+    return scanAllChunks(this, options);
   }
 
   ping(): Promise<"PONG"> {
@@ -548,10 +536,9 @@ export class ChunkPool {
     return this.withClient(async (client) => await client.backup(destination));
   }
 
-  async restoreTable(table: string, backup: string, options: { as?: string } = {}): Promise<ChunkRestoreResult> {
-    const result = await this.withClient(async (client) => await client.restoreTable(table, backup, options));
-    this.clearSchemaCache(result.table);
-    return result;
+  restoreTable(table: string, backup: string, options: { as?: string } = {}): Promise<ChunkRestoreResult> {
+    const as = options.as;
+    return this.tableStatement([as ?? table], (client) => client.restoreTable(table, backup, { as }));
   }
 
   reloadTls(): Promise<void> {
@@ -606,57 +593,63 @@ export class ChunkPool {
     return this.withClient(async (client) => await client.listUsers());
   }
 
-  // A table statement changes the schema every pooled connection cached.
-  private async tableStatement(name: string, statement: (client: ChunkClient) => Promise<void>): Promise<void> {
-    try {
-      await this.withClient(statement);
-    } finally {
-      this.clearSchemaCache(name);
-    }
+  // Drain older leases before the mutation and invalidate before admitting later leases.
+  private tableStatement<T>(tables: readonly string[] | undefined, statement: (client: ChunkClient) => Promise<T>): Promise<T> {
+    return this.withLease(async (client) => {
+      try {
+        return await statement(client);
+      } finally {
+        if (tables === undefined) this.clearSchemaCache();
+        else for (const table of tables) this.clearSchemaCache(table);
+      }
+    }, true);
   }
 
   private createClient(): ChunkClient {
     const client = new ChunkClient(this.clientOptions);
+    client[kPoolSchemaChanges](false);
     this.clients.add(client);
     return client;
   }
 
-  private async acquire(): Promise<ChunkClient> {
+  private async acquire(exclusive: boolean): Promise<ChunkClient> {
     if (this.closing) {
       throw new ChunkConnectionError("pool is closing", { phase: "connect" });
     }
 
     if (this.waiters.length === 0) {
-      const idleClient = this.idleClients.shift();
-      if (idleClient !== undefined) {
-        return await this.activateClient(idleClient);
-      }
-      if (this.clients.size < this.options.maxConnections) {
-        return await this.activateClient(this.createClient());
-      }
+      const client = this.availableClient(exclusive);
+      if (client !== undefined) return this.activateClient(client, exclusive);
     }
 
-    return await this.enqueueWaiter();
+    return await this.enqueueWaiter(exclusive);
   }
 
-  private async activateClient(client: ChunkClient): Promise<ChunkClient> {
+  private availableClient(exclusive: boolean): ChunkClient | undefined {
+    if (this.exclusiveLease || (exclusive && (this.activeLeases !== 0 || this.drainingCloses !== 0))) return undefined;
+    return this.idleClients.shift() ?? (this.clients.size < this.options.maxConnections ? this.createClient() : undefined);
+  }
+
+  private async activateClient(client: ChunkClient, exclusive: boolean): Promise<ChunkClient> {
     this.activeLeases += 1;
+    this.exclusiveLease = exclusive;
     try {
       await client.connect();
+      if (exclusive) client[kPoolSchemaChanges](true);
       return client;
     } catch (error) {
       this.activeLeases -= 1;
+      this.exclusiveLease = false;
       this.clients.delete(client);
       await this.drainClient(client);
-      this.maybeFinishClose();
-      this.pumpWaiters();
       throw error;
     }
   }
 
-  private async enqueueWaiter(): Promise<ChunkClient> {
+  private async enqueueWaiter(exclusive: boolean): Promise<ChunkClient> {
     return await new Promise<ChunkClient>((resolve, reject) => {
       const waiter: Waiter = {
+        exclusive,
         timer: setTimeout(() => {
           const index = this.waiters.indexOf(waiter);
           if (index !== -1) {
@@ -668,6 +661,7 @@ export class ChunkPool {
               { phase: "timeout", command: "ACQUIRE" },
             ),
           );
+          this.pumpWaiters();
         }, this.options.acquireTimeoutMs),
         resolve,
         reject,
@@ -684,40 +678,18 @@ export class ChunkPool {
     }
 
     while (this.waiters.length > 0) {
-      let client: ChunkClient | null = null;
-
-      const idleClient = this.idleClients.shift();
-      if (idleClient !== undefined) {
-        client = idleClient;
-      } else if (this.clients.size < this.options.maxConnections) {
-        client = this.createClient();
-      } else {
-        return;
-      }
+      const client = this.availableClient(this.waiters[0].exclusive);
+      if (client === undefined) return;
 
       const waiter = this.waiters.shift()!;
       clearTimeout(waiter.timer);
-      this.activeLeases += 1;
-
-      const leasedClient = client;
-      void (async () => {
-        try {
-          await leasedClient.connect();
-          waiter.resolve(leasedClient);
-        } catch (error) {
-          this.activeLeases -= 1;
-          this.clients.delete(leasedClient);
-          await this.drainClient(leasedClient);
-          this.maybeFinishClose();
-          waiter.reject(error as Error);
-          this.pumpWaiters();
-        }
-      })();
+      void this.activateClient(client, waiter.exclusive).then(waiter.resolve, waiter.reject);
     }
   }
 
   private async release(client: ChunkClient, discard: boolean): Promise<void> {
     this.activeLeases -= 1;
+    this.exclusiveLease = false;
 
     if (!this.clients.has(client)) {
       this.maybeFinishClose();
@@ -726,37 +698,14 @@ export class ChunkPool {
 
     if (discard || this.closing) {
       this.clients.delete(client);
-      if (!this.closing) {
-        this.pumpWaiters();
-      }
-      await this.drainClient(client);
-      this.maybeFinishClose();
-      return;
-    }
-
-    if (this.waiters.length > 0) {
-      const waiter = this.waiters.shift()!;
-      clearTimeout(waiter.timer);
-      this.activeLeases += 1;
-
-      const leasedClient = client;
-      void (async () => {
-        try {
-          await leasedClient.connect();
-          waiter.resolve(leasedClient);
-        } catch (error) {
-          this.activeLeases -= 1;
-          this.clients.delete(leasedClient);
-          await this.drainClient(leasedClient);
-          this.maybeFinishClose();
-          waiter.reject(error as Error);
-          this.pumpWaiters();
-        }
-      })();
+      const drained = this.drainClient(client);
+      this.pumpWaiters();
+      await drained;
       return;
     }
 
     this.idleClients.push(client);
+    this.pumpWaiters();
     this.maybeFinishClose();
   }
 
@@ -788,6 +737,7 @@ export class ChunkPool {
     } finally {
       this.drainingCloses -= 1;
       this.maybeFinishClose();
+      this.pumpWaiters();
     }
   }
 }

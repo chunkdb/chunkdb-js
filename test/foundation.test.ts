@@ -202,6 +202,7 @@ test("foundation: new WATCH maps, longer envelopes, 3D prefix, bytes tag and nul
     assert.equal(event.kind, "change");
     assert.equal(event.blocks[0].z, 3n); assert.deepEqual(event.blocks[0].after, { id: 7, h: 8 });
     assert.deepEqual(event.tag, Buffer.from("tag")); assert.equal(event.txn, (1n << 64n) - 1n);
+    assert.equal(event.messages, undefined);
     const resync = (await watch.next()).value;
     assert.equal(resync.kind, "resync"); assert.equal(resync.parentEpoch, EPOCH); assert.equal(resync.forkRevision, 2n);
   } finally { await watch?.close(); await client.close(); await server.close(); }

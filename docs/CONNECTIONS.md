@@ -55,7 +55,7 @@ try {
   await pool.withClient((client) => client.migrate([{
     name: "world_js_table",
     statement: "CREATE TABLE world_js (id u16, light u4 DEFAULT 15) CHUNK 16 x 16",
-  }]));
+  }]), { schemaChanges: true });
   await Promise.all([pool.setBlock(2, 0, { id: 2 }), pool.setBlock(3, 0, { id: 3 })]);
   console.log((await pool.getBlock(2, 0))?.id);
 } finally {
@@ -67,9 +67,13 @@ try {
 2
 ```
 
-`pool.withClient(fn)` lends one connection for several operations.
+`pool.withClient(fn)` lends one connection for several operations. Await the leased client's operations before returning from the callback.
 `pipelineDepth` and `pipelineBytes` apply to each leased connection.
 `pool.transaction(fn)` keeps one connection throughout the callback.
+`pool.execute()` accepts standalone statements. Use `pool.transaction()` and `pool.watch()` for those sessions, or open a dedicated client for raw session control.
+Pool schema methods and schema changes through `pool.execute()` wait for earlier leases to finish and hold later leases until the caches are invalidated.
+Use `pool.withClient(fn, { schemaChanges: true })` when a callback needs to change schemas or run migrations. It holds the pool exclusively until the callback finishes. Use the supplied client for all calls within that callback.
+Both `client.execute()` and `pool.execute()` refuse `BACKUP STREAM`. Use `backup(destination)` for server-side backup.
 Closing a client or pool is final; create a new instance afterward.
 
 ## Timeouts and TLS
@@ -83,7 +87,7 @@ The client does not replay operations after connection loss.
 A request whose connection is lost or times out after it was written fails with `ChunkConnectionError`, `ChunkTlsError` or `ChunkTimeoutError` whose `retryClass` is `"unknown_outcome"`: it may have applied, so check before you repeat it.
 Inside a transaction only `COMMIT` fails that way; the server rolls back the statements before it when the connection closes.
 A request that was not written yet fails without a `retryClass`.
-An error reply that closes the connection is delivered to its matching request. The client fails the rest of that pipeline and discards requests still waiting to be written. A later call can open a new connection.
+When a reply identifies that the server closed the connection, the matching request receives its server error. Later requests in that pipeline fail as unexecuted, with no `retryClass`, even if their bytes were already written. Their errors carry the triggering server error as `cause`. A later call can open a new connection.
 A malformed wire reply closes the connection. Sent requests whose outcome is uncertain can also report `retryClass` `"unknown_outcome"` on a `ChunkProtocolError`.
 
 Set `helloOptions.statement_timeout_ms` to an integer from 0 through 86400000 to bound server statement execution.
@@ -122,7 +126,7 @@ On TLS 1.2 a server certificate signed with Ed25519 or Ed448 defines no binding,
 | Error | Meaning and action |
 |---|---|
 | `ChunkAuthError` | Check the user and password; for `reason` `channel_binding` see [channel binding](#channel-binding). |
-| `ChunkPermissionError` | Inspect `serverMessage` for the required right and table. |
+| `ChunkPermissionError` | Inspect `rights` and `rightsOn` for the required grants and their scope. |
 | `ChunkVersionMismatchError` | Re-read the chunk; `currentVersion` identifies its current state. |
 | `ChunkSchemaMismatchError` | Re-read the schema; `currentSchemaVersion` identifies its current layout. |
 | `ChunkConflictError` | The transaction helper reruns its callback; inspect `reason`. |

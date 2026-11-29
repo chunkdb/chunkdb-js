@@ -35,9 +35,10 @@ false
 
 ## Acknowledgments
 
-`listSlots(table?, prefix?)` returns `{ table, name, epoch, acked, revision, lagRevisions, retainedBytes, attached, lost, filters, lostReason, owner }`; `prefix` lists only slots whose names start with it.
+`listSlots(table?, prefix?)` returns `{ table, name, epoch, acked, revision, lagRevisions, retainedBytes, attached, peer, lastAckMs, lost, filters, lostReason, owner }`. `prefix` lists slots whose names start with it.
 `revision` is the durable revision recorded for the table's slots, `lagRevisions` how far `acked` is below it, and `attached` is true while a watch holds the slot.
-`filters` contains `area`, `columns`, aligned stable `columnIds`, `noBefore` and `chunks`.
+`peer` is the active watch's address and port, or null when hidden or inactive. `lastAckMs` is the bigint number of milliseconds since that watch's last accepted ACK, or null before its first ACK or while inactive.
+`filters` contains `area`, `areas`, `columns`, aligned stable `columnIds`, `noBefore` and `chunks`. `areas` lists every inclusive area and is null for an unfiltered slot. `area` contains the bounds only for a single-area slot. Older servers can omit `areas`, `peer` and `lastAckMs`.
 Area coordinates and column IDs are bigint; a dropped column keeps its ID with a null display name.
 `lostReason` is null for live slots; known loss reasons are `retention_limit` and `schema_filter`.
 `owner` is shown to that user, to users with MANAGES USERS and to everyone on a server started with `--auth none`, and is null otherwise.
@@ -46,7 +47,7 @@ Area coordinates and column IDs are bigint; a dropped column keeps its ID with a
 `ChunkWatch.ack(revision)` accepts a uint64 revision through the starting position or last application-delivered change, chunks or progress event. `ChunkResumableWatch.ack(position)` also checks the epoch.
 Fully parsed but queued events cannot advance this bound.
 Schema, resync, catalog and unknown pushes do not advance it.
-The promise resolves when the write to the socket completes. The server accepts and publishes ACKs asynchronously.
+The promise resolves when the write to the socket completes. The server accepts and publishes ACKs asynchronously. A refused ACK, including `RATE_LIMITED`, rejects a subsequent `next()` with command `ACK`. You can continue reading afterward.
 
 Persist consumer output and its position atomically before acknowledging.
 After disconnects, resume from that stored position.
@@ -55,6 +56,8 @@ Acknowledging alone cannot make external output atomic.
 
 `close()` sends `UNWATCH`, waits for acknowledgment and persists accepted slot acknowledgments.
 It discards queued acknowledgment rejections while closing.
+If the connection drops after an ACK was requested and before UNWATCH confirms, `close()` rejects. A resumable watch can still reconnect from the saved slot position and reissue the ACK before closing.
+If the server sends an indistinguishable ACK or UNWATCH rate-limit refusal and never confirms UNWATCH, `close()` fails at the command timeout.
 Breaking out of `for await` also closes the watch.
 After a crash, skip changes you already applied using your stored position.
 

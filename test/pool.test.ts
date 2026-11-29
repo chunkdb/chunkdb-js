@@ -1,15 +1,23 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import net, { type Socket } from "node:net";
+import { setImmediate as nextTurn } from "node:timers/promises";
 
 import {
   ChunkClient,
   ChunkConnectionError,
+  ChunkProtocolError,
   ChunkTimeoutError,
   ChunkPool,
   connectPool,
 } from "../src/index";
-import { FAKE_HELLO } from "./fake-server";
+import { describeReply, FAKE_HELLO, startFakeServer } from "./fake-server";
+
+function gate() {
+  let open!: () => void;
+  const wait = new Promise<void>((resolve) => { open = resolve; });
+  return { wait, open };
+}
 
 function wait(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -201,6 +209,167 @@ test("ChunkPool reuses one socket for sequential work", async () => {
   } finally {
     await server.close();
   }
+});
+
+test("pool.execute rejects session and streaming statements before acquiring a connection", async () => {
+  const server = await startFakeServer(({ line }) => line === "HELLO 3" ? FAKE_HELLO : "+PONG\r\n");
+  const pool = new ChunkPool({ port: server.port, maxConnections: 1 });
+  try {
+    for (const statement of ["BEGIN", " \tbegin read only", "COMMIT", "ROLLBACK", "WATCH t",
+      "WATCH CATALOG", "UNWATCH", "ACK 1", "HELLO 3", "AUTH $1"]) {
+      await assert.rejects(pool.execute(statement), (error: unknown) => error instanceof ChunkProtocolError &&
+        error.phase === "request");
+    }
+    assert.equal(server.connections, 0);
+    assert.deepEqual(await pool.execute("PING"), { type: "simple", value: "PONG" });
+    assert.deepEqual(server.requests.map(({ line }) => line), ["HELLO 3", "PING"]);
+  } finally { await pool.close(); await server.close(); }
+});
+
+test("BACKUP STREAM directs pool and client callers to server-side backup before sending", async () => {
+  const server = await startFakeServer(() => { throw new Error("unexpected connection"); });
+  const pool = new ChunkPool({ port: server.port, maxConnections: 1 });
+  const client = new ChunkClient({ port: server.port });
+  try {
+    for (const api of [pool, client]) {
+      await assert.rejects(api.execute(" \tBaCkUp\tStReAm"), (error: unknown) =>
+        error instanceof ChunkProtocolError && error.phase === "request" && error.command === "BACKUP STREAM" &&
+        error.message.includes("backup(destination)"));
+    }
+    assert.equal(server.connections, 0);
+  } finally { await pool.close(); await client.close(); await server.close(); }
+});
+
+const restoreAs = "RESTORE TABLE source FROM 'backup AS literal' AS t";
+const restored = "%6\r\n$5\r\ntable\r\n$1\r\nt\r\n" +
+  `$5\r\nepoch\r\n$32\r\n${"a".repeat(32)}\r\n$12\r\nparent_epoch\r\n$32\r\n${"b".repeat(32)}\r\n` +
+  "$13\r\nfork_revision\r\n:1\r\n$5\r\nfiles\r\n:2\r\n$5\r\nbytes\r\n:1024\r\n";
+
+for (const [statement, tables, changes, reply] of [
+  ["ALTER TABLE t RENAME TO other", ["t", "other"], ["t", "other"], "+OK\r\n"],
+  ["SWAP TABLES t, other", ["t", "other"], ["t", "other"], "+OK\r\n"],
+  [restoreAs, ["t"], ["t"], restored],
+  ["RECOVER TABLE t", ["t", "other"], ["t"], "+OK\r\n"],
+  ["MIGRATE 'both' ALTER TABLE t ADD COLUMN v u8; ALTER TABLE other ADD COLUMN v u8",
+    ["t", "other"], ["t", "other"], "+applied\r\n"],
+  ["RESTORE TABLE t FROM 'backup'", ["t"], ["t"], "-ERR OUTCOME_UNKNOWN reason=outcome_unknown stage=directory_sync\r\n"],
+] as const) {
+  test(`pool.execute invalidates cached schemas on every lease after ${statement}`, async () => {
+    const descriptions = new Map<string, number>();
+    const isRestore = statement.startsWith("RESTORE TABLE ");
+    let destinationExists = true;
+    const server = await startFakeServer(({ line }) => {
+      if (line === "HELLO 3") return FAKE_HELLO;
+      if (line.startsWith("DESCRIBE ")) {
+        const table = line.slice("DESCRIBE ".length);
+        if (table === "t" && !destinationExists) return "-ERR NO_TABLE reason=no_table missing table\r\n";
+        descriptions.set(table, (descriptions.get(table) ?? 0) + 1);
+        return describeReply("u8").replace("$1\r\nt\r\n", `$${table.length}\r\n${table}\r\n`);
+      }
+      if (line.startsWith("GET BLOCK ")) return "_\r\n";
+      if (line === statement) {
+        if (isRestore) {
+          assert.equal(destinationExists, false);
+          destinationExists = true;
+        }
+        return reply;
+      }
+      throw new Error(line);
+    });
+    const pool = new ChunkPool({ port: server.port, maxConnections: 2 });
+    const readBoth = () => pool.withClient((first) => pool.withClient(async (second) => {
+      for (const table of tables) {
+        assert.deepEqual(await Promise.all([first.getBlock(0, 0, { table }), second.getBlock(0, 0, { table })]), [null, null]);
+      }
+    }));
+    try {
+      await readBoth();
+      for (const table of tables) assert.equal(descriptions.get(table), 2);
+      if (isRestore) destinationExists = false; // An external DROP leaves both cached layouts in place.
+      if (reply.startsWith("-ERR")) await assert.rejects(pool.execute(statement), { serverCode: "OUTCOME_UNKNOWN" });
+      else {
+        const result = await pool.execute(statement);
+        if (statement === restoreAs) {
+          assert.equal(result.type, "map");
+          assert.equal(result.entries.length, 6);
+        }
+      }
+      await readBoth();
+      for (const table of tables) assert.equal(descriptions.get(table), changes.some((changed) => changed === table) ? 4 : 2);
+      assert.equal(server.connections, 2);
+    } finally { await pool.close(); await server.close(); }
+  });
+}
+
+for (const route of ["raw", "typed", "leased"]) {
+  test(`pool drains old typed writes before a ${route} SWAP and releases new writes with fresh layouts`, { timeout: 5000 }, async (t) => {
+    const oldEntered = gate(), finishOld = gate(), swapEntered = gate(), finishSwap = gate();
+    const old = "SET BLOCK 0 0 IN t h = $1";
+    const later = "SET BLOCK 1 0 IN t h = $1";
+    const swap = "SWAP TABLES t, other";
+    const encoded: bigint[] = [];
+    let swapped = false;
+    const server = await startFakeServer(async ({ line, frames }) => {
+      if (line === "HELLO 3") return FAKE_HELLO;
+      if (line === "DESCRIBE t") return describeReply(swapped ? "u64" : "f64");
+      if (line === old || line === later) {
+        if (line === old) { oldEntered.open(); await finishOld.wait; }
+        encoded.push(swapped ? frames[0]!.readBigUInt64LE() : BigInt(frames[0]!.readDoubleLE()));
+        return ":1\r\n";
+      }
+      if (line === swap) {
+        swapped = true;
+        swapEntered.open();
+        await finishSwap.wait;
+        return "+OK\r\n";
+      }
+      throw new Error(line);
+    });
+    const pool = await connectPool({ port: server.port, maxConnections: 2, minConnections: 2 });
+    try {
+      await pool.withClient((first) => pool.withClient(async (second) => {
+        await Promise.all([first.describe("t"), second.describe("t")]);
+      }));
+      const write = t.mock.method(net.Socket.prototype, "write");
+      const sent = () => write.mock.calls.flatMap(({ this: socket, arguments: args }) =>
+        socket instanceof net.Socket && socket.remotePort === server.port && Buffer.isBuffer(args[0])
+          ? [args[0].toString("utf8").split("\r\n", 1)[0]] : []);
+      const first = pool.setBlock(0, 0, { h: 1 }, { table: "t" });
+      await oldEntered.wait;
+      const ddl = route === "typed" ? pool.swapTables("t", "other") : route === "leased"
+        ? pool.withClient((client) => client.execute(swap), { schemaChanges: true }) : pool.execute(swap);
+      const second = pool.setBlock(1, 0, { h: 1 }, { table: "t" });
+      const results = Promise.allSettled([first, ddl, second]);
+      await nextTurn();
+      assert.deepEqual(sent(), [old]);
+      finishOld.open();
+      await swapEntered.wait;
+      await nextTurn();
+      assert.deepEqual(sent(), [old, swap]);
+      finishSwap.open();
+      assert.deepEqual((await results).map(({ status }) => status), ["fulfilled", "fulfilled", "fulfilled"]);
+      assert.deepEqual(sent(), [old, swap, "DESCRIBE t", later]);
+      assert.deepEqual(encoded, [1n, 1n]);
+      assert.equal(server.connections, 2);
+    } finally {
+      finishOld.open();
+      finishSwap.open();
+      await pool.close();
+      await server.close();
+    }
+  });
+}
+
+test("a shared lease refuses raw and typed schema changes", async () => {
+  const server = await startFakeServer(({ line }) => line === "HELLO 3" ? FAKE_HELLO : "+OK\r\n");
+  const pool = new ChunkPool({ port: server.port, maxConnections: 2 });
+  try {
+    await pool.withClient(async (client) => {
+      await assert.rejects(client.execute("SWAP TABLES t, other"), /schema changes require a pool schema method/);
+      await assert.rejects(client.swapTables("t", "other"), /schema changes require a pool schema method/);
+    });
+    assert.deepEqual(server.requests.map(({ line }) => line), ["HELLO 3"]);
+  } finally { await pool.close(); await server.close(); }
 });
 
 test("ChunkPool caps concurrent sockets at maxConnections", async () => {

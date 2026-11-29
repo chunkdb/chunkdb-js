@@ -8,7 +8,7 @@ Known array prefixes accept trailing fields, including nested entries and rows.
 Known map fields decode independently of unknown keys.
 Unknown push kinds are fully consumed and ignored; they cannot take an ordinary request's reply or change ACK eligibility.
 An error reply only answers a whole statement; one nested inside an array, map or push fails with `ChunkProtocolError`.
-An ordinary error reply uses its request's place in the pipeline. A reply that indicates connection closure ends reply matching on that connection.
+An ordinary error reply uses its request's place in the pipeline. The server's closing reasons and their reply codes end matching on that connection. Older replies with an absent or generic reason can use the original exact framing, request-budget or kill diagnostics. Ambiguous replies use normal transport-loss handling.
 See [pipelining](CONNECTIONS.md#pipelining) for the connection bounds and failure behavior.
 
 An unknown column type returns raw bytes for that row column while known neighbors stay typed.
@@ -28,7 +28,9 @@ Compare chunk versions only within the same table epoch; revisions can have gaps
 
 `replaceAreas` sends `WATCH AREA` on an ordinary watch when HELLO advertises `watch_area_replace`. The position map arrives after old-filter pushes. The client tracks that cut in delivery order before it advances an ordinary watch's resume position. [Replace watched areas](CHANGE_FEED.md#replace-watched-areas)
 
-Slot WATCH reconnects omit `AFTER` and use the slot's server position. ACK has no success frame. The resumable iterator uses the application's ACK calls to remember applied revisions during reattachment. [Durable slots](SLOTS.md#acknowledgments)
+Slot WATCH reconnects omit `AFTER` and use the slot's server position. ACK has no success frame. A validation or rate-limit refusal of a written ACK is reported by the iterator. The resumable iterator uses the application's ACK calls to remember applied revisions during reattachment. [Durable slots](SLOTS.md#acknowledgments)
+
+When HELLO advertises `messages`, the optional field after the change or CHUNKS prefix holds the commit's published message. The reader checks the 16 KiB payload bound from the bulk header before decoding it.
 
 ## Parameters
 

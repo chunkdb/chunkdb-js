@@ -60,3 +60,30 @@ test("every server error code decodes to its own class", async () => {
     await client.close();
   } finally { await server.close(); }
 });
+
+test("permission denials use their grant and table keys with a narrow legacy fallback", async () => {
+  const cases = [
+    { detail: "right=WRITE table=t reason=permission_denied localized text", rights: ["WRITE"], table: "t" },
+    { detail: "right=MONITOR%20or%20ADMIN table=* wording changed", rights: ["MONITOR", "ADMIN"], table: "*" },
+    { detail: "right=(MONITOR%20or%20ADMIN)%20and%20MANAGES%20USERS table=* wording changed",
+      rights: ["(MONITOR or ADMIN) and MANAGES USERS"], table: "*" },
+    { detail: "right=MANAGES%20USERS table= WRITE on another", rights: ["MANAGES USERS"], table: undefined },
+    { detail: "table=actual READ on legacy", rights: ["READ"], table: "actual" },
+    { detail: "MONITOR or ADMIN on *", rights: ["MONITOR", "ADMIN"], table: "*" },
+    { detail: "MANAGES USERS", rights: ["MANAGES USERS"], table: undefined },
+    { detail: "MONITOR or ADMIN on *, and MANAGES USERS for a watch that shows users", rights: [], table: undefined },
+  ];
+  const server = await startFakeServer(({ line }) => line === "HELLO 3" ? FAKE_HELLO :
+    `-ERR PERMISSION_DENIED ${cases[Number(line)].detail}\r\n`);
+  const client = new chunk.ChunkClient({ port: server.port });
+  try {
+    for (const [i, expected] of cases.entries()) {
+      await assert.rejects(client.execute(String(i)), (error: unknown) => {
+        assert.ok(error instanceof chunk.ChunkPermissionError);
+        assert.deepEqual(error.rights, expected.rights);
+        assert.equal(error.rightsOn, expected.table);
+        return true;
+      });
+    }
+  } finally { await client.close(); await server.close(); }
+});

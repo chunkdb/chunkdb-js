@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { once } from "node:events";
+import { createInterface } from "node:readline";
 
 import { startScramLogin } from "../src/scram";
 import { testTlsFiles, type TestCertificateKind } from "./tls-cert";
@@ -113,50 +114,61 @@ async function assertServerSpeaksProtocol3(host: string, port: number, user: str
   });
 }
 
-async function pickFreePort(): Promise<number> {
-  return await new Promise<number>((resolve, reject) => {
-    const server = net.createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      if (address === null || typeof address === "string") {
-        reject(new Error("failed to determine free port"));
+export function readyServerPort(line: string, tlsEnabled: boolean): number | undefined {
+  const fields = / INFO server pid=\d+ ready to accept connections(?: |$)(.*)$/.exec(line)?.[1];
+  if (fields === undefined) return undefined;
+  const port = Number(/(?:^| )port=(\d+)(?: |$)/.exec(fields)?.[1]);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`invalid port in chunkdb readiness line: ${line}`);
+  }
+  const transport = /(?:^| )protocol=(\S+)/.exec(fields)?.[1];
+  const expected = tlsEnabled ? "tls" : "tcp";
+  if (transport !== expected) {
+    throw new Error(`expected ${expected} in chunkdb readiness line: ${line}`);
+  }
+  return port;
+}
+
+function waitForServerPort(child: StartedServer["process"], tlsEnabled: boolean): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    let lastLine = "";
+    const cleanup = () => {
+      clearTimeout(timer);
+      lines.off("line", onLine);
+      lines.close();
+      child.stdout.resume();
+      child.off("error", onError);
+      child.off("close", onClose);
+    };
+    const onError = (error: Error) => {
+      cleanup();
+      reject(error);
+    };
+    const onClose = (code: number | null, signal: NodeJS.Signals | null) => {
+      onError(new Error(`chunkdb exited before reporting readiness (code ${code}, signal ${signal}). Last stdout line: ${lastLine}`));
+    };
+    const onLine = (line: string) => {
+      lastLine = line;
+      let port: number | undefined;
+      try {
+        port = readyServerPort(line, tlsEnabled);
+      } catch (error) {
+        cleanup();
+        reject(error);
         return;
       }
-      const { port } = address;
-      server.close((error) => {
-        if (error) {
-          reject(error);
-          return;
-        }
-        resolve(port);
-      });
-    });
+      if (port === undefined) return;
+      cleanup();
+      resolve(port);
+    };
+    const timer = setTimeout(() => {
+      onError(new Error(`chunkdb did not report readiness within 5000 ms. Last stdout line: ${lastLine}`));
+    }, 5000);
+    child.once("error", onError);
+    child.once("close", onClose);
+    lines.on("line", onLine);
   });
-}
-
-function wait(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function waitForServer(host: string, port: number): Promise<void> {
-  const deadline = Date.now() + 5000;
-  while (Date.now() < deadline) {
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const socket = net.connect({ host, port });
-        socket.once("connect", () => {
-          socket.end();
-          resolve();
-        });
-        socket.once("error", reject);
-      });
-      return;
-    } catch {
-      await wait(100);
-    }
-  }
-  throw new Error(`server did not start on ${host}:${port}`);
 }
 
 function removeServerFiles(dataDir: string): void {
@@ -180,18 +192,16 @@ export async function startServer(options: {
   const binary = path.resolve(resolveServerBinary(tlsEnabled));
   assert.ok(fs.existsSync(binary), `server binary not found: ${binary}`);
   const host = "127.0.0.1";
-  const port = await pickFreePort();
   const auth = options.auth ?? "users";
   const user = auth === "users" ? "admin" : "";
   const password = auth === "users" ? "admin p@ss:word/1" : "";
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "chunkdb-node-sdk-"));
   const scheme = tlsEnabled ? "chunks" : "chunk";
   const credentials = user === "" ? "" : `${user}:${encodeURIComponent(password)}@`;
-  const uri = `${scheme}://${credentials}${host}:${port}/`;
 
   const args = [
     "--listen-uri",
-    `${scheme}://${host}:${port}/`,
+    `${scheme}://${host}:0/`,
     "--data-dir",
     dataDir,
     "--durability",
@@ -199,7 +209,7 @@ export async function startServer(options: {
     "--workers",
     "2",
     "--log-level",
-    "warn",
+    "info",
   ];
   if (options.slotMaxBytes !== undefined) args.push("--slot-max-bytes", String(options.slotMaxBytes));
   if (options.feedLingerMs !== undefined) args.push("--feed-linger-ms", String(options.feedLingerMs));
@@ -227,19 +237,22 @@ export async function startServer(options: {
     stdio: ["ignore", "pipe", "pipe"],
   });
 
-  child.stderr.on("data", () => {});
-  child.stdout.on("data", () => {});
+  child.stderr.resume();
 
+  let port: number;
   try {
-    await once(child, "spawn");
-    await waitForServer(host, port);
+    port = await waitForServerPort(child, tlsEnabled);
     // The plaintext probe cannot speak TLS; the non-TLS suites already exercise
     // the same binary, so a TLS-only mismatch still surfaces there.
     if (!tlsEnabled) {
       await assertServerSpeaksProtocol3(host, port, user);
     }
   } catch (error) {
-    child.kill("SIGKILL");
+    if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+      const exited = once(child, "exit");
+      child.kill("SIGKILL");
+      await exited;
+    }
     removeServerFiles(dataDir);
     throw new Error(`failed to start chunkdb test server ${binary}`, { cause: error });
   }
@@ -253,7 +266,7 @@ export async function startServer(options: {
     password,
     dataDir,
     tls: tlsEnabled,
-    uri,
+    uri: `${scheme}://${credentials}${host}:${port}/`,
     async stop() {
       // Remove the data directory only after the server has exited: a server
       // still shutting down keeps writing files into it.

@@ -159,6 +159,32 @@ test("a CONFLICT at COMMIT runs the callback again", async () => {
   }
 });
 
+for (const reason of ["duration", "history_limit", "table_changed"]) {
+  test(`a read-only transaction reruns after ${reason} conflict`, async () => {
+    let secondReads = 0;
+    const { server, statements } = await startTxServer(({ line }) => {
+      if (line === "COMMIT") return "_\r\n";
+      if (line.startsWith("GET BLOCK 1 1") && ++secondReads === 1) return `-ERR CONFLICT reason=${reason} transaction ended\r\n`;
+      return null;
+    });
+    const client = new ChunkClient({ port: server.port, table: "t" });
+    try {
+      let runs = 0;
+      assert.equal(await client.transaction(async (tx) => {
+        runs += 1;
+        assert.deepEqual(await tx.getBlock(0, 0), { id: 7, h: 2.5 });
+        assert.deepEqual(await tx.getBlock(1, 1), { id: 7, h: 2.5 });
+      }, { readOnly: true, retries: 1 }), null);
+      assert.equal(runs, 2);
+      assert.equal(secondReads, 2);
+      assert.deepEqual(statements(), [
+        "BEGIN READ ONLY", "DESCRIBE t", "GET BLOCK 0 0 FROM t COLUMNS id, h", "GET BLOCK 1 1 FROM t COLUMNS id, h", "ROLLBACK",
+        "BEGIN READ ONLY", "GET BLOCK 0 0 FROM t COLUMNS id, h", "GET BLOCK 1 1 FROM t COLUMNS id, h", "COMMIT",
+      ]);
+    } finally { await client.close(); await server.close(); }
+  });
+}
+
 test("a CONFLICT stops after the retry limit with ChunkConflictError", async () => {
   const { server, statements } = await startTxServer((request) =>
     request.line === "COMMIT" ? "-ERR CONFLICT history_limit the table kept too many chunk states\r\n" : null,
@@ -457,7 +483,7 @@ test("misuse is refused before anything is sent", async () => {
 test("a lost connection fails the transaction and nothing goes to a new connection", async () => {
   const { server, lines } = await startTxServer((request) => {
     if (request.line.startsWith("GET")) {
-      return "-ERR BAD_REQUEST the frame is too long\r\n";
+      return "-ERR PROTOCOL reason=parameter_frame_limit the frame is too long\r\n";
     }
     return null;
   });
@@ -473,7 +499,7 @@ test("a lost connection fails the transaction and nothing goes to a new connecti
       (error: unknown) => error instanceof ChunkConnectionError && /server rolled the transaction back/.test(error.message),
     );
     assert.equal(runs, 1);
-    // BAD_REQUEST closed the connection; the write was not sent anywhere.
+    // PROTOCOL closed the connection; the write was not sent anywhere.
     assert.ok(!lines.some((l) => l.line.startsWith("SET")));
     assert.ok(!lines.some((l) => l.line === "COMMIT"));
     // The client reconnects for the next call.
