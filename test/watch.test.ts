@@ -118,6 +118,7 @@ for (const kind of ["change", "chunks"] as const) {
       assert.deepEqual(value.messages, [{ channel: "jobs.ready", payload }]);
       const empty = await watch.next();
       assert.equal(empty.done, false);
+      assert.equal(empty.value.kind, kind);
       assert.equal(empty.value.position.revision, 3n);
       assert.deepEqual(empty.value.messages, [{ channel: "jobs.empty", payload: Buffer.alloc(0) }]);
       await watch.close();
