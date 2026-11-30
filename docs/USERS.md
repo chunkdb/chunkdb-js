@@ -52,7 +52,7 @@ See the [server users guide](https://github.com/chunkdb/chunkdb/blob/main/docs/U
 ## Server rights and prefixes
 
 `grant("READ", "tenant1_*", user)` covers every table whose name starts with `tenant1_`, future tables included; prefix and `"*"` grants stay when a table is dropped.
-MONITOR, BACKUP and REPLICATION are server rights granted on `"*"`. MONITOR can read metrics, status, every connection, every table's stats and slots, and the catalog watch. BACKUP can take backups and restore a table under a name it has ADMIN on. REPLICATION authorizes replication watches and APPLY.
+MONITOR, BACKUP and REPLICATION are server rights granted on `"*"`. MONITOR can read metrics, status, every connection, every table's stats and slots, and the catalog watch. BACKUP can take backups and restore a table under a name it has ADMIN on. REPLICATION is required to create a follower, open a replication watch, or run APPLY.
 `listUsers()` reports them in `serverRights`.
 `ChunkPermissionError` reports grant alternatives in `rights`, such as `["MONITOR", "ADMIN"]`, and preserves a combined grant requirement as one expression. `rightsOn` is the table, prefix or `"*"` when the server supplies a scope. With older servers these fields are inferred only from simple grant diagnostics.
 

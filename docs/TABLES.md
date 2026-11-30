@@ -64,7 +64,7 @@ On a primary table, the server sweeps blocks whose expiry column holds a positiv
 
 Use [secondary indexes](INDEXES.md) for reads by block value.
 
-To create a follower, pass the primary's epoch as `follower` in the table definition. `describe().options.follower` is true on followers. See [watch replication](CHANGE_FEED.md#watch-replication) for server rights and applying commits.
+To create a follower, pass the primary's epoch as `follower` in the table definition. The login needs ADMIN on the destination table and REPLICATION on `*`. The destination server needs `feed_slots` enabled. `describe().options.follower` is true on followers. See [watch replication](CHANGE_FEED.md#watch-replication) for applying commits.
 
 `listTables()` lists tables visible to you.
 `swapTables(first, second)` exchanges two table names; `recoverTable(name)` serves a fenced table again.
@@ -75,9 +75,10 @@ Dropping a table removes its specific grants. SWAP TABLES, RENAME TO, RESTORE TA
 
 Fence the former primary against writes and stop incoming replication before promoting a follower. Open a connection directly to the follower using one address and run `promoteTable(table)` with table ADMIN. The server needs the `table_lineage` feature, exclusive writer access and space for a private copy of the table.
 
-Try promotion on an empty follower using a sample source epoch.
+Try promotion on the fresh [quick-start server](../README.md#first-write-and-read) as `admin`. The example grants `admin` REPLICATION so it can create an empty follower with a sample source epoch.
 
 ```ts docs-check
+await client.grant("REPLICATION", "*", "admin");
 const sourceEpoch = "0123456789abcdef0123456789abcdef";
 await client.createTable("world_follower", {
   columns: [{ name: "id", type: "u16" }],
