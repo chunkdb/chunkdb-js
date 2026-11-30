@@ -109,35 +109,31 @@ Create a slot with 1 through 256 partitions, then select a distinct set of zero-
 
 Create a slot with at least two partitions. Each worker supplies a distinct member name and the same positive acknowledgment timeout on every join. The server selects the partitions. `watch.assignment` reports the sorted partition numbers and the opaque `generation` for that watch. Calls to `ack(revision)` send that generation automatically.
 
-Use your application's `saveOutputAndPosition` to persist each eligible event's output and position before acknowledging it.
+This example joins with one worker and processes one change. Persist your application's output and position together before acknowledging each processed event.
 
-```ts
-import { ChunkSlotAckUnconfirmedError, ChunkSlotRebalancedError } from "@chunkdb/client";
-
-const watch = await client.watchSlotMember("world_js", "workers", "worker_a", { ackTimeoutMs: 30000 });
+```ts docs-check
+await client.createSlot("world_js", "member_workers", { partitions: 4 });
+const memberWatch = await client.watchSlotMember("world_js", "member_workers", "worker_a", { ackTimeoutMs: 30000 });
 try {
-  for await (const event of watch) {
-    if (event.kind === "rebalance") {
-      console.log("Saved position", event.position);
-      continue;
-    }
-    if (event.kind !== "change" && event.kind !== "chunks" && event.kind !== "progress") continue;
-    await saveOutputAndPosition(event);
-    try {
-      await watch.ack(event.position.revision);
-    } catch (error) {
-      if (!(error instanceof ChunkSlotRebalancedError)) throw error;
-      // Continue reading so the iterator can deliver the rebalance.
-    }
+  console.log("assigned", memberWatch.assignment?.partitions.join(", "));
+  await client.setBlock(2, 0, { id: 9, light: 11 });
+  for await (const event of memberWatch) {
+    if (event.kind === "resync" || event.kind === "rebalance") throw new Error("slot assignment needs recovery");
+    if (event.kind !== "change") continue;
+    console.log(event.blocks[0].after);
+    // Persist consumer output and event.position together before ACK.
+    await memberWatch.ack(event.position.revision);
+    break;
   }
 } finally {
-  try {
-    await watch.close();
-  } catch (error) {
-    if (!(error instanceof ChunkSlotAckUnconfirmedError)) throw error;
-    console.log("ACK may replay", error.requestedRevision, error.position);
-  }
+  await memberWatch.close();
+  await client.dropSlot("world_js", "member_workers");
 }
+```
+
+```output
+assigned 0, 1, 2, 3
+{ id: 9, light: 11 }
 ```
 
 A `rebalance` event ends the old assignment and reports the lowest saved position of its partitions. A change can already be buffered when the rebalance arrives. An ACK fenced by the rebalance rejects with `ChunkSlotRebalancedError`, whose `position` gives the saved position. Continue reading to receive the terminal event. If that saved position is below a requested ACK, `close()` rejects with `ChunkSlotAckUnconfirmedError` even after you read the event. Its `requestedRevision` and `position` identify what may replay. Rejoin with the same member name and timeout for a fresh assignment. A server rejection of an already sent ACK can still surface through `next()`. A lost connection can reserve its assignment for the ACK timeout. See [server member groups](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/feed/member-groups.md).

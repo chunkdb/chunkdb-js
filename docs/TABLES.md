@@ -75,8 +75,26 @@ Dropping a table removes its specific grants. SWAP TABLES, RENAME TO, RESTORE TA
 
 Fence the former primary against writes and stop incoming replication before promoting a follower. Open a connection directly to the follower using one address and run `promoteTable(table)` with table ADMIN. The server needs the `table_lineage` feature, exclusive writer access and space for a private copy of the table.
 
-```ts
-const { epoch, parentEpoch, forkRevision } = await followerClient.promoteTable("world_js");
+Try promotion on an empty follower using a sample source epoch.
+
+```ts docs-check
+const sourceEpoch = "0123456789abcdef0123456789abcdef";
+await client.createTable("world_follower", {
+  columns: [{ name: "id", type: "u16" }],
+  chunk: { width: 16, height: 16 },
+  follower: sourceEpoch,
+});
+const { epoch, parentEpoch, forkRevision } = await client.promoteTable("world_follower");
+console.log("source epoch recorded", parentEpoch === sourceEpoch);
+console.log("new epoch assigned", epoch !== sourceEpoch);
+console.log("fork revision", forkRevision);
+await client.dropTable("world_follower");
+```
+
+```output
+source epoch recorded true
+new epoch assigned true
+fork revision 0n
 ```
 
 The reply also includes the unchanged table name. Read fresh conditional-write versions and establish new slot positions before consuming from the replacement. If promotion raises `OUTCOME_UNKNOWN` with `stage=table_promotion`, recover the table or restart the server, then inspect its role and epoch before retrying. See the [server promotion procedure](https://github.com/chunkdb/chunkdb/blob/main/docs/REPLICATION.md#promote-a-follower).

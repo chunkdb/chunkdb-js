@@ -2,11 +2,14 @@
 
 Use a secondary index to find present blocks by a fixed-width column. Creating or dropping an index requires ADMIN on the table. A server administrator with ADMIN on `*` can enable `secondary_indexes` before creating the first index.
 
-```ts
+Run this after creating `world_js` in the [first write and read](../README.md#first-write-and-read) example.
+
+```ts docs-check
 await client.enableFeature("secondary_indexes");
+await client.setBlock(0, 0, { id: 42, light: 7 });
 await client.createIndex("world_js", "by_id", "id", { ifNotExists: true });
 
-const where = { text: "id = $1", args: [{ column: "id", value: 23 }] };
+const where = { text: "id = $1", args: [{ column: "id", value: 42 }] };
 let after: string | undefined;
 do {
   const page = await client.getBlocksByValue(where, {
@@ -15,6 +18,10 @@ do {
   for (const { x, y, values } of page.rows) console.log(x, y, values);
   after = page.after ?? undefined;
 } while (after !== undefined);
+```
+
+```output
+0n 0n { id: 42, light: 7 }
 ```
 
 Lookup methods require the `block_value_lookup` HELLO feature. Put the preferred indexed comparison first among the condition's top-level AND terms. The server checks the whole condition on its candidates. If it cannot use an index, the call fails unless you pass `allowScan: true`. A transaction uses scans of its snapshot and staged writes, and needs that permission.

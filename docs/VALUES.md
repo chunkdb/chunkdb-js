@@ -236,11 +236,19 @@ Mutations require known column types and reject unknown descriptors before sendi
 
 `setChunkBlocks([cx, cy], edits, options?)` applies up to 1024 edits in one write. Each edit uses global block coordinates within that chunk and must name a different block. For a 3D table, supply three coordinates for the chunk and each edit. Write options such as `ifVersion`, `ifAbsent`, `publish` and `tag` apply to the whole batch. The helper returns the written chunk's version, or stages the edits when used on a transaction handle.
 
-```ts
+```ts docs-check
+await client.setBlock(1, 0, { id: 8, light: 10 });
 await client.setChunkBlocks([0, 0], [
   { kind: "set", point: [0, 0], values: { id: 23, light: 15 } },
   { kind: "delete", point: [1, 0] },
 ]);
+console.log(await client.getBlock(0, 0));
+console.log(await client.getBlock(1, 0));
+```
+
+```output
+{ id: 23, light: 15 }
+null
 ```
 
 See [server block edits](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/chunks/block-edits.md).
@@ -249,8 +257,23 @@ See [server block edits](https://github.com/chunkdb/chunkdb/blob/main/docs/refer
 
 Pass `tag: Uint8Array` to a block or chunk write to attach up to 256 bytes to its commit. An explicit tag, including an empty array, overrides the connection's `helloOptions.default_tag` for a standalone write. Tagging requires the `write_tags` feature. Change and CHUNKS events report the result as a Buffer or null.
 
-```ts
-await client.setBlock(0, 0, { id: 23, light: 15 }, { tag: Buffer.from("terrain-import") });
+```ts docs-check
+const taggedWatch = await client.watch("world_js");
+try {
+  await client.setBlock(0, 0, { id: 23, light: 7 }, { tag: Buffer.from("terrain-import") });
+  for await (const event of taggedWatch) {
+    if (event.kind === "resync") throw new Error("rebuild state before continuing");
+    if (event.kind !== "change") continue;
+    console.log(event.tag?.toString("utf8"));
+    break;
+  }
+} finally {
+  await taggedWatch.close();
+}
+```
+
+```output
+terrain-import
 ```
 
 Use the [transaction tag](TRANSACTIONS.md#tag-a-transaction) to tag all writes in a transaction. See [server write tags](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/write-tags.md).
