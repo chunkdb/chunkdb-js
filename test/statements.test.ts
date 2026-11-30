@@ -78,15 +78,28 @@ test("SHOW MIGRATIONS decodes a unit, preserves step order, and accepts an unpar
 
 test("table statistics retain every server byte counter and open transaction count", () => {
   const stats = parseTableStats(parsed(map({
-    epoch: bulk(EPOCH), revision: ":7\r\n", dims: ":3\r\n", chunks: ":2\r\n", tombstones: ":1\r\n",
+    epoch: bulk(EPOCH), revision: ":7\r\n", dims: ":3\r\n", chunks: ":2\r\n", present_blocks: ":7\r\n", tombstones: ":1\r\n",
     retained_deletion_floor: ":0\r\n", loaded_chunks: ":2\r\n", cache_bytes: ":9007199254740993\r\n",
     history_bytes: ":120\r\n", open_transactions: ":1\r\n", files: ":10\r\n", disk_bytes: ":200\r\n",
     image_bytes: ":50\r\n", wal_bytes: ":40\r\n", archive_bytes: ":30\r\n", index_bytes: ":20\r\n",
     slots: ":2\r\n", watches: ":1\r\n", feed_bytes: ":0\r\n",
+    wal_archive_bytes: "(18446744073709551615\r\n", wal_archive_state: bulk("available"), future: "*0\r\n",
   })));
-  assert.deepEqual(stats, { epoch: EPOCH, revision: 7n, dims: 3, chunks: 2n, tombstones: 1n, retainedDeletionFloor: 0n,
+  assert.deepEqual(stats, { epoch: EPOCH, revision: 7n, dims: 3, chunks: 2n, presentBlocks: 7n, tombstones: 1n, retainedDeletionFloor: 0n,
     loadedChunks: 2n, cacheBytes: 9007199254740993n, historyBytes: 120n, openTransactions: 1n, files: 10n, diskBytes: 200n,
-    imageBytes: 50n, walBytes: 40n, archiveBytes: 30n, indexBytes: 20n, slots: 2n, watches: 1n, feedBytes: 0n });
+    imageBytes: 50n, walBytes: 40n, archiveBytes: 30n, indexBytes: 20n, walArchiveBytes: 18446744073709551615n, walArchiveState: "available", slots: 2n, watches: 1n, feedBytes: 0n });
+});
+
+test("unavailable continuous archive bytes are null, independent of local feed archive bytes", () => {
+  for (const state of ["disabled", "unavailable"]) {
+    const stats = parseTableStats(parsed(map({
+      epoch: bulk(EPOCH), revision: "_\r\n", dims: ":2\r\n", tombstones: ":0\r\n", retained_deletion_floor: ":0\r\n",
+      archive_bytes: ":64\r\n", wal_archive_bytes: "_\r\n", wal_archive_state: bulk(state),
+    })));
+    assert.equal(stats.archiveBytes, 64n);
+    assert.equal(stats.walArchiveBytes, null);
+    assert.equal(stats.walArchiveState, state);
+  }
 });
 
 test("CHECK TABLE and BACKUP SKIP DAMAGED preserve coordinates and file diagnostics", async () => {

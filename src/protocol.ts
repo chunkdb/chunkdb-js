@@ -53,7 +53,7 @@ export interface PushReply {
   wire?: Buffer;
 }
 
-const WATCH_PUSH_KINDS = ["schema", "change", "progress", "resync", "chunks", "catalog", "replication", "collect", "compact"] as const;
+const WATCH_PUSH_KINDS = ["schema", "change", "progress", "resync", "chunks", "catalog", "replication", "collect", "compact", "rebalance"] as const;
 const watchPushKinds: ReadonlySet<string> = new Set(WATCH_PUSH_KINDS);
 
 export function isWatchPushKind(kind: string): kind is (typeof WATCH_PUSH_KINDS)[number] {
@@ -140,15 +140,19 @@ interface Incomplete {
   need: number;
 }
 
-/** Limits for one successful GET AREA reply; errors and pushes keep their own framing. */
+/** Limits for a successful area or block lookup reply. */
 export interface ReplyLimits {
   maxBytes: number;
   maxAreaChunks: number;
-  shape?: "rows" | "page" | "schemaRows" | "schemaPage";
+  shape?: "rows" | "page" | "schemaRows" | "schemaPage" | "lookupPage";
+  /** Coordinates and projected values in each GET BLOCKS lookup row. */
+  lookupRowWidth?: number;
 }
 
 type ReplyShape = ReplyLimits["shape"] | "watch" | "messages" | "message" | "messageChannel" | "messagePayload";
-interface ScanBudget { limits: ReplyLimits; slots: number }
+interface ScanBudget { limits: ReplyLimits; maxSlots: number; slots: number }
+
+const MAX_REPLY_SLOTS = 1_048_576;
 
 const MAX_WATCH_MESSAGE_CHANNEL_BYTES = 63;
 export const MAX_WATCH_MESSAGE_BYTES = 16 * 1024;
@@ -174,14 +178,18 @@ function childReplyShape(shape: ReplyShape, index: number, key: string | undefin
     case "schemaRows": return index === 1 ? "rows" : undefined;
     case "schemaPage": return index === 1 ? "page" : undefined;
     case "page": return index % 2 === 1 && key === "chunks" ? "rows" : undefined;
+    case "lookupPage": return index % 2 === 1 && key === "rows" ? "rows" : undefined;
     default: return undefined;
   }
 }
 
-function replyLimit(): never { throw protocolError("GET AREA reply exceeds its negotiated limit"); }
+function replyLimit(budget: ScanBudget): never {
+  const command = budget.limits.shape === "lookupPage" ? "GET BLOCKS" : "GET AREA";
+  throw protocolError(`${command} reply exceeds its negotiated limit`);
+}
 
 function checkReplyEnd(end: number, budget?: ScanBudget): void {
-  if (budget !== undefined && end > budget.limits.maxBytes) replyLimit();
+  if (budget !== undefined && end > budget.limits.maxBytes) replyLimit(budget);
 }
 
 function protocolError(message: string): ChunkProtocolError {
@@ -281,10 +289,10 @@ function scanReply(buffer: Buffer, start: number, depth = 0, budget?: ScanBudget
       if (shape === "messages" && count > 1) throw protocolError("a WATCH commit can publish at most one message");
       if (shape === "message" && count < 2) throw protocolError("WATCH message needs a channel and payload");
       if (budget !== undefined) {
-        if (shape === "rows" && count > budget.limits.maxAreaChunks) replyLimit();
+        if (shape === "rows" && count > budget.limits.maxAreaChunks) replyLimit(budget);
         // Every child needs at least a three-byte frame and a retained reply slot.
         checkReplyEnd(next + count * 3, budget);
-        if (count > 1_048_576 - budget.slots) replyLimit();
+        if (count > budget.maxSlots - budget.slots) replyLimit(budget);
         budget.slots += count;
       }
       let at = next;
@@ -297,12 +305,13 @@ function scanReply(buffer: Buffer, start: number, depth = 0, budget?: ScanBudget
           return scanned;
         }
         if (shape === "watch" && i === 0) messageIndex = scanWatchMessageIndex(buffer, at, scanned);
-        if (shape === "page" && i % 2 === 0) {
+        if ((shape === "page" || shape === "lookupPage") && i % 2 === 0) {
           const keyEnd = lineEnd(buffer, at);
           const keyStart = buffer[at] === 0x2b ? at + 1 : keyEnd + 2;
+          const name = shape === "page" ? "chunks" : "rows";
           const keyLength = buffer[at] === 0x2b ? keyEnd - keyStart
-            : buffer[at] === 0x24 && buffer.toString("latin1", at + 1, keyEnd) === "6" ? 6 : 0;
-          key = keyLength === 6 && buffer.toString("latin1", keyStart, keyStart + 6) === "chunks" ? "chunks" : undefined;
+            : buffer[at] === 0x24 && buffer.toString("latin1", at + 1, keyEnd) === (shape === "page" ? "6" : "4") ? name.length : 0;
+          key = keyLength === name.length && buffer.toString("latin1", keyStart, keyStart + keyLength) === name ? name : undefined;
         }
         at = scanned;
       }
@@ -468,7 +477,20 @@ export class ReplyReader {
     const view = this.data.subarray(this.start, this.end);
     const bounded = limits !== undefined && view[0] !== 0x2d && view[0] !== 0x3e;
     const shape = watchMessages && view[0] === 0x3e ? "watch" : bounded ? limits.shape : undefined;
-    const scanned = scanReply(view, 0, 0, bounded ? { limits, slots: 0 } : undefined, shape);
+    let budget: ScanBudget | undefined;
+    if (bounded) {
+      let maxSlots = MAX_REPLY_SLOTS;
+      if (shape === "lookupPage") {
+        const width = limits.lookupRowWidth;
+        if (width === undefined || !Number.isSafeInteger(width) || width <= 0) throw protocolError("invalid GET BLOCKS reply limits");
+        // Reserve the requested row entries and their cells separately from
+        // the general allowance for framing and extra fields.
+        maxSlots += limits.maxAreaChunks * (1 + width);
+        if (!Number.isSafeInteger(maxSlots)) throw protocolError("invalid GET BLOCKS reply limits");
+      }
+      budget = { limits, maxSlots, slots: 0 };
+    }
+    const scanned = scanReply(view, 0, 0, budget, shape);
     if (typeof scanned !== "number") {
       this.need = scanned.need;
       return null;

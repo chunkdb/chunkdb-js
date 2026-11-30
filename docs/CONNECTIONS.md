@@ -15,6 +15,7 @@ Without one it fails locally; the client does not select an implicit table.
 `serverInfo()` exposes `connectionId`, `features`, applied `options`, `notApplied`, `idleTimeoutMs`, `limits` and `replication` when the server provides them.
 
 `client_name` and `statement_timeout_ms` are applied. With `write_tags` enabled, HELLO accepts `default_tag` as up to 256 bytes and reports the applied value as a Buffer in `serverInfo().options.default_tag`. Without the feature, `notApplied.default_tag.reason` is `feature_disabled`. Reconnect after activation to apply it.
+Set `helloOptions: { block_value_lookup: true }` to require an index or explicit scan permission for larger [rectangular block lookups](INDEXES.md). The applied Boolean is available as `serverInfo().options.block_value_lookup`.
 Inspect `notApplied` before relying on an option, including an unknown option's `unknown_option` reason.
 `commandTimeoutMs` remains the client's independent reply timeout.
 
@@ -53,7 +54,7 @@ Discovery visits the addresses in order, with a separate authenticated HELLO and
 
 Each pass closes its probe connections as it goes and rejects two qualifying addresses with `ChunkConnectionError`. If one qualifies, the client opens a fresh connection and rechecks that the table is still serving as a primary. Discovery makes at most two passes, with at most one revalidation per pass. Rate-limited probes leave the candidate's role unresolved while the client checks the remaining addresses. The second pass waits at least 50 ms and honors the largest `retry_after_ms` in the first pass. A hint above 2000 ms or rate limiting in the second pass surfaces the server error. `connectTimeoutMs` bounds each dial, login and status probe together, including revalidation. Authentication, certificate and malformed protocol errors abort discovery. Call `close()` to cancel discovery or its delay.
 
-Fence the former primary before promoting a follower. The role fields describe what each server sees locally, and ambiguity detection covers the endpoints that respond during discovery.
+Use a single-address connection to [promote a follower](TABLES.md#promote-a-follower) after fencing the former primary. The role fields describe what each server sees locally, and ambiguity detection covers the endpoints that respond during discovery.
 
 A follower refusal (`INVALID_ARGUMENT reason=follower`) is returned to the caller and retires the connection. After a refusal or connection loss, the next operation or explicit `connect()` rediscovers the primary and fetches schema again as needed. Sent requests without replies still report an unknown outcome. Refresh conditional-write versions and row mappers after an epoch change.
 
@@ -61,7 +62,7 @@ Use `watchResumable` or `watchReplicationResumable` to rediscover while consumin
 
 ## Pipelining
 
-One client sends concurrent calls on the same connection without a round trip between ordinary requests. Replies match requests in wire order.
+One client sends concurrent calls on the same connection without a round trip between ordinary requests. Replies match requests in wire order, even when a socket read contains several replies.
 `pipelineDepth` defaults to 8. Set it to 1 to send one request at a time.
 `pipelineBytes` defaults to 256 MiB and caps the combined wire size of ordinary requests awaiting replies, including statement lines and parameter frames.
 Both options take positive safe integers. A request above the byte limit fails locally. A request waiting for space stays in order, and its reply timeout starts when it is written.
@@ -138,7 +139,7 @@ This deadline is separate from `commandTimeoutMs`, which bounds the client trans
 The server advertises `statement_timeout` and reports effective milliseconds in `serverInfo().options`.
 
 `showConnections()` returns visible IDs, nullable user and statement text, peer addresses and state.
-When present, `progress` reports exact bigint counters `filesDone`, `filesTotal`, `bytesDone` and `bytesTotal`. During CHECK TABLE the file counters count chunks and both byte counters are zero. The server returns null when there is no active progress.
+When present, `progress` reports exact bigint counters `filesDone`, `filesTotal`, `bytesDone` and `bytesTotal`. During CHECK TABLE the file counters count chunks and both byte counters are zero. CREATE INDEX adds `chunksDone` and `chunksTotal` and sets the file and byte counters to zero. The server returns null when there is no active progress.
 `cancel(id)` returns false for an idle target or a statement past its decision boundary.
 `killConnection(id)` closes the target safely; a self-kill is acknowledged before the connection closes.
 IDs are exact uint64 bigint values and are not reused during a server run.

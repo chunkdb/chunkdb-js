@@ -24,7 +24,16 @@ import type {
   ChunkCheckTableResult,
   ChunkCheckTableSelector,
   ChunkMigrationRecord,
+  ChunkPromotionResult,
   ChunkRestoreResult,
+  ChunkBlockLookupOptions,
+  ChunkBlockLookupPage,
+  ChunkBatchWriteOptions,
+  ChunkBlockEdit,
+  ChunkBlockPoint,
+  ChunkBlockRange,
+  ChunkBlockRangeOptions,
+  ChunkCondition,
   ChunkTableStats,
   ChunkUserLimits,
   ChunkAggregateOptions,
@@ -76,6 +85,7 @@ import type {
   ChunkValue,
   ChunkWriteOptions,
   ChunkWatchOptions,
+  ChunkSlotMemberOptions,
   ChunkWatchPositionOptions,
   ChunkResumableWatchOptions,
   ChunkResumableWatchPositionOptions,
@@ -275,6 +285,11 @@ export class ChunkPool {
     return new ChunkClient(this.clientOptions).watch(table, options);
   }
 
+  watchSlotMember(table: string, slot: string, member: string, options: ChunkSlotMemberOptions): Promise<ChunkWatch> {
+    if (this.closing) return Promise.reject(new ChunkConnectionError("pool is closing", { phase: "connect" }));
+    return new ChunkClient(this.clientOptions).watchSlotMember(table, slot, member, options);
+  }
+
   watchCatalog(options: ChunkWatchPositionOptions = {}): Promise<ChunkWatch> {
     if (this.closing) return Promise.reject(new ChunkConnectionError("pool is closing", { phase: "connect" }));
     return new ChunkClient(this.clientOptions).watchCatalog(options);
@@ -361,6 +376,18 @@ export class ChunkPool {
 
   swapTables(first: string, second: string): Promise<void> {
     return this.tableStatement([first, second], (client) => client.swapTables(first, second));
+  }
+
+  createIndex(table: string, name: string, column: string, options: { ifNotExists?: boolean } = {}): Promise<void> {
+    return this.tableStatement([table], (client) => client.createIndex(table, name, column, options));
+  }
+
+  dropIndex(table: string, name: string, options: { ifExists?: boolean } = {}): Promise<void> {
+    return this.tableStatement([table], (client) => client.dropIndex(table, name, options));
+  }
+
+  promoteTable(table: string): Promise<ChunkPromotionResult> {
+    return this.tableStatement([table], (client) => client.promoteTable(table));
   }
 
   tableStats(name: string): Promise<ChunkTableStats> {
@@ -515,6 +542,18 @@ export class ChunkPool {
    * `ChunkClient.transaction` on one pooled connection, which the
    * transaction holds until it ends; other calls use other connections.
    */
+  setChunkBlocks(chunk: ChunkBlockPoint, edits: readonly ChunkBlockEdit[], options: ChunkBatchWriteOptions = {}): Promise<bigint> {
+    return this.withClient((client) => client.setChunkBlocks(chunk, edits, options));
+  }
+
+  getBlocksInRange(range: ChunkBlockRange, where: ChunkCondition, options: ChunkBlockRangeOptions = {}): Promise<ChunkAreaPage | ChunkAreaPage3D> {
+    return this.withClient((client) => client.getBlocksInRange(range, where, options));
+  }
+
+  getBlocksByValue(where: ChunkCondition, options: ChunkBlockLookupOptions = {}): Promise<ChunkBlockLookupPage> {
+    return this.withClient((client) => client.getBlocksByValue(where, options));
+  }
+
   transaction(fn: (tx: ChunkTransaction) => unknown, options: ChunkTransactionOptions = {}): Promise<bigint | null> {
     return this.withClient(async (client) => await client.transaction(fn, options));
   }

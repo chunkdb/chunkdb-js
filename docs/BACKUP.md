@@ -50,7 +50,7 @@ Each damaged entry includes exact bigint `chunk` coordinates, the file, diagnost
 
 ## Monitor WAL archiving
 
-When the server runs with `--archive-dir` or `--archive-command`, `showStatus()` includes `archive` with its mode (`"dir"` or `"command"`), `lastSealMs`, the latest pass's `error` (null after a successful pass), `stagedBytes` awaiting shipment and the last seal revision for each listed table. Timestamps, byte counts and revisions are bigint.
+When the server runs with `--archive-dir` or `--archive-command`, `showStatus()` includes `archive` with its mode (`"dir"` or `"command"`), `lastSealMs`, the latest pass's `error` (null after a successful pass), `stagedBytes` awaiting shipment and the last seal revision for each listed table. Each archived table also reports `timeBoundMs` when supplied by the server. A positive value certifies commit times strictly below that Unix millisecond. Zero means the seal certifies the revision only. Timestamps, byte counts and revisions are bigint.
 
 The server controls the seal interval with `--archive-interval-ms` and pruning with `--archive-retention-ms`.
 
@@ -60,6 +60,6 @@ The server controls the seal interval with `--archive-interval-ms` and pruning w
 It never replaces a table; use `swapTables` to put the restored table under the live name.
 It needs `MANAGES USERS`, ADMIN on `*`, or `BACKUP` and ADMIN on the new name.
 
-Offline restore of a whole copy and verify run on the server host using `chunkdb_restore <backup> <destination>` and `chunkdb_verify --data-dir <backup>`.
+Offline directory restore and verification run on the server host using `chunkdb_restore <backup> <destination>` and `chunkdb_verify --data-dir <backup>`. With a continuous WAL archive, the offline restore accepts `--until-revision` or `--until-time`. See the [server archive restore reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/server/archive-restore.md).
 A restored slot keeps its name but starts at the restored cut in the new epoch, so consumers must resynchronize.
 See the [server backup guide](https://github.com/chunkdb/chunkdb/blob/main/docs/BACKUP.md) for completeness guards, supported sources and restore steps.

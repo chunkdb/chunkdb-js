@@ -49,4 +49,8 @@ Inside the callback, use `tx`; calls on the originating client are refused.
 `retries` allows 5 additional attempts by default.
 `{ readOnly: true }` sends `BEGIN READ ONLY`. The transaction reads one snapshot without a read set, and the server refuses writes. Duration, history pressure or table changes can still cause `CONFLICT`. The helper reruns the callback within the configured retry limit.
 A failure after sending `COMMIT` reports an unknown outcome: the error's `retryClass` is `"unknown_outcome"`.
-See [server transactions](https://github.com/chunkdb/chunkdb/blob/main/docs/TRANSACTIONS.md) for server limits and conflict reasons.
+See [server transaction limits](https://github.com/chunkdb/chunkdb/blob/main/docs/TRANSACTIONS.md#limits) and [transaction errors](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/transactions/errors.md).
+
+## Tag a transaction
+
+Pass `{ tag: Buffer.from("transfer") }` as the second argument to `transaction` to attach one tag to the commit. The tag can contain up to 256 bytes. Without an explicit tag, a read-write transaction captures the HELLO default at BEGIN. If you supply a tag on an individual write inside the transaction, it must match the transaction's tag byte for byte. A mismatch rejects that statement. Read-only transactions ignore the HELLO default and accept no explicit tag.

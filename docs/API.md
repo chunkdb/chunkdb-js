@@ -10,12 +10,15 @@ A chunk version identifies committed state and orders writes within the same tab
 | Client method | Result / purpose |
 |---|---|
 | `getBlock(x, y, { table?, columns? }?)` | `ChunkRow | null` |
+| `getBlocksByValue(where, options?)` | [Matching block rows and an opaque cursor](INDEXES.md) |
+| `getBlocksInRange(range, where, options?)` | [Filtered chunk forms and a chunk cursor](INDEXES.md) |
 | `getBlockWithMetadata(x, y, readOptions?)` | `{ version: bigint | null, schemaVersion: bigint, row }` |
 | `setBlock(x, y, values, { table?, ifVersion?, condition?, args? }?)` | written chunk version (`bigint`) |
 | `deleteBlock(x, y, { table?, ifVersion?, condition?, args? }?)` | written chunk version |
 | `getChunk(cx, cy, readOptions?)` | `ChunkState` or `null` |
 | `setChunk(cx, cy, state, writeOptions?)` | written chunk version |
 | `setChunkColumns(cx, cy, columns, state, writeOptions?)` | replace selected block columns, preserve metadata |
+| `setChunkBlocks(chunk, edits, batchWriteOptions?)` | [Apply several block edits in one chunk](VALUES.md#edit-several-blocks-in-one-chunk) |
 | `setChunkMetadata(cx, cy, values, writeOptions?)` | update named chunk metadata |
 | `getChunkRaw(cx, cy, readOptions?)` | `Buffer` or `null` |
 | `setChunkRaw(cx, cy, form, writeOptions?)` | written chunk version |
@@ -32,9 +35,11 @@ A chunk version identifies committed state and orders writes within the same tab
 | `scanChunks3D(scanOptions?)`, `scanAllChunks3D(scanOptions?)` | three-axis page / populated-coordinate iterator |
 | `createTable(name, definition)` | create schema/geometry/options |
 | `alterTable(name, change)`, `dropTable(name)` | change schema/options or drop table |
+| `createIndex(table, name, column, { ifNotExists? }?)`, `dropIndex(table, name, { ifExists? }?)` | [Manage secondary indexes](INDEXES.md) |
 | `listTables()`, `describe(table?)` | visible names / `ChunkTableSchema` |
 | `rowMapper(table, description)` | `ChunkRowMapper`, checked against `DESCRIBE` |
 | `swapTables(first, second)`, `recoverTable(name)` | exchange two table names / serve a fenced table again |
+| `promoteTable(table)` | [Promote a follower and return its lineage](TABLES.md#promote-a-follower) |
 | `tableStats(name)`, `checkTable(name, selector?)` | [Table statistics](TABLES.md) and [chunk file diagnostics](BACKUP.md#check-a-table) |
 | `compactTombstones(name, before)` | retained-deletion floor (`bigint`) |
 | `clearSchemaCache(table?)` | synchronous cache invalidation |
@@ -43,10 +48,11 @@ A chunk version identifies committed state and orders writes within the same tab
 | `dropUser(name)`, `grant(right, table, user)`, `revoke(right, table, user)` | manage users/rights |
 | `setUserLimits(name, { maxConnections?, statementsPerSec? })` | connection and statement-rate limits; zero disables a limit |
 | `listUsers()` | `ChunkUser[]` |
-| `transaction(fn, { retries? }?)` | commit version or null |
+| `transaction(fn, { retries?, readOnly?, tag? }?)` | commit version or null |
 | `migrate(units)` | ordered `ChunkMigrationResult[]` |
 | `listMigrations()` | `{ name, appliedMs, user, statement, outcome?, steps? }[]` in applied order |
 | `watch(table, watchOptions?)` | `ChunkWatch` async iterator |
+| `watchSlotMember(table, slot, member, { ackTimeoutMs })` | [Dedicated slot member with its assigned partitions](SLOTS.md#join-a-slot-member-group) |
 | `watchCatalog({ after? }?)`, `watchReplication(table, { after? }?)` | dedicated [catalog and replication streams](CHANGE_FEED.md#watch-the-catalog) |
 | `applyReplication(wire)` | `"applied"` or `"skipped"` for a replication commit or progress frame |
 | `watchResumable(table, watchOptions?)` | `ChunkResumableWatch` async iterator with bounded reconnects |
@@ -66,6 +72,8 @@ A chunk version identifies committed state and orders writes within the same tab
 `readOptions` is `{ table?, columns? }`.
 `writeOptions` is `{ table?, ifVersion?: bigint, ifAbsent?: boolean, condition?: string, args?: ChunkArg[] }`; `ifVersion`, `ifAbsent` and `condition` exclude each other, `ifAbsent` applies only to chunk writes, and `condition` and `args` only to block writes.
 A block value may be `expr(text)`, a value the server computes from the block; see [conditional writes](VALUES.md#conditions-and-computed-values).
+Batch writes take `table`, `ifVersion`, `ifAbsent`, `publish` and `tag`.
+Block and chunk writes accept a binary [commit tag](VALUES.md#tag-a-write) through `tag`.
 Block and chunk writes accept `publish: { channel, payload }` to attach an application message to the commit. See [change feed](CHANGE_FEED.md).
 `watchOptions` accepts `slot`, `partitions`, `area`, `area3D`, `areas`, `areas3D`, `after`, `columns`, `noBefore`, `chunks`, `ackTimeoutMs` and `takeover`.
 `watchResumable` also accepts `maxReconnectAttempts`, `initialReconnectDelayMs` and `maxReconnectDelayMs`.

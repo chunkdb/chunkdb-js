@@ -1,6 +1,6 @@
 import { ChunkProtocolError } from "./errors.js";
 import type { ChunkReply } from "./protocol.js";
-import type { ChunkColumn, ChunkServerInfo, ChunkSize, ChunkTableSchema, ChunkValue, ChunkSchemaVersion, ChunkFeatureStatus, ChunkStatus, ChunkTableStatus } from "./types.js";
+import type { ChunkIndexDefinition, ChunkColumn, ChunkServerInfo, ChunkSize, ChunkTableSchema, ChunkValue, ChunkSchemaVersion, ChunkFeatureStatus, ChunkStatus, ChunkTableStatus } from "./types.js";
 import { formatColumnType, parseColumnType, valueFromReply } from "./values.js";
 
 /** A table schema and what the chunk form needs beyond `DESCRIBE`'s public fields. */
@@ -104,7 +104,7 @@ export function parseServerInfo(reply: ChunkReply): ChunkServerInfo {
       readOnly: booleanOf(field(replication, "read_only", command), "read_only", command) } }),
     ...(entries.has("connection_id") ? { connectionId: uint64Of(field(entries, "connection_id", command), "connection_id", command, false) } : {}),
     ...(entries.has("features") ? { features: stringArray(field(entries, "features", command), command) } : {}),
-    ...(entries.has("options") ? { options: Object.fromEntries([...mapOf(field(entries, "options", command), command)].filter(([key]) => ["client_name", "statement_timeout_ms", "default_tag"].includes(key)).map(([key, value]) => [key, optionValue(value, command, key)])) } : {}),
+    ...(entries.has("options") ? { options: Object.fromEntries([...mapOf(field(entries, "options", command), command)].filter(([key]) => ["client_name", "statement_timeout_ms", "default_tag", "block_value_lookup"].includes(key)).map(([key, value]) => [key, optionValue(value, command, key)])) } : {}),
     ...(entries.has("not_applied") ? { notApplied: Object.fromEntries([...mapOf(field(entries, "not_applied", command), command)].map(([key, value]) => [key, { reason: textOf(field(mapOf(value, command), "reason", command), "reason", command) }])) } : {}),
     ...(entries.has("idle_timeout_ms") ? { idleTimeoutMs: integer("idle_timeout_ms") } : {}),
     ...(entries.has("limits") ? { limits: Object.fromEntries([...mapOf(field(entries, "limits", command), command)].filter(([key]) => ["max_area_chunks", "max_area_response_bytes", "txn_max_written_chunks", "txn_max_read_chunks", "max_watches", "max_returning_rows", "max_expression_nodes", "max_message_bytes"].includes(key)).map(([key, value]) => [key, integerOf(value, key, command)])) } : {}),
@@ -187,6 +187,7 @@ export function parseDescribe(reply: ChunkReply): TableLayout {
       ...(entries.has("revision") ? { revision: field(entries, "revision", command).type === "null" ? null : uint64Of(field(entries, "revision", command), "revision", command) } : {}),
       ...(entries.has("dims") ? { dims } : {}),
       ...(chunkColumnsReply !== undefined ? { chunkColumns: chunkParsed.map(({ column }) => column) } : {}),
+      ...(entries.has("indexes") ? { indexes: indexesOf(field(entries, "indexes", command), command) } : {}),
       ...(entries.has("checks") ? { checks: checksOf(field(entries, "checks", command), command) } : {}),
       version,
       columns: parsed.map(({ column }) => column),
@@ -243,6 +244,7 @@ function stringArray(reply: ChunkReply, command: string): string[] {
 }
 
 function optionValue(reply: ChunkReply, command: string, key: string): ChunkValue {
+  if (key === "block_value_lookup") return booleanOf(reply, key, command);
   if (key === "statement_timeout_ms") {
     const value = uint64Of(reply, key, command);
     if (value > 86400000n) throw malformed("statement_timeout_ms exceeds 86400000", command);
@@ -320,11 +322,26 @@ export function parseStatus(reply: ChunkReply): ChunkStatus {
         return {
           name: textOf(field(values, "name", command), "archive table name", command),
           revision: uint64Of(field(values, "revision", command), "archive table revision", command),
+          ...(values.has("time_bound_ms") ? { timeBoundMs: uint64Of(field(values, "time_bound_ms", command), "time_bound_ms", command) } : {}),
         };
       }),
     };
   }
   return status;
+}
+
+export function indexesOf(reply: ChunkReply, command: string): ChunkIndexDefinition[] {
+  if (reply.type !== "array") throw malformed("indexes is not an array", command);
+  return reply.items.map((item) => {
+    const values = mapOf(item, command);
+    const prefix = field(values, "prefix", command);
+    return {
+      name: textOf(field(values, "name", command), "index name", command),
+      column: textOf(field(values, "column", command), "indexed column", command),
+      prefix: prefix.type === "null" ? null : uint64Of(prefix, "index prefix", command),
+      state: textOf(field(values, "state", command), "index state", command),
+    };
+  });
 }
 
 export function checksOf(reply: ChunkReply, command: string): Array<{ name: string; expression: string }> {

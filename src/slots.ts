@@ -1,7 +1,8 @@
+import { isUtf8 } from "node:buffer";
 import { ChunkProtocolError } from "./errors.js";
 import type { ChunkReply } from "./protocol.js";
 import { epochOf, int64Of, mapOf, textOf, uint64Of } from "./schema.js";
-import type { ChunkSlot, ChunkSlotPartition } from "./types.js";
+import type { ChunkSlot, ChunkSlotAssignment, ChunkSlotPartition } from "./types.js";
 import { checkName, requestError } from "./values.js";
 
 export function slotName(name: string): string {
@@ -33,6 +34,31 @@ export function watchPartitions(partitions: readonly number[] | undefined, slot:
     throw requestError("PARTITION takes distinct partition numbers from 0 through 255", "WATCH");
   }
   return ` PARTITION ${partitions.join(", ")}`;
+}
+
+export function slotMemberClause(slot: string, member: string, timeout: number | undefined): string {
+  if (timeout === undefined || !Number.isInteger(timeout) || timeout < 1 || timeout > 2147483647) {
+    throw requestError("a slot member needs ackTimeoutMs from 1 to 2147483647", "WATCH");
+  }
+  return ` SLOT ${slotName(slot)} MEMBER ${slotName(member)} ACK TIMEOUT ${timeout}`;
+}
+
+export function parseSlotAssignment(reply: ChunkReply): ChunkSlotAssignment {
+  const fields = mapOf(reply, "WATCH");
+  const token = fields.get("generation"), assignment = fields.get("partitions");
+  const invalid = () => new ChunkProtocolError("malformed WATCH slot member assignment", { phase: "protocol", command: "WATCH" });
+  if (token?.type !== "bulk" || token.value.length === 0 || !isUtf8(token.value) ||
+      assignment?.type !== "array" || assignment.items.length === 0) throw invalid();
+  const generation = token.value.toString("utf8");
+  if (/[\r\n]/.test(generation)) throw invalid();
+  let previous = -1n;
+  const partitions = assignment.items.map((item) => {
+    const value = uint64Of(item, "partition", "WATCH");
+    if (value <= previous || value >= MAX_SLOT_PARTITIONS) throw invalid();
+    previous = value;
+    return Number(value);
+  });
+  return Object.freeze({ generation, partitions: Object.freeze(partitions) });
 }
 
 export function parseSlots(reply: ChunkReply): ChunkSlot[] {

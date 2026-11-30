@@ -63,4 +63,4 @@ The `user` field is null without `MANAGES USERS`.
 
 The pool has no `migrate` method.
 Use `pool.withClient((client) => client.migrate(steps), { schemaChanges: true })`. This lease drains earlier pool operations and invalidates the pool's cached schemas before other operations resume.
-See the [server migrations reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/MIGRATIONS.md) for limits and recovery.
+See the [server migrations reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/migrations/migrate.md) for limits and recovery.

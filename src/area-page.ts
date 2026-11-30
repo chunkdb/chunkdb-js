@@ -122,10 +122,10 @@ function nextPoint(request: AreaPageRequest, previous: Point): Point | null {
   return null;
 }
 
-function bad(message: string): never { throw new ChunkProtocolError(`GET AREA page: ${message}`, { phase: "protocol", command: "GET AREA" }); }
-function pointOf(reply: ChunkReply, dims: number): Point {
-  if (reply.type !== "array" || reply.items.length !== dims) bad("cursor has the wrong coordinate arity");
-  return reply.items.map((item) => { if (item.type !== "integer" || item.value < MIN || item.value > MAX) bad("coordinate is outside int64"); return item.value; });
+function bad(command: string, message: string): never { throw new ChunkProtocolError(`${command} page: ${message}`, { phase: "protocol", command }); }
+function pointOf(reply: ChunkReply, dims: number, command: string): Point {
+  if (reply.type !== "array" || reply.items.length !== dims) bad(command, "cursor has the wrong coordinate arity");
+  return reply.items.map((item) => { if (item.type !== "integer" || item.value < MIN || item.value > MAX) bad(command, "coordinate is outside int64"); return item.value; });
 }
 
 /** Validate whole fastest-axis intervals; rectangles need only mixed-radix ranks. */
@@ -160,32 +160,32 @@ export function validAreaProgress(request: AreaPageRequest, after: Point | null,
   return false;
 }
 
-export function decodeAreaPage(reply: ChunkReply, request: AreaPageRequest, maxChunks: number, checkpoint: () => void = () => {}): { rows: ChunkReply[]; more: boolean; after: Point | null } {
+export function decodeAreaPage(reply: ChunkReply, request: AreaPageRequest, maxChunks: number, checkpoint: () => void = () => {}, command = "GET AREA"): { rows: ChunkReply[]; more: boolean; after: Point | null } {
   checkpoint();
-  if (reply.type !== "map") bad("expected a map");
+  if (reply.type !== "map") bad(command, "expected a map");
   const fields = new Map<string, ChunkReply>();
   for (const [key, value] of reply.entries) {
     checkpoint();
     const name = key.type === "bulk" ? key.value.toString("utf8") : key.type === "simple" ? key.value : "";
-    if (["chunks", "more", "after"].includes(name)) { if (fields.has(name)) bad(`duplicate ${name}`); fields.set(name, value); }
+    if (["chunks", "more", "after"].includes(name)) { if (fields.has(name)) bad(command, `duplicate ${name}`); fields.set(name, value); }
   }
   const chunks = fields.get("chunks"), moreField = fields.get("more"), cursor = fields.get("after");
-  if (chunks?.type !== "array" || moreField?.type !== "boolean" || cursor === undefined) bad("missing page fields");
+  if (chunks?.type !== "array" || moreField?.type !== "boolean" || cursor === undefined) bad(command, "missing page fields");
   const limit = request.limit ?? maxChunks;
-  if (limit > maxChunks) bad("page limit exceeds the negotiated bound");
-  if (chunks.items.length > limit || chunks.items.length > maxChunks) bad("too many returned chunks");
-  const after = cursor.type === "null" ? null : pointOf(cursor, request.dims);
-  if (after !== null && (!contains(request, after) || (request.after !== undefined && compare(after, request.after) <= 0))) bad("cursor does not advance within the selector");
-  if (moreField.value === (after === null)) bad("only unfinished pages have a continuation cursor");
-  if (after !== null && nextPoint(request, after) === null) bad("unfinished page has no remaining cells");
-  if (!validAreaProgress(request, after, limit, checkpoint)) bad("continuation or completion exceeds the requested cell limit");
+  if (limit > maxChunks) bad(command, "page limit exceeds the negotiated bound");
+  if (chunks.items.length > limit || chunks.items.length > maxChunks) bad(command, "too many returned chunks");
+  const after = cursor.type === "null" ? null : pointOf(cursor, request.dims, command);
+  if (after !== null && (!contains(request, after) || (request.after !== undefined && compare(after, request.after) <= 0))) bad(command, "cursor does not advance within the selector");
+  if (moreField.value === (after === null)) bad(command, "only unfinished pages have a continuation cursor");
+  if (after !== null && nextPoint(request, after) === null) bad(command, "unfinished page has no remaining cells");
+  if (!validAreaProgress(request, after, limit, checkpoint)) bad(command, "continuation or completion exceeds the requested cell limit");
   let previous = request.after;
   for (const row of chunks.items) {
     checkpoint();
-    if (row.type !== "array" || row.items.length < request.dims + 1) bad("chunk row is missing fields");
-    const point = pointOf({ type: "array", items: row.items.slice(0, request.dims) }, request.dims);
-    if (!contains(request, point) || (previous !== undefined && compare(point, previous) <= 0) || (after !== null && compare(point, after) > 0)) bad("chunk rows are outside the completed page or unordered");
-    if (row.items[request.dims].type !== "bulk") bad("chunk form must be a bulk string");
+    if (row.type !== "array" || row.items.length < request.dims + 1) bad(command, "chunk row is missing fields");
+    const point = pointOf({ type: "array", items: row.items.slice(0, request.dims) }, request.dims, command);
+    if (!contains(request, point) || (previous !== undefined && compare(point, previous) <= 0) || (after !== null && compare(point, after) > 0)) bad(command, "chunk rows are outside the completed page or unordered");
+    if (row.items[request.dims].type !== "bulk") bad(command, "chunk form must be a bulk string");
     previous = point;
   }
   return { rows: chunks.items, more: moreField.value, after };

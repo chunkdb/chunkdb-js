@@ -136,7 +136,7 @@ light raised
 light is already at the maximum
 ```
 
-- `expr` values and `condition` are evaluated by the server against the block as it is when the write applies; see the [server expressions reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/EXPRESSIONS.md).
+- `expr` values and `condition` are evaluated by the server against the block as it is when the write applies; see the [server expressions reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/expressions/expressions.md).
 - `args` are the `$n` parameters: `args[0]` is `$1`, and plain values are numbered after them; each `$n` appears once.
 - Each argument is encoded with the type of its `column`, the column it meets on the server; name a chunk column as `chunk.name`.
 - An argument met only by a position or `NOW()`, as in `POS_X > $1`, has no column to take its type from; compare a column instead, or write the value into the condition.
@@ -162,7 +162,7 @@ Area boxes use inclusive chunk coordinates and return populated chunks only.
 Use `getAreaPage3D` or `getAreaRawPage3D` for three-axis selectors and cursors.
 `scale` and `reduction` (`"MAX"`, `"MIN"`, `"MODE"`, `"FIRST"` or `"ANY"`) read each chunk downsampled, as `GET AREA ... SCALE k USING`: every `scale` blocks on each axis become one sample whose values the reduction picks from the group's present blocks.
 A downsampled chunk has `scale` and `reduction` set and `width`, `height` and `depth` counted in samples; `scale` must divide every chunk side, the server must offer `area_scale`, and `setChunk` refuses such a chunk.
-See the server's [downsampled areas](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/CHUNKS.md#downsampled-areas) for the column types each reduction takes.
+See the server's [downsampled areas](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/chunks/downsampled-areas.md) for the column types each reduction takes.
 These methods require the advertised `area_paging` feature and return `{ schemaVersion, chunks, more, after }` with bigint cursor axes.
 Pass a returned cursor back with the same selector and projection; each call retains only that page.
 The cursor advances over requested empty cells too, so an unfinished page can have no populated chunks.
@@ -203,7 +203,7 @@ The client caches schemas and refreshes them after its own schema changes.
 A stale-schema typed operation refreshes and retries once.
 
 `describe(table?)` refreshes the schema; `clearSchemaCache(table?)` removes cached layouts.
-See [tables](TABLES.md) and the [server chunks reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/CHUNKS.md).
+See [tables](TABLES.md) and the [server chunks reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/chunks/chunk-statements.md).
 
 ## Read metadata
 
@@ -231,3 +231,49 @@ Checked chunk forms preserve unknown column payloads as raw bytes during typed r
 `getChunkRaw` and `getAreaRaw` retain that undecoded form without knowing the unknown column's width.
 
 Mutations require known column types and reject unknown descriptors before sending SET.
+
+## Edit several blocks in one chunk
+
+`setChunkBlocks([cx, cy], edits, options?)` applies up to 1024 edits in one write. Each edit uses global block coordinates within that chunk and must name a different block. For a 3D table, supply three coordinates for the chunk and each edit. Write options such as `ifVersion`, `ifAbsent`, `publish` and `tag` apply to the whole batch. The helper returns the written chunk's version, or stages the edits when used on a transaction handle.
+
+```ts docs-check
+await client.setBlock(1, 0, { id: 8, light: 10 });
+await client.setChunkBlocks([0, 0], [
+  { kind: "set", point: [0, 0], values: { id: 23, light: 15 } },
+  { kind: "delete", point: [1, 0] },
+]);
+console.log(await client.getBlock(0, 0));
+console.log(await client.getBlock(1, 0));
+```
+
+```output
+{ id: 23, light: 15 }
+null
+```
+
+See [server block edits](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/chunks/block-edits.md).
+
+## Tag a write
+
+Pass `tag: Uint8Array` to a block or chunk write to attach up to 256 bytes to its commit. An explicit tag, including an empty array, overrides the connection's `helloOptions.default_tag` for a standalone write. Tagging requires the `write_tags` feature. Change and CHUNKS events report the result as a Buffer or null.
+
+```ts docs-check
+const taggedWatch = await client.watch("world_js");
+try {
+  await client.setBlock(0, 0, { id: 23, light: 7 }, { tag: Buffer.from("terrain-import") });
+  for await (const event of taggedWatch) {
+    if (event.kind === "resync") throw new Error("rebuild state before continuing");
+    if (event.kind !== "change") continue;
+    console.log(event.tag?.toString("utf8"));
+    break;
+  }
+} finally {
+  await taggedWatch.close();
+}
+```
+
+```output
+terrain-import
+```
+
+Use the [transaction tag](TRANSACTIONS.md#tag-a-transaction) to tag all writes in a transaction. See [server write tags](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/write-tags.md).

@@ -35,7 +35,7 @@ Slot WATCH reconnects omit `AFTER` and use the slot's server position after veri
 
 Change and CHUNKS pushes carry the commit's tag as bulk bytes, including an empty tag, or null. When HELLO advertises `messages`, the optional field after the change or CHUNKS prefix holds the commit's published message. The reader checks the 16 KiB payload bound from the bulk header before decoding it.
 
-A raw member WATCH start reply adds the opaque bulk `generation` and the sorted array of assigned `partitions` to `epoch` and `revision`. On the wire, ACK includes that generation. The terminal push `[rebalance, epoch, revision]` ends the old assignment before the server returns to ordinary statements. See the [server member protocol](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/FEED.md#member-groups).
+`watchSlotMember` decodes the member WATCH start reply, which adds the opaque bulk `generation` and the sorted array of assigned `partitions` to `epoch` and `revision`. On the wire, ACK includes that generation. The terminal push `[rebalance, epoch, revision]` ends the old assignment before the server returns to ordinary statements. See the [server member protocol](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/slot-members.md).
 
 Replication commits use the ten-field single-table WATCH envelope. The client retains its exact bytes and those of progress pushes for APPLY. See [watch replication](CHANGE_FEED.md#watch-replication).
 
