@@ -126,7 +126,11 @@ test("reading rebalance still allows close to report an unconfirmed ACK", async 
     assert.equal((await watch.next()).value.kind, "change");
     await watch.ack(20n);
     assert.deepEqual(await watch.next(), { done: false, value: { kind: "rebalance", position: position(10n) } });
-    await assert.rejects(watch.close(), ChunkSlotAckUnconfirmedError);
+    const closing = watch.close();
+    await assert.rejects(closing, ChunkSlotAckUnconfirmedError);
+    const repeated = watch.close();
+    await assert.rejects(repeated, ChunkSlotAckUnconfirmedError);
+    assert.equal(repeated, closing);
   } finally { await client.close(); await server.close(); }
 });
 

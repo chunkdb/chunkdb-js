@@ -179,6 +179,7 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
   private closing = false;
   private ended = false;
   private closePromise: Promise<void> | null = null;
+  private shutdownPromise: Promise<void> | null = null;
   private rebalance: ChunkRebalanceEvent | null = null;
   private closingStream?: Promise<void>;
   private requestedAck: bigint | null = null;
@@ -362,11 +363,13 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
    * Discards queued ACK rejections and those received while closing.
    * A member rebalance below a requested ACK rejects with ChunkSlotAckUnconfirmedError.
    */
-  async close(): Promise<void> {
-    await this.finishClose(true);
-    if (this.rebalance !== null && this.requestedAck !== null && this.requestedAck > this.rebalance.position.revision) {
-      throw new ChunkSlotAckUnconfirmedError(this.requestedAck, this.rebalance.position);
-    }
+  close(): Promise<void> {
+    // The iterator can finish shutting down before a caller asks to confirm its ACK.
+    return this.closePromise ??= this.finishClose(true).then(() => {
+      if (this.rebalance !== null && this.requestedAck !== null && this.requestedAck > this.rebalance.position.revision) {
+        throw new ChunkSlotAckUnconfirmedError(this.requestedAck, this.rebalance.position);
+      }
+    });
   }
 
   /** @internal Releases a failed stream before the resumable watch reattaches. */
@@ -375,13 +378,13 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
   }
 
   private finishClose(confirmAck: boolean): Promise<void> {
-    if (this.closePromise !== null) return this.closePromise;
+    if (this.shutdownPromise !== null) return this.shutdownPromise;
     this.closing = true;
     this.queued.length = 0;
     this.queuedAreaCuts = 0;
     this.wake?.();
     this.stream[kWatchPause](false);
-    this.closePromise = (async () => {
+    this.shutdownPromise = (async () => {
       try {
         if (this.failure !== null) {
           if (this.closingStream !== undefined) throw this.failure;
@@ -404,7 +407,7 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
         await Promise.all([this.closingStream ?? this.stream.close(), this.description?.close()]);
       }
     })();
-    return this.closePromise;
+    return this.shutdownPromise;
   }
 
   private receive(push: PushReply | Error | (() => void), rebalance = false): void {
