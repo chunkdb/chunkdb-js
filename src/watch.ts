@@ -555,6 +555,7 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
         txn: txn(items[6]), ...(whole?.type === "boolean" ? { whole: whole.value } : {}) };
     }
     if (this.mode !== "table") throw malformed("unexpected table change push");
+    if (kind !== "change" && kind !== "chunks") throw malformed("unexpected table data push");
     const messageIndex = watchMessageIndex(kind)!;
     if (items.length < messageIndex || items[6].type !== "array") throw malformed("incorrect event length");
     const messages = this.receivesMessages && items[messageIndex] !== undefined ? messagesOf(items[messageIndex]) : undefined;
