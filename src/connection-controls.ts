@@ -38,7 +38,10 @@ export function parseConnections(reply: ChunkReply): ChunkConnectionInfo[] {
       const counters = mapOf(progress, command);
       const count = (key: string) => uint64Of(counters.get(key) ?? bad(), key, command);
       connection.progress = { filesDone: count("files_done"), filesTotal: count("files_total"),
-        bytesDone: count("bytes_done"), bytesTotal: count("bytes_total") };
+        bytesDone: count("bytes_done"), bytesTotal: count("bytes_total"),
+        ...(counters.has("chunks_done") || counters.has("chunks_total") ? {
+          chunksDone: count("chunks_done"), chunksTotal: count("chunks_total"),
+        } : {}) };
     }
     return connection;
   });

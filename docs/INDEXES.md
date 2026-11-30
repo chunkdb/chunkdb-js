@@ -1,0 +1,28 @@
+# Find blocks by value
+
+Use a secondary index to find present blocks by a fixed-width column. Creating or dropping an index requires ADMIN on the table. A server administrator with ADMIN on `*` can enable `secondary_indexes` before creating the first index.
+
+```ts
+await client.enableFeature("secondary_indexes");
+await client.createIndex("world_js", "by_id", "id", { ifNotExists: true });
+
+const where = { text: "id = $1", args: [{ column: "id", value: 23 }] };
+let after: string | undefined;
+do {
+  const page = await client.getBlocksByValue(where, {
+    table: "world_js", columns: ["id", "light"], limit: 100, after,
+  });
+  for (const { x, y, values } of page.rows) console.log(x, y, values);
+  after = page.after ?? undefined;
+} while (after !== undefined);
+```
+
+Lookup methods require the `block_value_lookup` HELLO feature. Put the preferred indexed comparison first among the condition's top-level AND terms. The server checks the whole condition on its candidates. If it cannot use an index, the call fails unless you pass `allowScan: true`. A transaction uses scans of its snapshot and staged writes, and needs that permission.
+
+Each row has exact bigint coordinates, including `z` on a 3D table, and a `values` object. The limit is 1 through 1024 rows. Pass the opaque `after` cursor back with the same filter, arguments and options while `more` is true, even after an empty page. If the index that served an earlier page becomes unavailable, restart at the first page. A cursor names an order in the selected index or scan. Outside a transaction each page can see later commits. Call `describe(table)` to pick up columns added by another client when you want the default projection to include them.
+
+For an inclusive rectangular block range, use `getBlocksInRange([[x0, y0], [x1, y1]], where, options)`. Include a third axis in both corners for a 3D table. It returns decoded chunk forms with only the matching blocks. Its limit counts chunk cells and its `after` cursor contains chunk coordinates. Ranges covering up to 16 chunks can use coordinate reads with the default connection options. For larger ranges, connect with `helloOptions: { block_value_lookup: true }` to require a usable index, or pass `allowScan: true` to permit a scan.
+
+`describe(table).indexes` reports each definition's `name`, `column`, `prefix` and `state` when present. The server currently reports a null prefix and a `ready` state. Catalog table events expose the same definitions through `event.events[i].indexes` when the table has indexes. Use `dropIndex(table, name, { ifExists: true })` to remove a definition. With MONITOR, call `showConnections()` on a separate client to read `progress.chunksDone` and `progress.chunksTotal` while an index builds.
+
+See [server secondary indexes](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/tables/secondary-indexes.md) and [block lookup rules and errors](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/blocks/block-value-lookups.md).

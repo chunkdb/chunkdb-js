@@ -41,7 +41,7 @@ Use the `addChunkColumn`, `dropChunkColumn` and `renameChunkColumn` alteration k
 A type change without `using` refuses narrowing that loses existing values.
 Use `clamp`, `default` or `truncate` where the server permits them.
 `setDefault`, `dropDefault`, `setNullable` and `setRequired` change a column's attributes; `addCheck` and `dropCheck` add and drop CHECK constraints (the condition is CQL text: never build it from untrusted input), which `describe()` lists in `checks`, and a write that breaks one rejects with `ChunkCheckFailedError`; `renameTable` renames the table and moves its specific grants.
-See [server tables reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/TABLES.md) for conversions and schema constraints.
+See [server tables reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/tables/alter-columns.md) for conversions and schema constraints.
 
 | Option | Values |
 |---|---|
@@ -62,12 +62,24 @@ Omitted options use the server's configured defaults.
 Use `{ name: "updated", type: "u64", defaultCommitTime: true }` to stamp the last modifying commit time in a block column. For an existing column, use `{ kind: "setCommitTimeDefault", column: "updated" }` with `alterTable`. DESCRIBE and watch schemas mark these columns with `defaultCommitTime: true`.
 On a primary table, the server sweeps blocks whose expiry column holds a positive time at or before now. The change feed attributes those deletes to `@expire`.
 
+Use [secondary indexes](INDEXES.md) for reads by block value.
+
 To create a follower, pass the primary's epoch as `follower` in the table definition. `describe().options.follower` is true on followers. See [watch replication](CHANGE_FEED.md#watch-replication) for server rights and applying commits.
 
 `listTables()` lists tables visible to you.
 `swapTables(first, second)` exchanges two table names; `recoverTable(name)` serves a fenced table again.
-Dropping a table removes its specific grants. SWAP TABLES, RENAME TO and RESTORE TABLE can invalidate previously read chunk versions even when the statement fails. Read the chunk again before retrying a conditional write.
-`tableStats(name)` returns the epoch, completed revision, dimensions, retained tombstones, retained-deletion floor and counts of chunks, loaded chunks, files, slots and watches. `cacheBytes`, `historyBytes` and `feedBytes` track memory. `openTransactions` counts transactions using the table. The disk listing reports `diskBytes`, `imageBytes`, `walBytes`, `archiveBytes` and `indexBytes`. Its cost grows with the number of files. Counters are bigint.
+Dropping a table removes its specific grants. SWAP TABLES, RENAME TO, RESTORE TABLE and PROMOTE TABLE can invalidate previously read chunk versions even when the statement fails. Read the chunk again before retrying a conditional write.
+`tableStats(name)` returns the epoch, completed revision, dimensions, retained tombstones, retained-deletion floor and counts of chunks, loaded chunks, files, slots and watches. `cacheBytes`, `historyBytes` and `feedBytes` track memory. `openTransactions` counts transactions using the table. The disk listing reports `diskBytes`, `imageBytes`, `walBytes`, `archiveBytes` and `indexBytes`. `presentBlocks` counts occupied positions, including positions with zero or NULL values. `walArchiveBytes` counts sealed WALs at the continuous archive destination or in local command staging. It is null when disabled or unavailable, as indicated by `walArchiveState`. File listing cost grows with the number of files. Counts and bytes are bigint. See the [server table stats reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/chunks/table-stats.md).
+
+## Promote a follower
+
+Fence the former primary against writes and stop incoming replication before promoting a follower. Open a connection directly to the follower using one address and run `promoteTable(table)` with table ADMIN. The server needs the `table_lineage` feature, exclusive writer access and space for a private copy of the table.
+
+```ts
+const { epoch, parentEpoch, forkRevision } = await followerClient.promoteTable("world_js");
+```
+
+The reply also includes the unchanged table name. Read fresh conditional-write versions and establish new slot positions before consuming from the replacement. If promotion raises `OUTCOME_UNKNOWN` with `stage=table_promotion`, recover the table or restart the server, then inspect its role and epoch before retrying. See the [server promotion procedure](https://github.com/chunkdb/chunkdb/blob/main/docs/REPLICATION.md#promote-a-follower).
 `compactTombstones(name, before)` forgets retained deletions below a revision and returns the new floor.
 `describe(table?)` returns their schema, geometry and options.
 Schema changes require `ADMIN`; [users](USERS.md) explains table rights.

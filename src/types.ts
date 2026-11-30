@@ -88,6 +88,9 @@ export interface ChunkConnectionProgress {
   filesTotal: bigint;
   bytesDone: bigint;
   bytesTotal: bigint;
+  /** Reported while CREATE INDEX builds. */
+  chunksDone?: bigint;
+  chunksTotal?: bigint;
 }
 
 /** One live connection visible to the requesting user. */
@@ -213,7 +216,12 @@ export interface ChunkArchiveStatus {
   lastSealMs: bigint;
   error: string | null;
   stagedBytes: bigint;
-  tables: Array<{ name: string; revision: bigint }>;
+  tables: Array<{
+    name: string;
+    revision: bigint;
+    /** Commit times strictly below this Unix millisecond are certified. Zero means revision only. */
+    timeBoundMs?: bigint;
+  }>;
 }
 export interface ChunkStatus {
   directory: ChunkFeatureStatus;
@@ -258,6 +266,17 @@ export interface ChunkWatchOptions extends ChunkWatchPositionOptions {
   chunks?: boolean;
   ackTimeoutMs?: number;
   takeover?: boolean;
+}
+
+/** A member must supply the group's acknowledgment timeout in milliseconds. */
+export interface ChunkSlotMemberOptions {
+  ackTimeoutMs: number;
+}
+
+/** The assignment for this WATCH only. Open a new watch to obtain a new assignment. */
+export interface ChunkSlotAssignment {
+  readonly generation: string;
+  readonly partitions: readonly number[];
 }
 
 /** The new inclusive chunk areas of an ordinary watch. Supply one field. */
@@ -365,6 +384,8 @@ export interface ChunkSchemaEvent {
   chunkColumns?: ChunkColumn[];
   /** Present on a replication watch. */
   checks?: Array<{ name: string; expression: string }>;
+  /** Omitted when the server reports no secondary indexes. */
+  indexes?: ChunkIndexDefinition[];
   /** Present on a replication watch, in server history order. */
   step?: ChunkReplicationSchemaStep[];
   /** Column IDs in schema order, present on a replication watch. */
@@ -401,7 +422,7 @@ export interface ChunkCatalogEvent {
   position: ChunkPosition;
   commitTimeMs: bigint;
   user: string | null;
-  events: Array<{ kind: string; action: string | null; name: string | null; table: string | null; data: ChunkReply | null }>;
+  events: Array<{ kind: string; action: string | null; name: string | null; table: string | null; data: ChunkReply | null; indexes?: ChunkIndexDefinition[] }>;
   txn: bigint | null;
   /** True if a snapshot includes every table identity. Absent on older servers. */
   whole?: boolean;
@@ -444,8 +465,14 @@ export interface ChunkReplicationCompactEvent {
   before: bigint;
 }
 
+/** Terminal event for a slot member. Its position is the lowest saved position in the old assignment. */
+export interface ChunkRebalanceEvent {
+  kind: "rebalance";
+  position: ChunkPosition;
+}
+
 export type ChunkWatchEvent = ChunkChangeEvent | ChunkSchemaEvent | ChunkResyncEvent | ChunkProgressEvent | ChunkChunksEvent | ChunkCatalogEvent
-  | ChunkReplicationEvent | ChunkReplicationCollectEvent | ChunkReplicationCompactEvent;
+  | ChunkReplicationEvent | ChunkReplicationCollectEvent | ChunkReplicationCompactEvent | ChunkRebalanceEvent;
 
 export type ChunkColumnType =
   | { readonly kind: "u"; readonly bits: number }
@@ -515,6 +542,14 @@ export interface ChunkTableOptionValues {
   follower?: true;
 }
 
+/** A secondary index reported by DESCRIBE or WATCH CATALOG. */
+export interface ChunkIndexDefinition {
+  name: string;
+  column: string;
+  prefix: bigint | null;
+  state: string;
+}
+
 /** The `DESCRIBE` reply. */
 export interface ChunkTableSchema {
   table: string;
@@ -532,6 +567,8 @@ export interface ChunkTableSchema {
   chunkColumns?: ChunkColumn[];
   /** CHECK constraints: a name and a condition no present block may make false; absent without any. */
   checks?: Array<{ name: string; expression: string }>;
+  /** Omitted when the server reports no secondary indexes. */
+  indexes?: ChunkIndexDefinition[];
 }
 
 export interface ChunkColumnDefinition {
@@ -716,8 +753,48 @@ export interface ChunkCondition {
   args?: readonly ChunkArg[];
 }
 
-/** A message to publish with a block or chunk write. */
+export interface ChunkBlockLookupOptions extends ChunkReadOptions {
+  limit?: number;
+  /** Opaque cursor from the preceding page. */
+  after?: string;
+  /** Permit the server to scan when it cannot use an index. */
+  allowScan?: boolean;
+}
+
+export type ChunkBlockPoint = readonly [ChunkAxis, ChunkAxis] | readonly [ChunkAxis, ChunkAxis, ChunkAxis];
+
+/** An edit of one global block position in SET CHUNK BLOCKS. */
+export type ChunkBlockEdit =
+  | { kind: "set"; point: ChunkBlockPoint; values: Readonly<ChunkRow> }
+  | { kind: "delete"; point: ChunkBlockPoint };
+
+/** Opposite corners in block coordinates, including both endpoints. */
+export type ChunkBlockRange = readonly [
+  from: readonly [ChunkAxis, ChunkAxis],
+  to: readonly [ChunkAxis, ChunkAxis],
+] | readonly [
+  from: readonly [ChunkAxis, ChunkAxis, ChunkAxis],
+  to: readonly [ChunkAxis, ChunkAxis, ChunkAxis],
+];
+
+export interface ChunkBlockRangeOptions extends ChunkReadOptions {
+  /** Maximum chunk cells to examine. */
+  limit?: number;
+  /** Chunk cursor from the preceding page, even when that page returned no chunks. */
+  after?: { cx: ChunkAxis; cy: ChunkAxis; cz?: ChunkAxis };
+  allowScan?: boolean;
+}
+
+export interface ChunkBlockLookupPage {
+  rows: Array<{ x: bigint; y: bigint; z?: bigint; values: ChunkRow }>;
+  more: boolean;
+  after: string | null;
+}
+
+/** Commit metadata for a block or chunk write. */
 export interface ChunkPublishOptions extends ChunkTableOption {
+  /** Commit tag as up to 256 bytes. An empty tag overrides the HELLO default. */
+  tag?: Uint8Array;
   publish?: { channel: string; payload: string | Uint8Array };
 }
 
@@ -744,6 +821,12 @@ export interface ChunkWriteOptions extends ChunkConditionOptions {
   ifVersion?: bigint;
   /** Chunk writes only; tombstones count as absent and metadata-only chunks remain present. */
   ifAbsent?: boolean;
+}
+
+/** Options for SET CHUNK BLOCKS. Its guard applies to the whole chunk. */
+export interface ChunkBatchWriteOptions extends Omit<ChunkWriteOptions, "condition" | "args"> {
+  condition?: never;
+  args?: never;
 }
 
 /** A block write with RETURNING. */
@@ -829,6 +912,8 @@ export interface ChunkAggregateOptions extends ChunkTableOption {
 }
 
 export interface ChunkTransactionOptions {
+  /** Commit tag as up to 256 bytes. Applies to the entire read-write transaction. */
+  tag?: Uint8Array;
   /** How many times a transaction that ends with `CONFLICT` runs again; 5 by default. */
   retries?: number;
   /** `BEGIN READ ONLY`: a snapshot without a read set. Writes are refused; duration, history pressure or table changes can still cause conflict. */
@@ -843,6 +928,9 @@ export interface ChunkTransactionOptions {
  * across participating tables when there are writes. Write options exclude `ifVersion`.
  */
 export interface ChunkTransaction {
+  setChunkBlocks(chunk: ChunkBlockPoint, edits: readonly ChunkBlockEdit[], options?: Omit<ChunkBatchWriteOptions, "ifVersion" | "ifAbsent">): Promise<void>;
+  getBlocksByValue(where: ChunkCondition, options?: ChunkBlockLookupOptions): Promise<ChunkBlockLookupPage>;
+  getBlocksInRange(range: ChunkBlockRange, where: ChunkCondition, options?: ChunkBlockRangeOptions): Promise<ChunkAreaPage | ChunkAreaPage3D>;
   getAreaPage(area: ChunkArea2D, options?: ChunkAreaPageOptions): Promise<ChunkAreaPage>;
   getAreaRawPage(area: ChunkArea2D, options?: ChunkAreaPageOptions): Promise<ChunkAreaRawPage>;
   getAreaPage3D(area: ChunkArea3D, options?: ChunkAreaPageOptions3D): Promise<ChunkAreaPage3D>;
@@ -921,6 +1009,7 @@ export interface ChunkTableStats {
   retainedDeletionFloor: bigint;
   /** Populated chunks, cached chunks, files and bytes under the table directory, durable slots and open watches; absent on servers that do not report them. */
   chunks?: bigint;
+  presentBlocks?: bigint;
   loadedChunks?: bigint;
   files?: bigint;
   diskBytes?: bigint;
@@ -930,6 +1019,9 @@ export interface ChunkTableStats {
   imageBytes?: bigint;
   walBytes?: bigint;
   archiveBytes?: bigint;
+  /** Null when continuous WAL archive usage is disabled or unavailable. */
+  walArchiveBytes?: bigint | null;
+  walArchiveState?: "disabled" | "available" | "unavailable";
   indexBytes?: bigint;
   feedBytes?: bigint;
   slots?: bigint;
@@ -977,6 +1069,14 @@ export interface ChunkBackupResult {
   cuts: Array<{ table: string; epoch: string; revision: bigint }>;
   /** Present for BACKUP TO ... SKIP DAMAGED, even when no chunks were skipped. */
   skipped?: Array<ChunkDamage & { table: string }>;
+}
+
+/** `PROMOTE TABLE`: the new primary and its fork from the follower epoch. */
+export interface ChunkPromotionResult {
+  table: string;
+  epoch: string;
+  parentEpoch: string;
+  forkRevision: bigint;
 }
 
 /** `RESTORE TABLE`: the new table and the backed-up epoch and revision it forks from. */

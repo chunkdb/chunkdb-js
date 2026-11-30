@@ -5,6 +5,7 @@ import {
   ChunkCancelledError, ChunkClient, ChunkConnectionError, ChunkInvalidArgumentError, ChunkPool, ChunkProtocolError, ChunkServerError, encodeStatement,
 } from "../src/index";
 import { FAKE_HELLO, describeReply, startFakeServer } from "./fake-server";
+import { observeRequestSockets } from "./wire-fixtures";
 
 function gate() {
   let open!: () => void;
@@ -413,4 +414,50 @@ test("local failures preserve send order and schema changes wait for a fresh lay
       "DESCRIBE t", "SET BLOCK 1 0 IN t h = $1",
     ]);
   } finally { release.open(); await client.close(); await server.close(); }
+});
+
+const gatheredReplies = ":41\r\n-ERR INVALID_ARGUMENT reason=parameter_width wrong width\r\n$3\r\nxyz\r\n";
+
+test("one gathered write delivers consecutive replies to their pending requests", async () => {
+  const server = await startFakeServer(({ line }) => {
+    if (line === "HELLO 3") return FAKE_HELLO;
+    if (line === "FIRST" || line === "SECOND") return null;
+    if (line === "THIRD") return gatheredReplies;
+    throw new Error(line);
+  });
+  const client = new ChunkClient({ port: server.port });
+  try {
+    const [first, , third] = await Promise.all([
+      client.execute("FIRST"),
+      assert.rejects(client.execute("SECOND"), ChunkInvalidArgumentError),
+      client.execute("THIRD"),
+    ]);
+    assert.deepEqual(first, { type: "integer", value: 41n });
+    assert.deepEqual(third, { type: "bulk", value: Buffer.from("xyz") });
+    assert.equal(server.connections, 1);
+  } finally { await client.close(); await server.close(); }
+});
+
+test("one client data event drains all gathered pipeline replies", { timeout: 10000 }, async (t) => {
+  const received = gate();
+  const server = await startFakeServer(({ line }) => {
+    if (line === "HELLO 3") return FAKE_HELLO;
+    if (line === "THIRD") received.open();
+    return null;
+  });
+  const socketFor = observeRequestSockets(t, server.port);
+  const client = new ChunkClient({ port: server.port });
+  try {
+    const replies = Promise.all([
+      client.execute("FIRST"),
+      assert.rejects(client.execute("SECOND"), ChunkInvalidArgumentError),
+      client.execute("THIRD"),
+    ]);
+    await received.wait;
+    socketFor("THIRD").emit("data", Buffer.from(gatheredReplies));
+    const [first, , third] = await replies;
+    assert.deepEqual(first, { type: "integer", value: 41n });
+    assert.deepEqual(third, { type: "bulk", value: Buffer.from("xyz") });
+    assert.equal(server.connections, 1);
+  } finally { await client.close(); await server.close(); }
 });

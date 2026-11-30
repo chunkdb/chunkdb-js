@@ -40,7 +40,7 @@ Change events contain `position: { epoch, revision: bigint }`, `commitTimeMs: bi
 Coordinates are `bigint`, or `{ chunk: bigint, offset: number }` beyond absolute int64 coordinates.
 
 Schema events contain `version`, `dims`, projected `columns` and `chunkColumns`.
-Change events also include nullable bytes `tag`, nullable uint64 `txn`, and typed `chunkChanges`.
+Change events also include nullable bytes `tag` from [tagged writes](VALUES.md#tag-a-write), nullable uint64 `txn`, and typed `chunkChanges`.
 Progress events report the completed frontier, including quiet or filtered streams.
 CHUNKS events carry versioned raw forms, with null forms for deletion.
 On servers advertising `messages`, change and CHUNKS events from a commit with `PUBLISH` include `messages`. Each message has a string `channel` and a binary `payload` as a `Buffer`. A message-only commit can have empty data arrays.
@@ -93,7 +93,7 @@ A plain watch can exhaust its retained history between connections. The iterator
 
 ## Replace watched areas
 
-Both watch iterators accept `replaceAreas({ area })`, `replaceAreas({ area3D })`, `replaceAreas({ areas })` or `replaceAreas({ areas3D })` on an ordinary watch when the server advertises `watch_area_replace`. Keep consuming while the replacement is pending so earlier pushes can drain. The promise returns the cut `{ epoch, revision }` between the old and new filters. Earlier pushes may still be in the iterator's queue. Read newly watched areas after the reply and apply pushes above the chunk versions you read. [WATCH AREA reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/FEED.md)
+Both watch iterators accept `replaceAreas({ area })`, `replaceAreas({ area3D })`, `replaceAreas({ areas })` or `replaceAreas({ areas3D })` on an ordinary watch when the server advertises `watch_area_replace`. Keep consuming while the replacement is pending so earlier pushes can drain. The promise returns the cut `{ epoch, revision }` between the old and new filters. Earlier pushes may still be in the iterator's queue. Read newly watched areas after the reply and apply pushes above the chunk versions you read. [WATCH AREA reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/feed/watch-and-slot-statements.md)
 
 If the connection drops before confirming a replacement, `watchResumable` reattaches with the previous confirmed areas. After confirmation it drains the queued old-filter pushes and reattaches with the new areas. The cut reply can arrive before a server `resync`. If the connection drops before delivered pushes establish progress through the cut, the iterator emits `resync` at the cut so the application can rebuild state.
 
@@ -106,6 +106,8 @@ A `catalog` event contains table, user and slot entries, each with an action, na
 On reconnect the iterator requests a fresh snapshot. A catalog position carries no information about which records the previous login could see. If the application already has a catalog view, the iterator emits `resync` before the new snapshot. Replace the old view with the snapshot, including when its `whole` flag is false because the server could not read every table identity.
 
 An explicit `after` applies to the first attachment. Supply it only when you can verify that the saved view and the current watch use the same login identity and MANAGES USERS setting. When that visibility is uncertain, omit `after` and rebuild from a snapshot. The same rule applies when reopening `client.watchCatalog(...)` or `pool.watchCatalog(...)` yourself. With the directory feature `catalog_revision`, the exact current position can resume across a server restart if the view is still valid.
+
+Table catalog events expose `indexes` when the table has secondary indexes. `CREATE INDEX` and `DROP INDEX` arrive as table alterations. See [secondary indexes](INDEXES.md).
 
 ## Watch replication
 
@@ -124,7 +126,7 @@ For a follower seeded at the appropriate cut and schema, pass the received `wire
 
 Use `client.watchReplicationResumable(table, { after: savedPosition })` or the pool method to reconnect as you consume the replication stream. It resumes from the latest delivered position and forwards any server `resync`. It accepts the same reconnect limits as `watchResumable` and discovers the new primary when [several addresses are configured](CONNECTIONS.md#find-a-primary).
 
-Close the stream explicitly or break out of `for await`. For a plain `watchReplication`, reconnect by opening a new stream with your saved position. See the [server feed reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/FEED.md#watch-replication) for capture, restore and resume rules.
+Close the stream explicitly or break out of `for await`. For a plain `watchReplication`, reconnect by opening a new stream with your saved position. See the [server feed reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/feed/watch-replication.md) for capture, restore and resume rules.
 
 ## Fill an area and watch a change
 

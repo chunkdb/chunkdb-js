@@ -57,6 +57,17 @@ test("SHOW CONNECTIONS reports exact progress counters for CHECK TABLE", () => {
  assert.throws(() => parseConnections(listing(map({ ...progress, bytes_done: ":-1\r\n" }))), ChunkProtocolError);
 });
 
+test("SHOW CONNECTIONS reports CREATE INDEX chunk progress", () => {
+ const record = { id: ":2\r\n", user: bulk("admin"), peer: bulk("127.0.0.1:42"), state: bulk("running"), statement: bulk("CREATE INDEX by_n ON t (n)") };
+ const progress = { files_done: ":0\r\n", files_total: ":0\r\n", bytes_done: ":0\r\n", bytes_total: ":0\r\n",
+  chunks_done: ":9007199254740993\r\n", chunks_total: ":9007199254740994\r\n", future: "*0\r\n" };
+ const listing = (fields: Record<string, string>) => parsed("*1\r\n" + map({ ...record, progress: map(fields) }));
+ assert.deepEqual(parseConnections(listing(progress))[0].progress, {
+  filesDone: 0n, filesTotal: 0n, bytesDone: 0n, bytesTotal: 0n, chunksDone: 9007199254740993n, chunksTotal: 9007199254740994n,
+ });
+ assert.throws(() => parseConnections(listing({ ...progress, chunks_done: "_\r\n" })), ChunkProtocolError);
+});
+
 test("statement timeout keeps explicit zero and checks request and reply bounds",async()=>{
  for(const value of [0,86400000,0n,86400000n]) {
   const server=await startFakeServer(({line})=>{assert.equal(line,`HELLO 3 WITH statement_timeout_ms = ${value}`);return FAKE_HELLO;});

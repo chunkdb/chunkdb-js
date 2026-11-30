@@ -1,4 +1,4 @@
-import type { ChunkErrorPhase, ChunkMigration, ChunkMigrationResult } from "./types.js";
+import type { ChunkErrorPhase, ChunkMigration, ChunkMigrationResult, ChunkPosition } from "./types.js";
 
 export type ChunkRetryClass = "reread" | "rerun" | "backoff" | "unknown_outcome" | "fatal";
 
@@ -97,6 +97,28 @@ export class ChunkError extends Error {
 }
 
 export class ChunkConnectionError extends ChunkError {}
+
+/** The member assignment ended before the client could complete the ACK. */
+export class ChunkSlotRebalancedError extends ChunkConnectionError {
+  readonly position: Readonly<ChunkPosition>;
+
+  constructor(position: ChunkPosition) {
+    super("the slot member assignment ended before ACK completed", { phase: "request", command: "ACK" });
+    this.position = Object.freeze({ ...position });
+  }
+}
+
+/** A requested ACK exceeds the saved position in the rebalance. */
+export class ChunkSlotAckUnconfirmedError extends ChunkConnectionError {
+  readonly position: Readonly<ChunkPosition>;
+
+  constructor(readonly requestedRevision: bigint, position: ChunkPosition) {
+    super(`could not confirm slot ACK ${requestedRevision}; rebalance saved through ${position.revision}`, {
+      phase: "response", command: "UNWATCH",
+    });
+    this.position = Object.freeze({ ...position });
+  }
+}
 
 export class ChunkTimeoutError extends ChunkError {}
 

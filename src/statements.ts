@@ -12,6 +12,7 @@ import type {
   ChunkCheckTableResult,
   ChunkDamage,
   ChunkMigrationRecord,
+  ChunkPromotionResult,
   ChunkRestoreResult,
   ChunkTableStats,
   ChunkUserLimits,
@@ -28,13 +29,14 @@ export function unsupportedBackupStream(): ChunkProtocolError {
   return requestError("BACKUP STREAM is unsupported by execute(). Use backup(destination) for server-side backup", "BACKUP STREAM");
 }
 
-const TABLE_STATEMENT = /^[ \t]*(?:CREATE[ \t]+TABLE[ \t]+(?:IF[ \t]+NOT[ \t]+EXISTS[ \t]+)?|ALTER[ \t]+TABLE[ \t]+|DROP[ \t]+TABLE[ \t]+(?:IF[ \t]+EXISTS[ \t]+)?|RECOVER[ \t]+TABLE[ \t]+)([a-z_][a-z0-9_]*)/i;
+const TABLE_STATEMENT = /^[ \t]*(?:CREATE[ \t]+TABLE[ \t]+(?:IF[ \t]+NOT[ \t]+EXISTS[ \t]+)?|ALTER[ \t]+TABLE[ \t]+|DROP[ \t]+TABLE[ \t]+(?:IF[ \t]+EXISTS[ \t]+)?|(?:PROMOTE|RECOVER)[ \t]+TABLE[ \t]+)([a-z_][a-z0-9_]*)/i;
+const INDEX_STATEMENT = /^[ \t]*(?:CREATE[ \t]+INDEX[ \t]+(?:IF[ \t]+NOT[ \t]+EXISTS[ \t]+)?|DROP[ \t]+INDEX[ \t]+(?:IF[ \t]+EXISTS[ \t]+)?)[a-z_][a-z0-9_]*[ \t]+ON[ \t]+([a-z_][a-z0-9_]*)/i;
 const MULTI_TABLE_DDL = /^[ \t]*(?:RESTORE[ \t]+TABLE|SWAP[ \t]+TABLES|MIGRATE|ALTER[ \t]+TABLE[ \t]+[a-z_][a-z0-9_]*[ \t]+RENAME[ \t]+TO)\b/i;
 
 /** The cache entry a raw statement can change, "*" for all tables, or null for none. */
 export function schemaChanges(statement: string): string | null {
   if (MULTI_TABLE_DDL.test(statement)) return "*";
-  return TABLE_STATEMENT.exec(statement)?.[1].toLowerCase() ?? null;
+  return (TABLE_STATEMENT.exec(statement) ?? INDEX_STATEMENT.exec(statement))?.[1].toLowerCase() ?? null;
 }
 
 function malformed(message: string, command: string): never {
@@ -123,6 +125,16 @@ export function parseTableStats(reply: ChunkReply): ChunkTableStats {
   const fields = mapOf(reply, command);
   const revision = fieldOf(fields, "revision", command);
   const dims = uint64Of(fieldOf(fields, "dims", command), "dims", command);
+  const archiveSize = fields.get("wal_archive_bytes"), archiveState = fields.get("wal_archive_state");
+  let archive: Pick<ChunkTableStats, "walArchiveState" | "walArchiveBytes"> = {};
+  if (archiveState !== undefined || archiveSize !== undefined) {
+    const state = textOf(fieldOf(fields, "wal_archive_state", command), "wal_archive_state", command);
+    if (state !== "available" && state !== "unavailable" && state !== "disabled") return malformed("invalid wal_archive_state", command);
+    if (archiveSize === undefined || (state === "available") === (archiveSize.type === "null")) {
+      return malformed("wal_archive_bytes does not match wal_archive_state", command);
+    }
+    archive = { walArchiveState: state, walArchiveBytes: archiveSize.type === "null" ? null : uint64Of(archiveSize, "wal_archive_bytes", command) };
+  }
   if (dims !== 2n && dims !== 3n) return malformed("dims is not 2 or 3", command);
   return {
     epoch: epochOf(fieldOf(fields, "epoch", command), command),
@@ -130,8 +142,9 @@ export function parseTableStats(reply: ChunkReply): ChunkTableStats {
     dims: dims === 2n ? 2 : 3,
     tombstones: uint64Of(fieldOf(fields, "tombstones", command), "tombstones", command),
     retainedDeletionFloor: uint64Of(fieldOf(fields, "retained_deletion_floor", command), "retained_deletion_floor", command),
+    ...archive,
     ...Object.fromEntries(([
-      ["chunks", "chunks"], ["loaded_chunks", "loadedChunks"], ["files", "files"], ["disk_bytes", "diskBytes"],
+      ["chunks", "chunks"], ["present_blocks", "presentBlocks"], ["loaded_chunks", "loadedChunks"], ["files", "files"], ["disk_bytes", "diskBytes"],
       ["slots", "slots"], ["watches", "watches"], ["cache_bytes", "cacheBytes"], ["history_bytes", "historyBytes"],
       ["open_transactions", "openTransactions"], ["image_bytes", "imageBytes"], ["wal_bytes", "walBytes"],
       ["archive_bytes", "archiveBytes"], ["index_bytes", "indexBytes"], ["feed_bytes", "feedBytes"],
@@ -221,6 +234,18 @@ export function parseBackup(reply: ChunkReply, expectSkipped = false): ChunkBack
     });
   }
   return result;
+}
+
+export function parsePromotion(reply: ChunkReply, table: string): ChunkPromotionResult {
+  const command = "PROMOTE TABLE";
+  const fields = mapOf(reply, command);
+  if (textOf(fieldOf(fields, "table", command), "table", command) !== table) return malformed("unexpected table name", command);
+  return {
+    table,
+    epoch: epochOf(fieldOf(fields, "epoch", command), command),
+    parentEpoch: epochOf(fieldOf(fields, "parent_epoch", command), command),
+    forkRevision: uint64Of(fieldOf(fields, "fork_revision", command), "fork_revision", command),
+  };
 }
 
 export function parseRestore(reply: ChunkReply): ChunkRestoreResult {

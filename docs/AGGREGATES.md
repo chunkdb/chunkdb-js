@@ -35,4 +35,4 @@ A function over no value is null.
 
 AGGREGATE has no pages; a selector covers at most `maxAreaChunks` chunk cells, so split a larger area and combine COUNT, SUM, MIN and MAX of the parts.
 Inside a transaction, `tx.aggregate` and `tx.aggregateByChunk` read the transaction's snapshot and its own writes.
-See the [server AGGREGATE reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/AGGREGATE.md) for rounding and errors.
+See the [server AGGREGATE reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/aggregate/aggregate.md) for rounding and [error cases](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/aggregate/errors.md).

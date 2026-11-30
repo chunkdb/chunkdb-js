@@ -105,6 +105,43 @@ Create a slot with 1 through 256 partitions, then select a distinct set of zero-
 
 `listSlots` returns one `{ partition, acked, attached, peer, lastAckMs }` entry per partition, including partition 0 on an unpartitioned slot. The slot-level `acked` is the lowest written position. A resumable watch keeps the same selected partitions on reconnect. A slow partition can keep the slot's retained history from advancing.
 
+## Join a slot member group
+
+Create a slot with at least two partitions. Each worker supplies a distinct member name and the same positive acknowledgment timeout on every join. The server selects the partitions. `watch.assignment` reports the sorted partition numbers and the opaque `generation` for that watch. Calls to `ack(revision)` send that generation automatically.
+
+Use your application's `saveOutputAndPosition` to persist each eligible event's output and position before acknowledging it.
+
+```ts
+import { ChunkSlotAckUnconfirmedError, ChunkSlotRebalancedError } from "@chunkdb/client";
+
+const watch = await client.watchSlotMember("world_js", "workers", "worker_a", { ackTimeoutMs: 30000 });
+try {
+  for await (const event of watch) {
+    if (event.kind === "rebalance") {
+      console.log("Saved position", event.position);
+      continue;
+    }
+    if (event.kind !== "change" && event.kind !== "chunks" && event.kind !== "progress") continue;
+    await saveOutputAndPosition(event);
+    try {
+      await watch.ack(event.position.revision);
+    } catch (error) {
+      if (!(error instanceof ChunkSlotRebalancedError)) throw error;
+      // Continue reading so the iterator can deliver the rebalance.
+    }
+  }
+} finally {
+  try {
+    await watch.close();
+  } catch (error) {
+    if (!(error instanceof ChunkSlotAckUnconfirmedError)) throw error;
+    console.log("ACK may replay", error.requestedRevision, error.position);
+  }
+}
+```
+
+A `rebalance` event ends the old assignment and reports the lowest saved position of its partitions. A change can already be buffered when the rebalance arrives. An ACK fenced by the rebalance rejects with `ChunkSlotRebalancedError`, whose `position` gives the saved position. Continue reading to receive the terminal event. If that saved position is below a requested ACK, `close()` rejects with `ChunkSlotAckUnconfirmedError` even after you read the event. Its `requestedRevision` and `position` identify what may replay. Rejoin with the same member name and timeout for a fresh assignment. A server rejection of an already sent ACK can still surface through `next()`. A lost connection can reserve its assignment for the ACK timeout. See [server member groups](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/feed/member-groups.md).
+
 ## If it fails
 
 | Error | What you do |
