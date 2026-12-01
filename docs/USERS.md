@@ -60,8 +60,15 @@ MONITOR, BACKUP and REPLICATION are server rights granted on `"*"`. MONITOR can 
 
 Use `createUser(name, password, { ifNotExists: true })` and `dropUser(name, { ifExists: true })` for conditional administration. Pass an array of rights to apply them atomically.
 
-```ts
+```ts docs-check
+await client.createUser("replicator", "example-password");
 await client.grant(["MONITOR", "REPLICATION"], "*", "replicator");
+console.log((await client.listUsers()).find(({ name }) => name === "replicator")?.serverRights.join(", "));
+await client.dropUser("replicator", { ifExists: true });
+```
+
+```output
+MONITOR, REPLICATION
 ```
 
 `setUserLimits` accepts a bigint `maxConnections` through uint64 and a numeric `statementsPerSec` through 65536. Zero disables a limit.

@@ -244,13 +244,21 @@ Mutations require known column types and reject unknown descriptors before sendi
 
 Pass up to 1024 two- or three-axis points of the same dimensionality to `getBlocksAt`. Each entry has a `row`, which is null for a missing block. Input order and duplicates are preserved. Set `withVersion: true` for each entry's nullable chunk version and `withSchema: true` for the schema version of the whole list.
 
-```ts
-const { entries, schemaVersion } = await client.getBlocksAt([[0, 0], [1, 0], [0, 0]], {
+```ts docs-check
+await client.setBlock(0, 0, { id: 7 });
+const { entries, schemaVersion } = await client.getBlocksAt([[0, 0], [16, 0], [0, 0]], {
   table: "world_js",
   columns: ["id"],
   withVersion: true,
   withSchema: true,
 });
+console.log(entries.map(({ row }) => row?.id ?? null));
+console.log(typeof entries[0].version, typeof schemaVersion);
+```
+
+```output
+[ 7, null, 7 ]
+bigint bigint
 ```
 
 Use `getBlockAt(point, options)` to request the same metadata independently for one point. Point coordinates accept safe numbers or int64 bigint. Both methods are available inside transactions. Point lists outside a transaction read each point independently. [Server point-list reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/blocks/point-list-reads.md)
