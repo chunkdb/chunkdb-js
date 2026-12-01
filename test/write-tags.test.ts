@@ -155,7 +155,7 @@ test("bound block versions use a u64 frame before publish and tag, and transacti
       case "SET BLOCK 0 0 IN t h = $1 IF VERSION $2 PUBLISH 'world.edit' $3 TAG $4":
         assert.deepEqual(frames, [unsignedFrame(7), unsignedFrame(max), Buffer.from("saved"), Buffer.from([0])]);
         return integer(max);
-      case "DELETE BLOCK 0 0 FROM t IF VERSION $1 RETURNING h":
+      case "DELETE BLOCK 0 0 FROM t IF VERSION $1 RETURNING OLD h":
         assert.deepEqual(frames, [unsignedFrame(max)]);
         return map({ applied: "#f\r\n", version: integer(5), rows: array() });
       case "BEGIN": return "+OK\r\n";
@@ -171,7 +171,10 @@ test("bound block versions use a u64 frame before publish and tag, and transacti
     assert.equal(await client.setBlock(0, 0, { h: 7 }, {
       ifVersionParameter: max, publish: { channel: "world.edit", payload: "saved" }, tag: Uint8Array.of(0),
     }), max);
-    assert.deepEqual(await client.deleteBlockReturning(0, 0, { ifVersionParameter: max, returning: { columns: ["h"] } }),
+    const beforeDelete = server.requests.length;
+    await assert.rejects(client.deleteBlockReturning(0, 0), /returning\.old/);
+    assert.equal(server.requests.length, beforeDelete);
+    assert.deepEqual(await client.deleteBlockReturning(0, 0, { ifVersionParameter: max, returning: { old: true, columns: ["h"] } }),
       { applied: false, version: 5n, rows: [] });
     assert.equal(await client.transaction(async (tx) => {
       assert.deepEqual(await tx.setBlockReturning(0, 0, { h: 7 }, { returning: { columns: ["h"] } }), {
@@ -200,5 +203,22 @@ test("HELLO preserves parameter bytes and tolerates future capabilities", async 
     await client.connect();
     assert.deepEqual(client.serverInfo()?.features, ["write_tags", "future_feature"]);
     assert.deepEqual(client.serverInfo()?.options, { client_name: "world", statement_timeout_ms: 500, default_tag: tag, block_value_lookup: true });
+  } finally { await client.close(); await server.close(); }
+});
+
+test("RETURNING treats a leading old or new projection as a column name", async () => {
+  const returning = map({ applied: "#t\r\n", version: integer(3), rows: array(array(integer(0), integer(0), integer(1))) });
+  const server = await startFakeServer(({ line }) => {
+    if (line === "HELLO 3") return helloWith("returning");
+    if (line === "DESCRIBE t") return describeReply("u8").replace(bulk("h"), bulk("new"));
+    if (line === "SET BLOCK 0 0 IN t new = $1 RETURNING NEW new") return returning;
+    if (line === "DELETE BLOCK 0 0 FROM t RETURNING OLD new") return returning;
+    throw new Error(line);
+  });
+  const client = new ChunkClient({ port: server.port, table: "t" });
+  try {
+    const columns = ["new"];
+    assert.deepEqual((await client.setBlockReturning(0, 0, { new: 1 }, { returning: { columns } })).rows[0].values, { new: 1 });
+    assert.deepEqual((await client.deleteBlockReturning(0, 0, { returning: { old: true, columns } })).rows[0].values, { new: 1 });
   } finally { await client.close(); await server.close(); }
 });

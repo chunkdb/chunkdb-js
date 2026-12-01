@@ -265,6 +265,11 @@ export interface ChunkWatchPositionOptions {
   after?: ChunkPosition;
 }
 
+export interface ChunkReplicationWatchOptions extends ChunkWatchPositionOptions {
+  /** Table dimensions, useful when the login cannot DESCRIBE the table. */
+  dims?: 2 | 3;
+}
+
 /** An absolute block coordinate, or an exact chunk/offset address beyond int64. */
 export type ChunkWatchCoordinate = bigint | { chunk: bigint; offset: number };
 
@@ -317,6 +322,8 @@ export interface ChunkResumableWatchPositionOptions extends ChunkWatchPositionOp
 }
 
 export interface ChunkResumableWatchOptions extends ChunkWatchOptions, ChunkResumableWatchPositionOptions {}
+
+export interface ChunkResumableReplicationWatchOptions extends ChunkReplicationWatchOptions, ChunkResumableWatchPositionOptions {}
 
 /** Filters persisted when a durable slot is created. */
 export interface ChunkSlotOptions extends ChunkWatchAreas {
@@ -945,6 +952,10 @@ export interface ChunkScanDataOptions extends ChunkScanOptions {
   columns?: readonly string[];
 }
 
+export interface ChunkScanOptions2D extends Omit<ChunkScanDataOptions, "after"> {
+  after?: { cx: ChunkAxis; cy: ChunkAxis };
+}
+
 export interface ChunkScanOptions3D extends Omit<ChunkScanDataOptions, "after" | "area"> {
   after?: ChunkPoint3D;
   /** Restrict the scan to this box or radius in chunk coordinates. */
@@ -957,6 +968,8 @@ export interface ChunkScanEntry extends ChunkCoord {
   chunk?: ChunkState | null;
   deleted?: boolean;
 }
+
+export interface ChunkScanEntry2D extends Omit<ChunkScanEntry, "cx" | "cy">, ChunkCoordExact {}
 
 export interface ChunkScanEntry3D extends ChunkCoord3D {
   version: bigint;
@@ -973,6 +986,8 @@ export interface ChunkScanDataPage {
   position: bigint | null;
   retainedDeletionFloor: bigint;
 }
+
+export interface ChunkScanPage2D extends Omit<ChunkScanDataPage, "chunks" | "after"> { chunks: ChunkScanEntry2D[]; after?: ChunkCoordExact }
 
 export interface ChunkScanPage3D extends Omit<ChunkScanDataPage, "chunks" | "after"> { chunks: ChunkScanEntry3D[]; after?: ChunkCoord3D }
 
@@ -1024,6 +1039,7 @@ export interface ChunkTransaction {
   getAreaRawWithSchema(area: ChunkArea, options?: ChunkAreaReadOptions): Promise<ChunkAreaMetadata<ChunkAreaRawEntry>>;
   describe(table?: string): Promise<ChunkTableSchema>;
   scanChunksWithOptions(options?: ChunkScanDataOptions): Promise<ChunkScanDataPage>;
+  scanChunks2D(options?: ChunkScanOptions2D): Promise<ChunkScanPage2D>;
   scanChunks3D(options?: ChunkScanOptions3D): Promise<ChunkScanPage3D>;
   setBlockReturning(x: number, y: number, values: Readonly<Record<string, ChunkValue | ChunkExpr>>, options?: Omit<ChunkReturningOptions, "ifVersion" | "ifVersionParameter" | "ifAbsent">): Promise<ChunkWriteResult>;
   deleteBlockReturning(x: number, y: number, options?: Omit<ChunkReturningOptions, "ifVersion" | "ifVersionParameter" | "ifAbsent">): Promise<ChunkWriteResult>;

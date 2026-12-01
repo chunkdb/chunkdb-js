@@ -45,7 +45,7 @@ import {
 import { tlsChannelBinding, type ScramChannelBinding } from "./channel-binding.js";
 import { chunkFormLimit, decodeChunkForm, encodeChunkForm } from "./chunk-form.js";
 import { connectionId, controlAcknowledgment, parseConnections } from "./connection-controls.js";
-import { AreaDecodeLimitError, checkAreaDecodedCells, checkScale, decodeSectionedChunk, encodeSectionedChunk } from "./sectioned-chunk.js";
+import { ChunkDecodeLimitError, checkDecodedChunkCells, checkScale, decodeSectionedChunk, encodeSectionedChunk } from "./sectioned-chunk.js";
 import { captureAreaPage, decodeAreaPage, rawAreaReplyOptions, type AreaPageRequest } from "./area-page.js";
 import { parseSectionedForm } from "./chunk-sections.js";
 import { statusShowsPrimary, unavailableEndpoint } from "./primary-discovery.js";
@@ -132,10 +132,12 @@ import type {
   ChunkAreaRawEntry3D,
   ChunkCoord3D,
   ChunkScanDataOptions,
+  ChunkScanOptions2D,
   ChunkScanOptions3D,
   ChunkScanEntry,
   ChunkScanEntry3D,
   ChunkScanDataPage,
+  ChunkScanPage2D,
   ChunkScanPage3D,
   ChunkBlockMetadata,
   ChunkAreaMetadata,
@@ -181,6 +183,8 @@ import type {
   ChunkWatchOptions,
   ChunkSlotMemberOptions,
   ChunkWatchPositionOptions,
+  ChunkReplicationWatchOptions,
+  ChunkResumableReplicationWatchOptions,
   ChunkResumableWatchOptions,
   ChunkResumableWatchPositionOptions,
   ParsedChunkUri,
@@ -973,13 +977,13 @@ export class ChunkClient {
   }
 
   /** Single-table replication events on a dedicated connection. */
-  watchReplication(table: string, options: ChunkWatchPositionOptions = {}): Promise<ChunkWatch> {
+  watchReplication(table: string, options: ChunkReplicationWatchOptions = {}): Promise<ChunkWatch> {
     if (this.disposed) return Promise.reject(new ChunkConnectionError("client is closed", { phase: "connect" }));
-    return ChunkWatch.open(() => this.watchClient(table), table, { after: options.after }, undefined, "replication");
+    return ChunkWatch.open(() => this.watchClient(table), table, { after: options.after, dims: options.dims }, undefined, "replication");
   }
 
   /** A dedicated replication watch that resumes after connection loss. Close it separately. */
-  watchReplicationResumable(table: string, options: ChunkResumableWatchPositionOptions = {}): Promise<ChunkResumableWatch> {
+  watchReplicationResumable(table: string, options: ChunkResumableReplicationWatchOptions = {}): Promise<ChunkResumableWatch> {
     if (this.disposed) return Promise.reject(new ChunkConnectionError("client is closed", { phase: "connect" }));
     return ChunkResumableWatch.open(() => this.watchClient(table), table, options, "replication");
   }
@@ -1667,6 +1671,18 @@ export class ChunkClient {
       cx: integerOf({ type: "integer", value: cx }, "cx", "SCAN CHUNKS"), cy: integerOf({ type: "integer", value: cy }, "cy", "SCAN CHUNKS") })) };
   }
 
+  /** Two-dimensional scan pages with exact int64 coordinates and cursors. */
+  scanChunks2D(options: ChunkScanOptions2D = {}): Promise<ChunkScanPage2D> {
+    return this.enqueue(() => this.scanChunks2DExactOp(options));
+  }
+
+  private async scanChunks2DExactOp(options: ChunkScanOptions2D): Promise<ChunkScanPage2D> {
+    const after = options.after === undefined ? undefined : [axis3D(options.after.cx, "after.cx"), axis3D(options.after.cy, "after.cy")];
+    const { after: next, chunks, ...page } = await this.scanChunksDataOp(options, 2, after);
+    return { ...page, chunks: chunks.map(({ cz: _cz, ...entry }) => entry),
+      ...(next === undefined ? {} : { after: { cx: next.cx, cy: next.cy } }) };
+  }
+
   /** Three-dimensional scans retain exact coordinates and tombstone versions. */
   scanChunks3D(options: ChunkScanOptions3D = {}): Promise<ChunkScanPage3D> {
     return this.enqueue(() => this.scanChunks3DOp(options));
@@ -1681,7 +1697,7 @@ export class ChunkClient {
     return scanAllChunks3D(this, options);
   }
 
-  private async scanChunksDataOp(options: Omit<ChunkScanDataOptions | ChunkScanOptions3D, "after">, dims: 2 | 3, after: readonly bigint[] | undefined): Promise<ChunkScanPage3D> {
+  private async scanChunksDataOp(options: Omit<ChunkScanOptions2D | ChunkScanOptions3D, "after">, dims: 2 | 3, after: readonly bigint[] | undefined): Promise<ChunkScanPage3D> {
     const command = "SCAN CHUNKS", table = this.tableOf(options);
     if (options.area !== undefined && options.blocks !== undefined) throw requestError("AREA and BLOCKS exclude each other", command);
     const filtered = options.where !== undefined || options.blocks !== undefined;
@@ -2045,6 +2061,9 @@ export class ChunkClient {
   private blockRangeOp(range: ChunkBlockRange, where: ChunkCondition | undefined, options: ChunkBlockRangeOptions, paged: false): Promise<ChunkAreaMetadata<ChunkAreaPageEntry | ChunkAreaEntry3D>>;
   private async blockRangeOp(range: ChunkBlockRange, where: ChunkCondition | undefined, options: ChunkBlockRangeOptions, paged = true):
     Promise<ChunkAreaPage | ChunkAreaPage3D | ChunkAreaMetadata<ChunkAreaPageEntry | ChunkAreaEntry3D>> {
+    if (!paged && (options.limit !== undefined || options.after !== undefined)) {
+      throw requestError("an unpaged GET BLOCKS does not take limit or after", BLOCK_LOOKUP);
+    }
     if (options.allowScan === true && where === undefined) throw requestError("ALLOW SCAN requires WHERE", BLOCK_LOOKUP);
     const scaled = areaScale(options);
     const filter = whereClause(where, BLOCK_LOOKUP);
@@ -2052,12 +2071,7 @@ export class ChunkClient {
     const table = this.tableOf(options);
     return this.withLayout(table, async (layout) => {
       await this.ensureConnected(BLOCK_LOOKUP);
-      if (where !== undefined && !this.info?.features?.includes("block_value_lookup")) throw requestError("the server does not support block_value_lookup", BLOCK_LOOKUP);
       const request = blockRangeRequest(range, options, layout.schema.chunk);
-      if (where !== undefined && options.allowScan !== true && this.info?.options?.block_value_lookup !== true &&
-          request.first.reduce((count, first, i) => count * (request.last[i] - first + 1n), 1n) > 16n) {
-        throw requestError("GET BLOCKS over 16 chunks needs HELLO block_value_lookup=true or allowScan: true", BLOCK_LOOKUP);
-      }
       const areaLimits = this.areaReplyLimits();
       const limit = request.limit ?? areaLimits.maxAreaChunks;
       if (limit > areaLimits.maxAreaChunks) throw requestError("GET BLOCKS limit exceeds maxAreaChunks", BLOCK_LOOKUP);
@@ -2075,7 +2089,7 @@ export class ChunkClient {
         const schemaVersion = uint64Of(version, "schema version", BLOCK_LOOKUP);
         this.checkReadSchema(layout, schemaVersion);
         const items = itemsOf(rows, BLOCK_LOOKUP);
-        checkAreaDecodedCells(layout, indexes, items.length);
+        checkDecodedChunkCells(layout, indexes, items.length, BLOCK_LOOKUP, scaled);
         const entries = items.map((item) => {
           checkpoint();
           const fields = itemsOf(item, BLOCK_LOOKUP);
@@ -2146,9 +2160,10 @@ export class ChunkClient {
   private async returningOp(point: GridPoint, values: Readonly<Record<string, ChunkValue | ChunkExpr>> | null, options: ChunkReturningOptions): Promise<ChunkWriteResult> {
     const command = values === null ? "DELETE BLOCK" : "SET BLOCK";
     const returning = options.returning ?? {};
-    if (values === null && returning.old === false) throw requestError("DELETE BLOCK returns only OLD values", command);
+    if (values === null && returning.old !== true) throw requestError("DELETE BLOCK returns the old block; set returning.old", command);
     const names = returning.columns === undefined || returning.columns.length === 0 ? undefined : returning.columns.map((name) => checkName(name, "a column name"));
-    const suffix = ` RETURNING ${returning.old === true ? "OLD " : ""}${names === undefined ? "*" : names.join(", ")}`;
+    const direction = returning.old === true ? "OLD " : names?.[0] === "old" || names?.[0] === "new" ? "NEW " : "";
+    const suffix = ` RETURNING ${direction}${names === undefined ? "*" : names.join(", ")}`;
     const reply = values === null ? await this.deleteBlockOp(point, options, suffix) : await this.setBlockOp(point, values, options, suffix);
     return await this.withLayout(this.tableOf(options), async (layout) => parseWriteResult(layout, names, reply, command));
   }
@@ -2306,7 +2321,7 @@ export class ChunkClient {
     try { checkpoint(); const value = decode(response.reply, checkpoint); checkpoint(); return value; }
     catch (error) {
       try { checkpoint(); } catch (expired) { error = expired; }
-      if (error instanceof ChunkTimeoutError || error instanceof ChunkProtocolError && error.phase === "protocol" && !(error instanceof StaleSchemaError) && !(error instanceof AreaDecodeLimitError)) {
+      if (error instanceof ChunkTimeoutError || error instanceof ChunkProtocolError && error.phase === "protocol" && !(error instanceof StaleSchemaError) && !(error instanceof ChunkDecodeLimitError)) {
         const tx = this.sendTurns.getStore()?.tx;
         if (tx?.socket === response.socket) { tx.failure ??= error; tx.began = false; }
         if (this.socket === response.socket) this.clearConnectionState(error);
@@ -2344,7 +2359,7 @@ export class ChunkClient {
       const schemaVersion = uint64Of(reply[0], "schema version", command);
       this.checkReadSchema(layout, schemaVersion);
       const page = decodeAreaPage(reply[1], request, maxChunks, checkpoint, command);
-      if (!raw) checkAreaDecodedCells(layout, indexes, page.rows.length);
+      if (!raw) checkDecodedChunkCells(layout, indexes, page.rows.length, command, scaled);
       const chunks = page.rows.map((row) => {
         checkpoint();
         const fields = itemsOf(row, command), form = bulkOf(fields[request.dims], command);
@@ -2379,7 +2394,7 @@ export class ChunkClient {
           reply = fields[1];
         }
         const rows = itemsOf(reply, "GET AREA");
-        if (!raw) checkAreaDecodedCells(layout, indexes, rows.length);
+        if (!raw) checkDecodedChunkCells(layout, indexes, rows.length, "GET AREA", scaled);
         const entries = rows.map((item) => {
           checkpoint();
           const fields = itemsOf(item, "GET AREA");
@@ -2401,14 +2416,15 @@ export class ChunkClient {
   ): Promise<ChunkAggregateResult | ChunkAggregateRow[]> {
     const table = this.tableOf(options);
     const calls = aggregateFunctions(functions);
+    const count = functions.length;
+    const dims = "blocks" in selector ? selector.blocks[0].length : "chunk" in selector ? selector.chunk.length :
+      ("radius" in selector ? "cz" in selector : "cz0" in selector) ? 3 : 2;
     const statement = `AGGREGATE ${aggregateSelector(selector)} FROM ${table} ${calls}${whereClause(options.where, "AGGREGATE")}${byChunk ? " BY CHUNK" : ""}`;
     const args = options.where?.args;
     const reply = args === undefined || args.length === 0
       ? await this.run(statement, [], "AGGREGATE")
       : await this.withLayout(table, async (layout) => await this.run(statement, encodeArgs(layout, args, "AGGREGATE"), "AGGREGATE"));
-    const dims = "blocks" in selector ? selector.blocks[0].length : "chunk" in selector ? selector.chunk.length :
-      "cz" in selector || "cz0" in selector ? 3 : 2;
-    return byChunk ? parseAggregateRows(reply, functions.length, dims) : parseAggregate(reply, calls.toLowerCase().split(", "));
+    return byChunk ? parseAggregateRows(reply, count, dims) : parseAggregate(reply, calls.toLowerCase().split(", "));
   }
 
   private async getAreaOp(area: ChunkArea, options: ChunkAreaReadOptions): Promise<ChunkAreaEntry[]> {
@@ -2421,7 +2437,7 @@ export class ChunkClient {
         "rows", undefined, encodeArgs(layout, options.where?.args, "GET AREA"));
       return this.decodeAreaResponse(response, (reply, checkpoint) => {
         const entries = this.areaEntries(reply, layout.schema.dims, checkpoint);
-        checkAreaDecodedCells(layout, indexes, entries.length);
+        checkDecodedChunkCells(layout, indexes, entries.length, "GET AREA", scaled);
         return entries.map(({ cx, cy, cz, chunk }) => {
           checkpoint();
           return { cx, cy, ...(cz === undefined ? {} : { cz }), chunk: decodeSectionedChunk(layout, chunk, indexes, scaled) };
@@ -2445,7 +2461,7 @@ export class ChunkClient {
         const schemaVersion = uint64Of(items[0], "schema version", "GET AREA");
         this.checkReadSchema(layout, schemaVersion);
         const entries = this.areaEntries(items[1], layout.schema.dims, checkpoint);
-        if (!raw) checkAreaDecodedCells(layout, indexes, entries.length);
+        if (!raw) checkDecodedChunkCells(layout, indexes, entries.length, "GET AREA", scaled);
         return { schemaVersion, entries: raw ? entries : entries.map(({ cx, cy, cz, chunk }) => { checkpoint(); return { cx, cy, ...(cz === undefined ? {} : { cz }), chunk: decodeSectionedChunk(layout, chunk, indexes, scaled) }; }) };
       });
     });
@@ -2574,6 +2590,7 @@ export class ChunkClient {
       getAreaRawWithSchema: (area, options = {}) => call(() => this.getAreaWithSchemaOp(area, options, true)),
       describe: (table) => call(async () => parseDescribe(await this.run(`DESCRIBE ${this.tableOf({ table })}`, [], "DESCRIBE")).schema),
       scanChunksWithOptions: (options = {}) => call(() => this.scanChunks2DOp(options)),
+      scanChunks2D: (options = {}) => call(() => this.scanChunks2DExactOp(options)),
       scanChunks3D: (options = {}) => call(() => this.scanChunks3DOp(options)),
       setBlockReturning: (x, y, values, options = {}) => returning([x, y], values, options),
       deleteBlockReturning: (x, y, options = {}) => returning([x, y], null, options),

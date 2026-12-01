@@ -3,7 +3,7 @@ import type { ChunkReply } from "./protocol.js";
 import { epochOf, isInt64, mapOf, uint64Of } from "./schema.js";
 import type { TableLayout } from "./schema.js";
 import type { ChunkCoord, ChunkCoord3D, ChunkScanEntry3D, ChunkScanOptions, ChunkScanOptions3D, ChunkScanPage, ChunkScanPage3D } from "./types.js";
-import { decodeSectionedChunk } from "./sectioned-chunk.js";
+import { checkDecodedChunkCells, decodeSectionedChunk } from "./sectioned-chunk.js";
 
 export interface ScanDecodeOptions {
   dims: 2 | 3;
@@ -39,6 +39,16 @@ export function decodeChunkScanPage(layout: TableLayout, reply: ChunkReply, opti
   if (options.since !== undefined && options.since < retainedDeletionFloor) bad("scan history precedes the retained deletion floor");
   if (options.limit !== undefined && rows.items.length > options.limit) bad("scan page exceeds the requested limit");
   const frontier = position.type === "null" ? null : uint64Of(position, "completed frontier", command);
+  if (options.withData) {
+    let forms = 0;
+    for (const row of rows.items) {
+      if (row.type !== "array" || row.items.length < options.dims + 2) bad("invalid scan entry arity");
+      const form = row.items[options.dims + 1];
+      if (form.type === "bulk") forms += 1;
+      else if (form.type !== "null" || options.since === undefined) bad("invalid scan form or tombstone");
+    }
+    checkDecodedChunkCells(layout, options.indexes, forms, command);
+  }
   const chunks: ChunkScanEntry3D[] = [];
   let previous = options.after;
   for (const row of rows.items) {

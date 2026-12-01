@@ -10,14 +10,22 @@ const MAX_DECODED_CELLS = 4 * 1024 * 1024;
 const SCALE_SECTION = 7;
 
 /** A local materialization refusal after a completely framed response. */
-export class AreaDecodeLimitError extends ChunkProtocolError {}
+export class ChunkDecodeLimitError extends ChunkProtocolError {}
 
-/** Admit a complete typed area before any per-chunk dense arrays are built. */
-export function checkAreaDecodedCells(layout: TableLayout, indexes: readonly number[], chunks: number): void {
-  const blocks = sectionedBlockCount(layout);
-  const cells = blocks * indexes.length + (layout.schema.chunkColumns?.length ?? 0);
-  if (!Number.isSafeInteger(chunks) || chunks < 0 || (cells !== 0 && chunks > Math.floor(MAX_DECODED_CELLS / cells))) {
-    throw new AreaDecodeLimitError("decoded area exceeds 4194304 column values; select fewer columns, request smaller pages, or read raw forms", { phase: "protocol", command: "GET AREA" });
+/** Admit the complete reply before building any dense chunk arrays. */
+export function checkDecodedChunkCells(layout: TableLayout, indexes: readonly number[], chunks: number,
+  command: string, scale?: FormScale): void {
+  let blocks = sectionedBlockCount(layout);
+  if (scale !== undefined) {
+    const { width, height, depth } = scaledChunkSize(layout, scale.scale);
+    blocks = width * height * depth;
+  }
+  const cells = blocks * Math.max(1, indexes.length) + (layout.schema.chunkColumns?.length ?? 0);
+  if (chunks > Math.floor(MAX_DECODED_CELLS / cells)) {
+    const scan = command === "SCAN CHUNKS";
+    const response = scan ? "scan page" : "area";
+    const hint = scan ? "select fewer columns or request smaller pages" : "select fewer columns, request smaller pages, or read raw forms";
+    throw new ChunkDecodeLimitError(`decoded ${response} exceeds 4194304 column values; ${hint}`, { phase: "protocol", command });
   }
 }
 
@@ -99,6 +107,15 @@ export function checkScale(scale: number | undefined, reduction: ChunkReduction 
   return { scale, reduction };
 }
 
+function scaledChunkSize(layout: TableLayout, factor: number): { width: number; height: number; depth: number } {
+  const { chunk, dims } = layout.schema;
+  const depth = dims === 3 ? chunk.depth ?? 0 : 1;
+  if (chunk.width % factor !== 0 || chunk.height % factor !== 0 || (dims === 3 && depth % factor !== 0)) {
+    bad("scale does not divide the chunk");
+  }
+  return { width: chunk.width / factor, height: chunk.height / factor, depth: dims === 3 ? depth / factor : 1 };
+}
+
 /**
  * Decodes a form. Section 7 marks a downsampled form; only a read that
  * requested `scale` accepts it, with the same factor and reduction.
@@ -114,10 +131,7 @@ export function decodeSectionedChunk(layout: TableLayout, input: Uint8Array, ind
     if (scaleBody.length !== 8 || Buffer.from(scaleBody).readUInt16LE(6) !== 0) bad("invalid scale section");
     const body = Buffer.from(scaleBody), factor = body.readUInt32LE(0), reduction = REDUCTIONS[body.readUInt16LE(4) - 1];
     if (factor !== scale.scale || reduction !== scale.reduction) bad("scale section differs from the request");
-    if (width % factor !== 0 || height % factor !== 0 || (schema.dims === 3 && depth % factor !== 0)) bad("scale does not divide the chunk");
-    width /= factor;
-    height /= factor;
-    if (schema.dims === 3) depth /= factor;
+    ({ width, height, depth } = scaledChunkSize(layout, factor));
     blocks = width * height * depth;
   }
   if (form.schemaVersion !== BigInt(schema.version)) throw new StaleSchemaError("chunk form schema version mismatch", { phase: "protocol" });

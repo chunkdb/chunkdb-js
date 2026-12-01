@@ -2,7 +2,7 @@ import { ChunkProtocolError } from "./errors.js";
 import type { ChunkReply } from "./protocol.js";
 import type { ReplyLimits } from "./protocol.js";
 import type { ChunkArea2D, ChunkArea3D, ChunkAreaPageOptions, ChunkAreaPageOptions3D } from "./types.js";
-import { requestError } from "./values.js";
+import { ChunkBits, requestError } from "./values.js";
 
 const MIN = -(1n << 63n), MAX = (1n << 63n) - 1n;
 type Point = bigint[];
@@ -53,7 +53,10 @@ function axis(value: unknown): bigint {
 /** Copy before entering a client or pool queue; cursors never alias caller state. */
 export function copyAreaPageArguments<A extends Area, O extends Options>(area: A, options: O): { area: A; options: O } {
   return { area: { ...area }, options: { ...options, ...(options.after === undefined ? {} : { after: { ...options.after } }), ...(options.columns === undefined ? {} : { columns: [...options.columns] }),
-    ...(options.where === undefined ? {} : { where: { text: options.where.text, args: options.where.args?.map((arg) => ({ ...arg })) } }) } };
+    ...(options.where === undefined ? {} : { where: { text: options.where.text, args: options.where.args?.map(({ column, value }) => ({
+      column,
+      value: value instanceof Uint8Array ? Buffer.from(value) : value instanceof ChunkBits ? new ChunkBits(value.length, value.toBytes()) : value,
+    })) } }) } };
 }
 
 export function captureAreaPage(area: Area, options: Options, dims: 2 | 3): AreaPageRequest {

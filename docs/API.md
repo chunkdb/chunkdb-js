@@ -36,6 +36,7 @@ A chunk version identifies committed state and orders writes within the same tab
 | `scanChunks({ table?, area?, after?, limit? }?)` | `ChunkScanPage`: `{ chunks, more }` |
 | `scanAllChunks({ table?, limit? }?)` | async generator of `{ cx, cy }` |
 | `scanChunksWithOptions(scanOptions?)` | retained versions, optional data and snapshot frontier |
+| `scanChunks2D(scanOptions?)` | same scan page with exact bigint coordinates and continuation |
 | `scanChunks3D(scanOptions?)`, `scanAllChunks3D(scanOptions?)` | three-axis page / populated-coordinate iterator |
 | `createTable(name, definition)` | create schema/geometry/options |
 | `alterTable(name, change)`, `dropTable(name, { ifExists? }?)` | change schema/options or drop table |
@@ -57,7 +58,7 @@ A chunk version identifies committed state and orders writes within the same tab
 | `listMigrations()` | `{ name, appliedMs, user, statement, outcome?, steps? }[]` in applied order |
 | `watch(table, watchOptions?)` | `ChunkWatch` async iterator |
 | `watchSlotMember(table, slot, member, { ackTimeoutMs })` | [Dedicated slot member with its assigned partitions](SLOTS.md#join-a-slot-member-group) |
-| `watchCatalog({ after? }?)`, `watchReplication(table, { after? }?)` | dedicated [catalog and replication streams](CHANGE_FEED.md#watch-the-catalog) |
+| `watchCatalog({ after? }?)`, `watchReplication(table, { after?, dims? }?)` | dedicated [catalog and replication streams](CHANGE_FEED.md#watch-the-catalog) |
 | `applyReplication(wire)` | `"applied"` or `"skipped"` for a replication commit or progress frame |
 | `applyCatalog(wire)`, `showAppliedCatalog()` | [Replay a catalog frame or inspect the saved position](CHANGE_FEED.md#apply-the-catalog) |
 | `watchResumable(table, watchOptions?)` | `ChunkResumableWatch` async iterator with bounded reconnects |

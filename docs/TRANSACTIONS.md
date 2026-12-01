@@ -25,7 +25,7 @@ The result is the version assigned to written chunks, or `null` when nothing was
 
 ## Guarantees and limits
 
-The transaction handle exposes `describe(table?)` at the snapshot revision. In a read-only transaction, use `tx.scanChunksWithOptions` or `tx.scanChunks3D` without `since` to page through the snapshot. `tx.setBlockReturning`, `tx.deleteBlockReturning`, and their 3D variants observe the transaction's private values. A staged change has a null version until COMMIT.
+The transaction handle exposes `describe(table?)` at the snapshot revision. In a read-only transaction, use `tx.scanChunksWithOptions`, `tx.scanChunks2D` or `tx.scanChunks3D` without `since` to page through the snapshot. `tx.setBlockReturning`, `tx.deleteBlockReturning`, and their 3D variants observe the transaction's private values. A staged change has a null version until COMMIT.
 
 - The first executable statement captures a snapshot of the tables you can read. Reads use that snapshot and see the transaction's own writes.
 - The first staged write selects the write table. A write to another table returns `INVALID_ARGUMENT` and leaves earlier writes staged.

@@ -95,9 +95,8 @@ test("CREATE INDEX emits a byte prefix and DESCRIBE preserves online progress an
 });
 
 test("catalog replay forwards exact marker and progress pushes and invalidates pooled schemas", async () => {
-  const history = "stub\0history";
-  const table = extendMap(describeReply("u8").replace(bulk("version") + integer(1), bulk("version") + integer(2)), {
-    dims: integer(2), epoch: bulk(EPOCH), chunk_columns: array(), block_schema: bulk(history), chunk_schema: bulk("chunk"),
+  const table = extendMap(describeReply("u8"), {
+    dims: integer(2), epoch: bulk(EPOCH), chunk_columns: array(),
   });
   const user = map({ name: bulk("admin"), manages_users: "#t\r\n", requires_channel_binding: "#f\r\n",
     verifiers: integer(1), grants: map({ "*": bulk("ADMIN") }), server_rights: array(bulk("REPLICATION")) });
@@ -122,6 +121,9 @@ test("catalog replay forwards exact marker and progress pushes and invalidates p
       case "GET BLOCK 0 0 FROM t COLUMNS id, h": return array(integer(1), integer(2));
       case "APPLY CATALOG $1": {
         const wire = frames[0]?.toString();
+        if (wire === progress && saved === null) {
+          return "-ERR INVALID_ARGUMENT reason=catalog_snapshot_required APPLY CATALOG needs a whole catalog for this epoch\r\n";
+        }
         assert.equal(wire, saved === null ? snapshot : progress);
         saved = map({ epoch: bulk(EPOCH), revision: integer(wire === snapshot ? 2 : 3), future: array() });
         return saved;
@@ -145,15 +147,18 @@ test("catalog replay forwards exact marker and progress pushes and invalidates p
       const event = catalog.value;
       assert.equal(event.marker, "snapshot");
       assert.equal(event.whole, true);
-      assert.equal(event.events[0].tableSchema?.version, 2);
-      assert.deepEqual(event.events[0].blockSchema, Buffer.from(history));
+      assert.equal(event.events[0].tableSchema?.version, 1);
       assert.deepEqual(event.events[1].user?.serverRights, ["REPLICATION"]);
       assert.deepEqual(event.events[2].slot?.filters.channels, ["world.edit"]);
-      assert.deepEqual(await pool.applyCatalog(event.wire!), { epoch: EPOCH, revision: 2n });
-      assert.deepEqual(await pool.getBlock(0, 0), { id: 1, h: 2 });
-      assert.equal(describes, 2);
       const next = await watch.next();
       if (next.done || next.value.kind !== "progress") throw new Error("expected progress");
+      await assert.rejects(pool.applyCatalog(next.value.wire!), { serverCode: "INVALID_ARGUMENT", reason: "catalog_snapshot_required" });
+      assert.equal(await pool.showAppliedCatalog(), null);
+      assert.deepEqual(await pool.getBlock(0, 0), { id: 1, h: 2 });
+      assert.equal(describes, 2);
+      assert.deepEqual(await pool.applyCatalog(event.wire!), { epoch: EPOCH, revision: 2n });
+      assert.deepEqual(await pool.getBlock(0, 0), { id: 1, h: 2 });
+      assert.equal(describes, 3);
       assert.deepEqual(await pool.applyCatalog(next.value.wire!), { epoch: EPOCH, revision: 3n });
       assert.deepEqual((await pool.showStatus()).appliedCatalog, { epoch: EPOCH, revision: 3n });
       assert.deepEqual(await pool.showAppliedCatalog(), { epoch: EPOCH, revision: 3n });

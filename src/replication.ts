@@ -78,7 +78,7 @@ export function replicationSteps(reply: ChunkReply): ChunkReplicationSchemaStep[
   });
 }
 
-export function decodeReplication(kind: "replication" | "collect" | "compact", push: PushReply, position: ChunkPosition):
+export function decodeReplication(kind: "replication" | "collect" | "compact", push: PushReply, position: ChunkPosition, tableDims?: 2 | 3):
     ChunkReplicationEvent | ChunkReplicationCollectEvent | ChunkReplicationCompactEvent {
   const { items, wire } = push;
   if (kind === "compact") {
@@ -87,10 +87,13 @@ export function decodeReplication(kind: "replication" | "collect" | "compact", p
   }
   if (kind === "collect") {
     if (items.length < 4) return invalid("incorrect collect length");
-    const chunks = array(items[3], "collected chunks").map((item) => {
+    const rows = array(items[3], "collected chunks");
+    if (rows.length === 0) return { kind, position, chunks: [] };
+    if (tableDims === undefined) return invalid("collect needs table dimensions");
+    const chunks = rows.map((item) => {
       const values = array(item, "collected chunk");
-      const dims = values.length - 2;
-      if (dims !== 2 && dims !== 3) return invalid("incorrect collected chunk length");
+      const dims = tableDims;
+      if (values.length < dims + 2) return invalid("incorrect collected chunk length");
       const [cx, cy, cz] = coordinates(values, dims);
       return { cx, cy, ...(cz === undefined ? {} : { cz }), version: uint(values[dims], "chunk version"),
         commitTimeMs: uint(values[dims + 1], "chunk commit time") };
@@ -102,7 +105,7 @@ export function decodeReplication(kind: "replication" | "collect" | "compact", p
   }
   const chunks = array(items[6], "chunks").map((item): ChunkReplicationChunk => {
     const fields = array(item, "chunk");
-    const dims = fields[3]?.type === "integer" ? 3 : 2;
+    const dims = tableDims ?? (fields[3]?.type === "integer" ? 3 : 2);
     if (fields.length < dims + 3) return invalid("incorrect chunk length");
     const [cx, cy, cz] = coordinates(fields, dims);
     const version = uint(fields[dims], "chunk version");

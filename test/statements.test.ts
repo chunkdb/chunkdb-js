@@ -249,3 +249,19 @@ test("raw APPLY GROUP preserves the server refusal and keeps the session after d
     assert.equal(server.connections, 1);
   } finally { await client.close(); await server.close(); }
 });
+
+test("AGGREGATE BY CHUNK decodes the selector and function arity that went on the wire", async () => {
+  const selector = { cx: 0, cy: 0, cz: 0, radius: 0 };
+  const functions: Array<{ fn: "count" } | { fn: "sum"; column: string }> = [{ fn: "count" }];
+  const server = await startFakeServer(({ line }) => {
+    if (line === "HELLO 3") return FAKE_HELLO;
+    assert.equal(line, "AGGREGATE AREA AROUND 0 0 0 RADIUS 0 FROM t COUNT(*) BY CHUNK");
+    Reflect.deleteProperty(selector, "cz");
+    functions.push({ fn: "sum", column: "value" });
+    return "*1\r\n*4\r\n:0\r\n:0\r\n:0\r\n:1\r\n";
+  });
+  const client = new ChunkClient({ port: server.port, table: "t" });
+  try {
+    assert.deepEqual(await client.aggregateByChunk(selector, functions), [{ cx: 0n, cy: 0n, cz: 0n, values: [1n] }]);
+  } finally { await client.close(); await server.close(); }
+});

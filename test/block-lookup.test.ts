@@ -5,7 +5,7 @@ import { ReplyReader } from "../src/protocol";
 import { parseDescribe } from "../src/schema";
 import { encodeSectionedChunk } from "../src/sectioned-chunk";
 import { describeReply, startFakeServer } from "./fake-server";
-import { array, bulk, extendMap, helloWith, integer, map, NULL, observeRequestSockets, unsignedFrame } from "./wire-fixtures";
+import { array, bulk, extendMap, helloWith, integer, map, NULL, observeRequestSockets, sparseU1Form, unsignedFrame } from "./wire-fixtures";
 
 const page = (rows: string, after: string | null) => map({
   rows, more: after === null ? "#f\r\n" : "#t\r\n", after: after === null ? NULL : bulk(after), future: map({}),
@@ -187,11 +187,12 @@ test("lookup pages still enforce the byte bound and requested row count", () => 
   assert.equal(reader.next(limits)?.type, "map");
 });
 
-test("rectangular GET BLOCKS requires scan admission only above sixteen chunks", async () => {
+test("default HELLO permits rectangular GET BLOCKS coordinate scans above sixteen chunks", async () => {
   const complete = array(integer(1), map({ chunks: array(), more: "#f\r\n", after: NULL }));
   const server = await startFakeServer(({ line }) => {
     if (line === "HELLO 3") return helloWith("block_value_lookup", "area_paging");
     if (line === "DESCRIBE t") return describeReply("u8");
+    if (!line.includes(" LIMIT ")) return array(integer(1), array());
     return complete;
   });
   const client = new ChunkClient({ port: server.port, table: "t" });
@@ -199,11 +200,14 @@ test("rectangular GET BLOCKS requires scan admission only above sixteen chunks",
   try {
     await client.getBlocksInRange([[0, 0], [0, 0]], condition);
     await client.getBlocksInRange([[0, 0], [63, 0]], condition);
-    await assert.rejects(client.getBlocksInRange([[0, 0], [64, 0]], condition), /over 16 chunks/);
+    await client.getBlocksInRange([[0, 0], [64, 0]], condition);
+    assert.deepEqual(await client.getBlocksInRangeUnpaged([[0, 0], [64, 0]], condition), { entries: [], schemaVersion: 1n });
     await client.getBlocksInRange([[0, 0], [64, 0]], condition, { allowScan: true });
     assert.deepEqual(server.requests.map(({ line }) => line).filter((line) => line.startsWith("GET")), [
       "GET BLOCKS 0 0 TO 0 0 FROM t COLUMNS id, h LIMIT 256 WITH SCHEMA WHERE id = 1",
       "GET BLOCKS 0 0 TO 63 0 FROM t COLUMNS id, h LIMIT 256 WITH SCHEMA WHERE id = 1",
+      "GET BLOCKS 0 0 TO 64 0 FROM t COLUMNS id, h LIMIT 256 WITH SCHEMA WHERE id = 1",
+      "GET BLOCKS 0 0 TO 64 0 FROM t COLUMNS id, h WITH SCHEMA WHERE id = 1",
       "GET BLOCKS 0 0 TO 64 0 FROM t COLUMNS id, h LIMIT 256 WITH SCHEMA WHERE id = 1 ALLOW SCAN",
     ]);
   } finally { await client.close(); await server.close(); }
@@ -264,6 +268,8 @@ test("BLOCKS selectors work in unfiltered ranges, filtered scans and aggregates"
       case "COMMIT": return NULL;
       case "GET " + filter + " FROM t COLUMNS h WITH SCHEMA": return array(integer(1), array());
       case "GET " + filter + " FROM t COLUMNS h LIMIT 2 WITH SCHEMA":
+        return array(integer(1), map({ chunks: array(), more: "#t\r\n", after: array(integer(-1), integer(0), integer(0)) }));
+      case "GET " + filter + " FROM t COLUMNS h LIMIT 2 AFTER -1 0 0 WITH SCHEMA":
         return array(integer(1), map({ chunks: array(), more: "#f\r\n", after: NULL }));
       case "AGGREGATE " + filter + " FROM t COUNT(*) BY CHUNK":
         return array(array(integer(-1), integer(0), integer(0), integer(1)));
@@ -281,7 +287,15 @@ test("BLOCKS selectors work in unfiltered ranges, filtered scans and aggregates"
   const client = new ChunkClient({ port: server.port, table: "t" });
   try {
     assert.deepEqual(await client.getBlocksInRangeUnpaged(area, undefined, { columns: ["h"] }), { entries: [], schemaVersion: 1n });
-    assert.deepEqual(await client.getBlocksInRange(area, undefined, { columns: ["h"], limit: 2 }), { chunks: [], more: false, after: null, schemaVersion: 1n });
+    const firstRange = await client.getBlocksInRange(area, undefined, { columns: ["h"], limit: 2 });
+    assert.deepEqual(firstRange, { chunks: [], more: true, after: { cx: -1n, cy: 0n, cz: 0n }, schemaVersion: 1n });
+    assert.deepEqual(await client.getBlocksInRange(area, undefined, { columns: ["h"], limit: 2, after: firstRange.after! }),
+      { chunks: [], more: false, after: null, schemaVersion: 1n });
+    const requests = server.requests.length;
+    for (const options of [{ columns: ["h"], limit: 1 }, { columns: ["h"], after: { cx: -1n, cy: 0n, cz: 0n } }]) {
+      await assert.rejects(client.getBlocksInRangeUnpaged(area, undefined, options), /does not take limit or after/);
+    }
+    assert.equal(server.requests.length, requests);
     assert.deepEqual(await client.aggregateByChunk({ blocks: area }, [{ fn: "count" }]), [{ cx: -1n, cy: 0n, cz: 0n, values: [1n] }]);
     const scan = await client.scanChunks3D({ blocks: area, since: 8n, limit: 2, withData: true, columns: ["h"] });
     const [entry] = scan.chunks;
@@ -297,4 +311,75 @@ test("BLOCKS selectors work in unfiltered ranges, filtered scans and aggregates"
       assert.deepEqual([last.chunks, last.more, last.after], [[{ cx: 0n, cy: 0n, cz: 0n, version: 9n }], false, undefined]);
     }, { readOnly: true });
   } finally { await client.close(); await server.close(); }
+});
+
+test("scan pages preflight all forms and charge only materialized chunks", async () => {
+  const description = describeReply("u1")
+    .replace(bulk("chunk") + array(integer(4), integer(4)), bulk("chunk") + array(integer(1024), integer(1024)));
+  const makePage = (since: boolean) => {
+    const marker = bulk("CKCF");
+    const rows = Array.from({ length: 5 }, (_, i) =>
+      array(integer(i), integer(0), integer(i + 2), since && i !== 0 ? NULL : marker));
+    const wire = map({ chunks: array(...rows), more: "#f\r\n", after: NULL, epoch: bulk("0123456789abcdef0123456789abcdef"),
+      position: integer(6), retained_deletion_floor: integer(0) });
+    const parts = wire.split(marker);
+    return Buffer.concat(parts.flatMap((part, i) => {
+      if (i === parts.length - 1) return [Buffer.from(part)];
+      const form = sparseU1Form(1024 * 1024, BigInt(i + 2));
+      return [Buffer.from(part + `$${form.length}\r\n`), form, Buffer.from("\r\n")];
+    }));
+  };
+  const server = await startFakeServer(({ line }) => {
+    if (line === "HELLO 3") return helloWith("scan_area");
+    if (line === "DESCRIBE t") return description;
+    if (line === "PING") return "+PONG\r\n";
+    const select = "SCAN CHUNKS FROM t BLOCKS 0 0 TO 4096 0";
+    if (line === select + " LIMIT 5 WITH DATA COLUMNS h") return makePage(false);
+    assert.equal(line, select + " SINCE 1 LIMIT 5 WITH DATA COLUMNS h");
+    return makePage(true);
+  });
+  const client = new ChunkClient({ port: server.port, table: "t" });
+  const options = { blocks: [[0, 0], [4096, 0]], withData: true, columns: ["h"], limit: 5 } as const;
+  try {
+    await assert.rejects(client.scanChunksWithOptions(options), /decoded scan page exceeds 4194304 column values/);
+    const result = await client.scanChunksWithOptions({ ...options, since: 1n });
+    assert.deepEqual(result.chunks.map(({ deleted }) => deleted), [false, true, true, true, true]);
+    assert.equal(result.chunks[0].chunk?.columns.h[0], 1);
+    assert.equal(await client.ping(), "PONG");
+    assert.equal(server.connections, 1);
+  } finally { await client.close(); await server.close(); }
+});
+
+test("exact 2D block scans round-trip an int64 cursor above Number.MAX_SAFE_INTEGER", async () => {
+  const x = 9007199254740992n;
+  const selector = `SCAN CHUNKS FROM t BLOCKS ${x} 0 TO ${x + 1n} 0`;
+  const reply = (at: bigint, more: boolean) => map({
+    chunks: array(array(integer(at), integer(0), integer(9))), more: more ? "#t\r\n" : "#f\r\n",
+    after: more ? array(integer(at), integer(0)) : NULL, epoch: bulk("0123456789abcdef0123456789abcdef"),
+    position: integer(9), retained_deletion_floor: integer(0),
+  });
+  const description = describeReply("u8")
+    .replace(bulk("chunk") + array(integer(4), integer(4)), bulk("chunk") + array(integer(1), integer(1)));
+  const server = await startFakeServer(({ line }) => {
+    if (line === "HELLO 3") return helloWith("scan_area");
+    if (line === "DESCRIBE t") return description;
+    if (line === "BEGIN READ ONLY") return "+OK\r\n";
+    if (line === "COMMIT") return NULL;
+    if (line === selector + " LIMIT 1") return reply(x, true);
+    assert.equal(line, selector + ` AFTER ${x} 0 LIMIT 1`);
+    return reply(x + 1n, false);
+  });
+  const pool = new ChunkPool({ port: server.port, table: "t", maxConnections: 1 });
+  const options = { blocks: [[x, 0], [x + 1n, 0]], limit: 1 } as const;
+  try {
+    const first = await pool.scanChunks2D(options);
+    assert.deepEqual(first.chunks, [{ cx: x, cy: 0n, version: 9n }]);
+    assert.deepEqual(first.after, { cx: x, cy: 0n });
+    const last = await pool.scanChunks2D({ ...options, after: first.after });
+    assert.deepEqual(last.chunks, [{ cx: x + 1n, cy: 0n, version: 9n }]);
+    assert.equal(last.after, undefined);
+    await pool.transaction(async (tx) => {
+      assert.deepEqual((await tx.scanChunks2D(options)).after, { cx: x, cy: 0n });
+    }, { readOnly: true });
+  } finally { await pool.close(); await server.close(); }
 });

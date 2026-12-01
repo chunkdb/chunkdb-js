@@ -113,6 +113,8 @@ Table catalog events expose `indexes` when the table has secondary indexes. `CRE
 
 Use `applyCatalog(wire)` with the exact `wire` bytes from each `catalog` or catalog `progress` event. The receiver needs REPLICATION on `*` and an exclusive writer with `catalog_revision` and `catalog_apply`. Start with a `marker: "snapshot"` event, then forward `delta` and progress frames in order. After a resync, wait for another complete snapshot. If the marker is `"incomplete"`, reopen the watch for a complete snapshot.
 
+Use a separate receiver data directory for each primary. Applying a complete snapshot drops follower tables in that directory whose table epochs are absent from the snapshot, including any followers seeded from another primary.
+
 `applyCatalog` resolves the saved `{ epoch, revision }`. If it fails, stop forwarding and read `showAppliedCatalog()` before resuming. That position also appears as `showStatus().appliedCatalog`. A position can be null before the first apply or on a read-only or shared server. Catalog records also expose `tableSchema`, `user` or `slot` when the corresponding descriptor is present. Table records can carry the original `blockSchema` and `chunkSchema` history bytes.
 
 `APPLY GROUP $1 [$2 ...]` is reserved for commit group replication. The current server refuses it. To inspect that refusal with REPLICATION, send `client.execute("APPLY GROUP $1", [wire])` on an ordinary connection. Pass contiguous parameter numbers with the corresponding frames and keep the frames below the server's discarded-input limit. [Server APPLY reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/feed/apply.md)
@@ -122,6 +124,8 @@ Use `applyCatalog(wire)` with the exact `wire` bytes from each `catalog` or cata
 `client.watchReplication(table, { after: savedPosition })` and `pool.watchReplication(...)` open a dedicated single-table replication stream. The server needs to advertise `replication_watch`, and the login needs REPLICATION on `*`. Omit `after` to start at the server's current position.
 
 With several addresses, both `watchReplication` and `watchReplicationResumable` also require MONITOR or ADMIN on `*` for the `SHOW STATUS` discovery probe. A single-address connection supports a login with REPLICATION alone.
+
+Pass `dims: 2` or `dims: 3` with either watch method if the login has REPLICATION alone and the stream may begin with a `collect` event. Use the dimension count of the table at the saved epoch. The client otherwise learns the dimensions from a schema or commit event. If a nonempty `collect` arrives first, the client uses DESCRIBE on a separate connection, which requires READ on the table.
 
 | Event | Data |
 |---|---|

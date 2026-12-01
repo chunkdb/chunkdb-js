@@ -59,8 +59,10 @@ import type {
   ChunkAreaRawEntry3D,
   ChunkCoord3D,
   ChunkScanDataOptions,
+  ChunkScanOptions2D,
   ChunkScanOptions3D,
   ChunkScanDataPage,
+  ChunkScanPage2D,
   ChunkScanPage3D,
   ChunkBlockMetadata,
   ChunkAreaMetadata,
@@ -94,6 +96,8 @@ import type {
   ChunkWatchOptions,
   ChunkSlotMemberOptions,
   ChunkWatchPositionOptions,
+  ChunkReplicationWatchOptions,
+  ChunkResumableReplicationWatchOptions,
   ChunkResumableWatchOptions,
   ChunkResumableWatchPositionOptions,
 } from "./types.js";
@@ -309,13 +313,13 @@ export class ChunkPool {
     return new ChunkClient(this.clientOptions).watchCatalogResumable(options);
   }
 
-  watchReplication(table: string, options: ChunkWatchPositionOptions = {}): Promise<ChunkWatch> {
+  watchReplication(table: string, options: ChunkReplicationWatchOptions = {}): Promise<ChunkWatch> {
     if (this.closing) return Promise.reject(new ChunkConnectionError("pool is closing", { phase: "connect" }));
     return new ChunkClient(this.clientOptions).watchReplication(table, options);
   }
 
   /** A dedicated replication watch that resumes after connection loss. Close it separately. */
-  watchReplicationResumable(table: string, options: ChunkResumableWatchPositionOptions = {}): Promise<ChunkResumableWatch> {
+  watchReplicationResumable(table: string, options: ChunkResumableReplicationWatchOptions = {}): Promise<ChunkResumableWatch> {
     if (this.closing) return Promise.reject(new ChunkConnectionError("pool is closing", { phase: "connect" }));
     return new ChunkClient(this.clientOptions).watchReplicationResumable(table, options);
   }
@@ -593,6 +597,10 @@ export class ChunkPool {
 
   scanChunksWithOptions(options: ChunkScanDataOptions = {}): Promise<ChunkScanDataPage> {
     return this.withClient(async (client) => client.scanChunksWithOptions(options));
+  }
+
+  scanChunks2D(options: ChunkScanOptions2D = {}): Promise<ChunkScanPage2D> {
+    return this.withClient((client) => client.scanChunks2D(options));
   }
 
   scanChunks3D(options: ChunkScanOptions3D = {}): Promise<ChunkScanPage3D> {

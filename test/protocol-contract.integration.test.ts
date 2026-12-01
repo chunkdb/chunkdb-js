@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ChunkConnectionError, ChunkKilledError, ChunkProtocolError, ChunkSlotBusyError, connectUri, type ChunkWatch, type ChunkWatchEvent } from "../src/index";
+import { ChunkConnectionError, ChunkKilledError, ChunkProtocolError, ChunkSlotBusyError, connectUri, type ChunkClient, type ChunkWatch, type ChunkWatchEvent } from "../src/index";
 import { mapOf } from "../src/schema";
 import { startServer } from "./server-harness";
 
@@ -12,6 +12,51 @@ async function eventOf(watch: ChunkWatch, kind: ChunkWatchEvent["kind"]): Promis
     if (next.value.kind === kind) return next.value;
   }
 }
+
+test("APPLY CATALOG seeds a version-two follower from the primary's schema history", { timeout: 25000 }, async () => {
+  const sourceServer = await startServer();
+  let receiverServer: Awaited<ReturnType<typeof startServer>> | undefined;
+  let source: ChunkClient | undefined, receiver: ChunkClient | undefined, watch: ChunkWatch | undefined;
+  try {
+    receiverServer = await startServer();
+    source = await connectUri(sourceServer.uri, { table: "catalog_seed" });
+    receiver = await connectUri(receiverServer.uri, { table: "catalog_seed" });
+    await source.createTable("catalog_seed", {
+      columns: [{ name: "n", type: "u8" }],
+      chunkColumns: [{ name: "zone", type: "u8", default: 7 }],
+      chunk: { width: 2, height: 2 },
+    });
+    await source.alterTable("catalog_seed", { kind: "addColumn", column: { name: "label", type: "text(8)", nullable: true } });
+    for (const feature of ["catalog_revision", "catalog_apply", "feed_slots"]) await receiver.enableFeature(feature);
+    assert.equal(await receiver.showAppliedCatalog(), null);
+
+    watch = await source.watchCatalog();
+    const event = await eventOf(watch, "catalog");
+    assert.equal(event.kind, "catalog");
+    assert.equal(event.marker, "snapshot");
+    assert.equal(event.whole, true);
+    const record = event.events.find(({ kind, name, table }) => kind === "table" && (name === "catalog_seed" || table === "catalog_seed"));
+    assert.ok(record?.tableSchema);
+    assert.equal(record.tableSchema.version, 2);
+    assert.ok(record.blockSchema?.length);
+    assert.ok(record.chunkSchema?.length);
+    assert.ok(event.wire);
+    assert.deepEqual(await receiver.applyCatalog(event.wire), event.position);
+    assert.deepEqual(await receiver.showAppliedCatalog(), event.position);
+    const follower = await receiver.describe();
+    assert.equal(follower.options.follower, true);
+    assert.equal(follower.epoch, record.tableSchema.epoch);
+    assert.equal(follower.version, 2);
+    assert.deepEqual(follower.columns.map(({ name }) => name), ["n", "label"]);
+    assert.deepEqual(follower.chunkColumns?.map(({ name }) => name), ["zone"]);
+  } finally {
+    await watch?.close();
+    await source?.close();
+    await receiver?.close();
+    await receiverServer?.stop();
+    await sourceServer.stop();
+  }
+});
 
 for (const tls of [false, true]) {
   test(`foundation: ${tls ? "TLS" : "plain"} HELLO, structured errors, read metadata and explicit features`, { timeout: 20000 }, async () => {

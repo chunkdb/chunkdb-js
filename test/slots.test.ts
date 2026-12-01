@@ -190,14 +190,14 @@ test("slot epoch guards and channel names follow the server's clause order", asy
     if (line === `DROP SLOT IF EXISTS 'consumer' ON t IF EPOCH '${epoch}'`) return "+OK\r\n";
     if (line === "SHOW SLOTS ON t PREFIX 'cons'") return slot({ filters: map({
       area: "_\r\n", areas: "_\r\n", column_ids: "_\r\n", columns: "_\r\n", no_before: "#f\r\n", chunks: "#f\r\n",
-      channels: "*2\r\n" + bulk("world.edit") + bulk("system"),
+      channels: "*2\r\n" + bulk("system") + bulk("world.edit"),
     }) });
     throw new Error(line);
   });
   const pool = new ChunkPool({ port: server.port, maxConnections: 1 });
   try {
     await pool.createSlot("t", "consumer", { ifNotExists: true, ifEpoch: epoch, channels: ["world.edit", "system"] });
-    assert.deepEqual((await pool.listSlots("t", "cons"))[0].filters?.channels, ["world.edit", "system"]);
+    assert.deepEqual((await pool.listSlots("t", "cons"))[0].filters?.channels, ["system", "world.edit"]);
     await pool.dropSlot("t", "consumer", { ifExists: true, ifEpoch: epoch });
     await assert.rejects(pool.dropSlot("t", "consumer", { ifEpoch: "short" }), /32 hex digits/);
     await assert.rejects(pool.createSlot("t", "consumer", { channels: ["bad-channel"] }), /needs a channel/);
