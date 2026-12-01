@@ -31,6 +31,24 @@ Concurrent backups return `BUSY`.
 
 After a lost reply, check the destination before deciding whether the copy succeeded.
 
+## Download a backup
+
+Use a recent `chunk-cli` with a login that has BACKUP or MANAGES USERS to download and validate the backup.
+
+```sh
+chunk-cli --uri "$CHUNKDB_URI" backup --stream snapshot.ckstream
+```
+
+A raw protocol reader can also run the transfer on a dedicated TCP or TLS connection. Authenticate with HELLO 3 and AUTH if the server requires SCRAM. The login needs BACKUP or MANAGES USERS. Send the single line `BACKUP STREAM\r\n` and wait for the complete stream before sending another request. The usual `execute` method handles one reply per statement and rejects BACKUP STREAM.
+
+An admission error arrives before the start marker. After `+BACKUP STREAM`, read bulk frames of up to 65,408 payload bytes. Append each nonempty payload to a private file in order. An empty bulk frame terminates the transfer. Discard an interrupted transfer. Validate the resulting file with the server's stream-container tools before using it as a backup. The offline restore tool validates a stream while restoring it to a new data directory.
+
+```sh
+chunkdb_restore snapshot.ckstream /path/to/new-data-directory
+```
+
+For framing, greeting and temporary disk-space requirements, see the [backup stream protocol](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/backup-stream.md), [server backup guide](https://github.com/chunkdb/chunkdb/blob/main/docs/BACKUP.md#download-a-backup), and [CLI backup guide](https://github.com/chunkdb/chunk-cli/blob/main/docs/BACKUP.md#save-a-remote-backup).
+
 ## Check a table
 
 `checkTable(table, selector?)` checks the images and WAL files of a serving table. It requires ADMIN on the table or MONITOR. Omit the selector to check every chunk with files, or pass a chunk tuple, box or radius in chunk coordinates.

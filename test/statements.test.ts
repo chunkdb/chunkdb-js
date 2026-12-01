@@ -26,17 +26,21 @@ test("AGGREGATE statements cover chunk, box and ball selectors in two and three 
 });
 
 test("AGGREGATE replies keep exact integers, doubles and nulls", () => {
-  const result = parseAggregate(parsed(map({ "count(*)": ":3\r\n", "sum(u)": "(36893488147419103230\r\n", "avg(d)": ",1.5\r\n", "min(d)": "_\r\n" })), 4);
+  const result = parseAggregate(parsed(map({
+    "count(*)": ":3\r\n", "sum(u)": "(36893488147419103230\r\n", "avg(d)": ",1.5\r\n", "min(d)": "_\r\n", future: "*0\r\n",
+  })), ["count(*)", "sum(u)", "avg(d)", "min(d)"]);
   assert.deepEqual(result, { "count(*)": 3n, "sum(u)": 36893488147419103230n, "avg(d)": 1.5, "min(d)": null });
   assert.deepEqual(Object.keys(result), ["count(*)", "sum(u)", "avg(d)", "min(d)"]);
-  assert.throws(() => parseAggregate(parsed(map({ "count(*)": ":3\r\n" })), 2), ChunkProtocolError);
-  assert.throws(() => parseAggregate(parsed(map({ "count(*)": bulk("3") })), 1), ChunkProtocolError);
-  assert.throws(() => parseAggregate(parsed("*0\r\n"), 1), ChunkProtocolError);
-  const rows = parseAggregateRows(parsed("*2\r\n*4\r\n:0\r\n:0\r\n:2\r\n:17\r\n*5\r\n:1\r\n:0\r\n:-4\r\n:1\r\n_\r\n"), 2);
-  assert.deepEqual(rows, [{ cx: 0n, cy: 0n, values: [2n, 17n] }, { cx: 1n, cy: 0n, cz: -4n, values: [1n, null] }]);
-  assert.deepEqual(parseAggregateRows(parsed("*0\r\n"), 1), []);
-  assert.throws(() => parseAggregateRows(parsed("*1\r\n*2\r\n:0\r\n:0\r\n"), 1), ChunkProtocolError);
-  assert.throws(() => parseAggregateRows(parsed("*1\r\n*3\r\n,0.5\r\n:0\r\n:1\r\n"), 1), ChunkProtocolError);
+  assert.throws(() => parseAggregate(parsed(map({ "count(*)": ":3\r\n" })), ["count(*)", "sum(u)"]), ChunkProtocolError);
+  assert.throws(() => parseAggregate(parsed(map({ "count(*)": bulk("3") })), ["count(*)"]), ChunkProtocolError);
+  assert.throws(() => parseAggregate(parsed("*0\r\n"), ["count(*)"]), ChunkProtocolError);
+  const rows2D = parseAggregateRows(parsed("*1\r\n*5\r\n:0\r\n:0\r\n:2\r\n:17\r\n*0\r\n"), 2, 2);
+  const rows3D = parseAggregateRows(parsed("*1\r\n*5\r\n:1\r\n:0\r\n:-4\r\n:1\r\n_\r\n"), 2, 3);
+  assert.deepEqual(rows2D, [{ cx: 0n, cy: 0n, values: [2n, 17n] }]);
+  assert.deepEqual(rows3D, [{ cx: 1n, cy: 0n, cz: -4n, values: [1n, null] }]);
+  assert.deepEqual(parseAggregateRows(parsed("*0\r\n"), 1, 2), []);
+  assert.throws(() => parseAggregateRows(parsed("*1\r\n*2\r\n:0\r\n:0\r\n"), 1, 2), ChunkProtocolError);
+  assert.throws(() => parseAggregateRows(parsed("*1\r\n*3\r\n,0.5\r\n:0\r\n:1\r\n"), 1, 2), ChunkProtocolError);
 });
 
 test("statement helpers decode stats and migrations and check limits", () => {
@@ -185,4 +189,79 @@ test("client and pool send the statement helpers and decode their replies", asyn
     await pool.close();
     await server.close();
   }
+});
+
+test("table and user DDL emit guards, checks, null expiry and atomic grants", async () => {
+  const expected = [
+    "CREATE TABLE IF NOT EXISTS t (n u8 NULL CHECK (n < 9)) CHECK bounded (n > 0) WITH expire_column = NULL",
+    "ALTER TABLE t ADD COLUMN IF NOT EXISTS value u8",
+    "ALTER TABLE t DROP COLUMN IF EXISTS value",
+    "ALTER TABLE t ALTER COLUMN n SET DEFAULT NULL",
+    "DROP TABLE IF EXISTS t",
+    "CREATE USER IF NOT EXISTS bot VERIFIER $1 MANAGES USERS REQUIRE CHANNEL BINDING",
+    "GRANT ADMIN, MONITOR, BACKUP ON * TO bot",
+    "REVOKE READ, WRITE ON worlds_* FROM bot",
+    "ALTER USER bot LIMIT max_connections = 18446744073709551615, statements_per_sec = 65536",
+    "DROP USER IF EXISTS bot",
+  ];
+  const server = await startFakeServer(({ line, frames }) => {
+    if (line === "HELLO 3") return FAKE_HELLO;
+    assert.equal(line, expected.shift());
+    if (line.startsWith("CREATE USER")) {
+      assert.equal(frames.length, 1);
+      assert.match(frames[0]!.toString("utf8"), /^SCRAM-SHA-256\$4096:/);
+    }
+    return "+OK\r\n";
+  });
+  const pool = new ChunkPool({ port: server.port, maxConnections: 1 });
+  try {
+    await pool.createTable("t", { ifNotExists: true, columns: [{ name: "n", type: "u8", nullable: true, checks: [{ condition: "n < 9" }] }],
+      checks: [{ name: "bounded", condition: "n > 0" }], options: { expireColumn: null } });
+    await pool.alterTable("t", { kind: "addColumn", column: { name: "value", type: "u8" }, ifNotExists: true });
+    await pool.alterTable("t", { kind: "dropColumn", column: "value", ifExists: true });
+    await pool.alterTable("t", { kind: "setDefault", column: "n", value: null });
+    await pool.dropTable("t", { ifExists: true });
+    await pool.createUser("bot", "password", { ifNotExists: true, managesUsers: true, requiresChannelBinding: true });
+    await pool.grant(["ADMIN", "MONITOR", "BACKUP"], "*", "bot");
+    await pool.revoke(["READ", "WRITE"], "worlds_*", "bot");
+    await pool.setUserLimits("bot", { maxConnections: (1n << 64n) - 1n, statementsPerSec: 65536 });
+    await pool.dropUser("bot", { ifExists: true });
+    assert.deepEqual(expected, []);
+    await assert.rejects(pool.grant(["READ", "BACKUP"], "t", "bot"), /server right/);
+  } finally { await pool.close(); await server.close(); }
+});
+
+test("raw APPLY GROUP preserves the server refusal and keeps the session after drained frames", async () => {
+  const wire = Buffer.from(">3\r\n" + bulk("progress") + bulk(EPOCH) + ":5\r\n");
+  const server = await startFakeServer(({ line, frames }) => {
+    if (line === "HELLO 3") return FAKE_HELLO;
+    if (line === "PING") return "+PONG\r\n";
+    assert.equal(line, "APPLY GROUP $1 $2");
+    assert.deepEqual(frames, [wire, wire]);
+    return "-ERR INVALID_ARGUMENT reason=invalid_argument APPLY GROUP requires commit group replication, which is not available yet\r\n";
+  });
+  const client = new ChunkClient({ port: server.port });
+  try {
+    await assert.rejects(client.execute("APPLY GROUP $1 $2", [wire, wire]), {
+      command: "APPLY GROUP", serverCode: "INVALID_ARGUMENT", reason: "invalid_argument",
+    });
+    assert.equal(await client.ping(), "PONG");
+    assert.equal(server.connections, 1);
+  } finally { await client.close(); await server.close(); }
+});
+
+test("AGGREGATE BY CHUNK decodes the selector and function arity that went on the wire", async () => {
+  const selector = { cx: 0, cy: 0, cz: 0, radius: 0 };
+  const functions: Array<{ fn: "count" } | { fn: "sum"; column: string }> = [{ fn: "count" }];
+  const server = await startFakeServer(({ line }) => {
+    if (line === "HELLO 3") return FAKE_HELLO;
+    assert.equal(line, "AGGREGATE AREA AROUND 0 0 0 RADIUS 0 FROM t COUNT(*) BY CHUNK");
+    Reflect.deleteProperty(selector, "cz");
+    functions.push({ fn: "sum", column: "value" });
+    return "*1\r\n*4\r\n:0\r\n:0\r\n:0\r\n:1\r\n";
+  });
+  const client = new ChunkClient({ port: server.port, table: "t" });
+  try {
+    assert.deepEqual(await client.aggregateByChunk(selector, functions), [{ cx: 0n, cy: 0n, cz: 0n, values: [1n] }]);
+  } finally { await client.close(); await server.close(); }
 });

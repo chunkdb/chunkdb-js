@@ -1,6 +1,6 @@
 import { ChunkProtocolError } from "./errors.js";
 import type { ChunkReply } from "./protocol.js";
-import type { ChunkIndexDefinition, ChunkColumn, ChunkServerInfo, ChunkSize, ChunkTableSchema, ChunkValue, ChunkSchemaVersion, ChunkFeatureStatus, ChunkStatus, ChunkTableStatus } from "./types.js";
+import type { ChunkIndexDefinition, ChunkColumn, ChunkServerInfo, ChunkSize, ChunkTableSchema, ChunkValue, ChunkSchemaVersion, ChunkFeatureStatus, ChunkStatus, ChunkTableStatus, ChunkPosition } from "./types.js";
 import { formatColumnType, parseColumnType, valueFromReply } from "./values.js";
 
 /** A table schema and what the chunk form needs beyond `DESCRIBE`'s public fields. */
@@ -158,8 +158,7 @@ export function parseColumns(reply: ChunkReply, command: string, allowEmpty = fa
   });
 }
 
-export function parseDescribe(reply: ChunkReply): TableLayout {
-  const command = "DESCRIBE";
+export function parseDescribe(reply: ChunkReply, command = "DESCRIBE"): TableLayout {
   const entries = mapOf(reply, command);
   const columnsReply = field(entries, "columns", command);
   if (columnsReply.type !== "array") {
@@ -186,6 +185,7 @@ export function parseDescribe(reply: ChunkReply): TableLayout {
       ...(entries.has("epoch") ? { epoch: epochOf(field(entries, "epoch", command), command) } : {}),
       ...(entries.has("revision") ? { revision: field(entries, "revision", command).type === "null" ? null : uint64Of(field(entries, "revision", command), "revision", command) } : {}),
       ...(entries.has("dims") ? { dims } : {}),
+      ...(entries.has("fenced") ? { fenced: textOf(field(entries, "fenced", command), "fenced", command) } : {}),
       ...(chunkColumnsReply !== undefined ? { chunkColumns: chunkParsed.map(({ column }) => column) } : {}),
       ...(entries.has("indexes") ? { indexes: indexesOf(field(entries, "indexes", command), command) } : {}),
       ...(entries.has("checks") ? { checks: checksOf(field(entries, "checks", command), command) } : {}),
@@ -236,6 +236,12 @@ export function epochOf(reply: ChunkReply, command: string): string {
   const epoch = textOf(reply, "epoch", command);
   if (!/^[0-9a-f]{32}$/i.test(epoch)) throw malformed("invalid epoch", command);
   return epoch.toLowerCase();
+}
+
+export function parsePosition(reply: ChunkReply, command: string): ChunkPosition {
+  const fields = mapOf(reply, command);
+  return { epoch: epochOf(field(fields, "epoch", command), command),
+    revision: uint64Of(field(fields, "revision", command), "revision", command) };
 }
 
 function stringArray(reply: ChunkReply, command: string): string[] {
@@ -327,6 +333,8 @@ export function parseStatus(reply: ChunkReply): ChunkStatus {
       }),
     };
   }
+  const catalog = entries.get("applied_catalog");
+  if (catalog !== undefined) status.appliedCatalog = catalog.type === "null" ? null : parsePosition(catalog, command);
   return status;
 }
 
@@ -335,11 +343,17 @@ export function indexesOf(reply: ChunkReply, command: string): ChunkIndexDefinit
   return reply.items.map((item) => {
     const values = mapOf(item, command);
     const prefix = field(values, "prefix", command);
+    const progress = values.has("chunks_done") || values.has("chunks_total") ? {
+      chunksDone: uint64Of(field(values, "chunks_done", command), "chunks_done", command),
+      chunksTotal: uint64Of(field(values, "chunks_total", command), "chunks_total", command),
+    } : undefined;
+    if (progress !== undefined && progress.chunksDone > progress.chunksTotal) throw malformed("index progress exceeds its total", command);
     return {
       name: textOf(field(values, "name", command), "index name", command),
       column: textOf(field(values, "column", command), "indexed column", command),
       prefix: prefix.type === "null" ? null : uint64Of(prefix, "index prefix", command),
       state: textOf(field(values, "state", command), "index state", command),
+      ...progress,
     };
   });
 }

@@ -1,3 +1,4 @@
+import { requestError } from "./values.js";
 import { ChunkProtocolError } from "./errors.js";
 import type { ChunkReply, PushReply } from "./protocol.js";
 import { int64Of, mapOf, schemaVersionOf, textOf, uint64Of } from "./schema.js";
@@ -10,6 +11,11 @@ import type {
   ChunkReplicationRow,
   ChunkReplicationSchemaStep,
 } from "./types.js";
+
+export function replicationFrame(wire: Uint8Array, command: string): Uint8Array {
+  if (!(wire instanceof Uint8Array) || wire.byteLength === 0) throw requestError(`${command} needs a replication frame`, command);
+  return wire;
+}
 
 const COMMAND = "WATCH";
 
@@ -72,32 +78,35 @@ export function replicationSteps(reply: ChunkReply): ChunkReplicationSchemaStep[
   });
 }
 
-export function decodeReplication(kind: "replication" | "collect" | "compact", push: PushReply, position: ChunkPosition):
+export function decodeReplication(kind: "replication" | "collect" | "compact", push: PushReply, position: ChunkPosition, tableDims?: 2 | 3):
     ChunkReplicationEvent | ChunkReplicationCollectEvent | ChunkReplicationCompactEvent {
   const { items, wire } = push;
   if (kind === "compact") {
-    if (items.length !== 4) return invalid("incorrect compact length");
+    if (items.length < 4) return invalid("incorrect compact length");
     return { kind, position, before: uint(items[3], "compaction bound") };
   }
   if (kind === "collect") {
-    if (items.length !== 4) return invalid("incorrect collect length");
-    const chunks = array(items[3], "collected chunks").map((item) => {
+    if (items.length < 4) return invalid("incorrect collect length");
+    const rows = array(items[3], "collected chunks");
+    if (rows.length === 0) return { kind, position, chunks: [] };
+    if (tableDims === undefined) return invalid("collect needs table dimensions");
+    const chunks = rows.map((item) => {
       const values = array(item, "collected chunk");
-      const dims = values.length - 2;
-      if (dims !== 2 && dims !== 3) return invalid("incorrect collected chunk length");
+      const dims = tableDims;
+      if (values.length < dims + 2) return invalid("incorrect collected chunk length");
       const [cx, cy, cz] = coordinates(values, dims);
       return { cx, cy, ...(cz === undefined ? {} : { cz }), version: uint(values[dims], "chunk version"),
         commitTimeMs: uint(values[dims + 1], "chunk commit time") };
     });
     return { kind, position, chunks };
   }
-  if (wire === undefined || items.length !== 10 || items[7].type !== "null" || items[8].type !== "null" || items[9].type !== "null") {
+  if (wire === undefined || items.length < 10 || items[7].type !== "null" || items[8].type !== "null" || items[9].type !== "null") {
     return invalid("expected a single-table commit with null tag, txn and txn_tables");
   }
   const chunks = array(items[6], "chunks").map((item): ChunkReplicationChunk => {
     const fields = array(item, "chunk");
-    const dims = fields.length - 3;
-    if (dims !== 2 && dims !== 3) return invalid("incorrect chunk length");
+    const dims = tableDims ?? (fields[3]?.type === "integer" ? 3 : 2);
+    if (fields.length < dims + 3) return invalid("incorrect chunk length");
     const [cx, cy, cz] = coordinates(fields, dims);
     const version = uint(fields[dims], "chunk version");
     if (version !== position.revision) return invalid("chunk version differs from commit revision");
@@ -107,10 +116,10 @@ export function decodeReplication(kind: "replication" | "collect" | "compact", p
     if (encoding === "form") return { ...chunk, kind: "form", form: bytes(data) };
     if (encoding !== "rows") return invalid("unknown chunk encoding");
     const rows = array(data, "chunk rows");
-    if (rows.length !== 2) return invalid("incorrect chunk rows length");
+    if (rows.length < 2) return invalid("incorrect chunk rows length");
     const blocks = array(rows[0], "blocks").map((item) => {
       const block = array(item, "block");
-      if (block.length !== dims + 1) return invalid("incorrect block length");
+      if (block.length < dims + 1) return invalid("incorrect block length");
       const [x, y, z] = coordinates(block, dims);
       return { x, y, ...(z === undefined ? {} : { z }), after: row(block[dims]) };
     });

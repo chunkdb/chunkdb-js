@@ -237,9 +237,15 @@ test("WATCH CATALOG carries complete snapshots and resumes with a supplied posit
     const first = (await watch.next()).value;
     assert.equal(first.kind, "catalog");
     assert.equal(first.whole, true);
-    assert.deepEqual(first.events, [{ kind: "table", action: "create", name: "t", table: null, data: table }]);
+    assert.deepEqual(first.events, [{
+      kind: "table", action: "create", name: "t", table: null, data: table, tableSchema: parseDescribe(table).schema,
+    }]);
+    assert.deepEqual(first.wire, Buffer.from(encode(snapshot), "latin1"));
     assert.equal((await watch.next()).value.whole, false);
-    assert.deepEqual((await watch.next()).value, { kind: "progress", position: { epoch: EPOCH, revision: 10n } });
+    const progress = push(bulk("progress"), bulk(EPOCH), integer(10n));
+    assert.deepEqual((await watch.next()).value, {
+      kind: "progress", position: { epoch: EPOCH, revision: 10n }, wire: Buffer.from(encode(progress), "latin1"),
+    });
     await assert.rejects(watch.replaceAreas({ area: { cx0: 0, cy0: 0, cx1: 1, cy1: 1 } }), ChunkProtocolError);
     assert.equal(server.connections, 1);
   } finally { await watch.close(); await pool.close(); await server.close(); }
@@ -263,7 +269,7 @@ test("WATCH REPLICATION delivers schema steps, parameter rows, forms, collection
   const formChunk = array(integer(1n), integer(2n), integer(6n), bulk("form"), nullReply);
   const commit = (revision: bigint, chunk: ChunkReply) => push(bulk("replication"), bulk(EPOCH), integer(revision),
     integer(9007199254740993n), bulk("writer"), integer(2n), array(chunk), nullReply, nullReply, nullReply);
-  const collect = push(bulk("collect"), bulk(EPOCH), integer(7n), array(array(integer(1n), integer(2n), integer(6n), integer(9007199254740993n))));
+  const collect = push(bulk("collect"), bulk(EPOCH), integer(7n), array(array(integer(1n), integer(2n), integer(6n), integer(9007199254740993n), integer(999n))));
   const compact = push(bulk("compact"), bulk(EPOCH), integer(8n), integer(6n));
   const progress = push(bulk("progress"), bulk(EPOCH), integer(9n));
   const rowCommit = commit(5n, rowChunk);
@@ -1149,4 +1155,65 @@ test("raw write review: known-width exact frame bound is sent, one extra byte is
     assert.equal(server.requests.filter(({ line }) => line.startsWith("SET CHUNK ")).length, 2);
     assert.equal(server.connections, 1);
   } finally { await client.close(); await server.close(); }
+});
+
+for (const dims of [2, 3] as const) test(`WATCH REPLICATION binds ${dims}D before decoding an extended first collect`, async () => {
+  const coords = [integer(4n), integer(5n), ...(dims === 3 ? [integer(6n)] : [])];
+  const collect = push(bulk("collect"), bulk(EPOCH), integer(101n),
+    array(array(...coords, integer(100n), integer(200n), integer(999n))));
+  const server = await startFakeServer(({ line }) => {
+    if (line === "HELLO 3") return FAKE_HELLO;
+    if (line === "WATCH t REPLICATION") return encode(watchStart()) + encode(collect);
+    if (line === "DESCRIBE t" && dims === 2) return encode(addFields(parsed(describeReply("u8")), { epoch: bulk(EPOCH), dims: integer(2n) }));
+    if (line === "UNWATCH") return "+OK\r\n";
+    throw new Error(line);
+  });
+  const client = new ChunkClient({ port: server.port });
+  const watch = await client.watchReplication("t", dims === 3 ? { dims } : {});
+  try {
+    assert.deepEqual((await watch.next()).value, { kind: "collect", position: { epoch: EPOCH, revision: 101n },
+      chunks: [{ cx: 4n, cy: 5n, ...(dims === 3 ? { cz: 6n } : {}), version: 100n, commitTimeMs: 200n }] });
+    assert.equal(server.requests.filter(({ line }) => line === "DESCRIBE t").length, dims === 2 ? 1 : 0);
+  } finally { await watch.close(); await client.close(); await server.close(); }
+});
+
+test("resumable replication reuses learned dimensions only for the same epoch", { timeout: 5000 }, async () => {
+  const other = "a".repeat(32);
+  const n = map({ id: integer(1n), name: bulk("n"), type: bulk("u8"), null: { type: "boolean", value: false },
+    required: { type: "boolean", value: false }, default: nullReply });
+  const schema = push(bulk("schema"), map({ epoch: bulk(EPOCH), revision: integer(2n), schema_version: integer(1n),
+    dims: integer(3n), columns: array(n), chunk_columns: array(), checks: array(), step: array() }));
+  const collect = (epoch: string, revision: bigint, ...coords: bigint[]) => push(bulk("collect"), bulk(epoch), integer(revision),
+    array(array(...coords.map(integer), integer(1n), integer(200n), integer(999n))));
+  let disconnect: (() => void) | undefined;
+  const server = await startFakeServer(({ line }, socket) => {
+    if (line === "HELLO 3") return FAKE_HELLO;
+    if (line === "UNWATCH") return "+OK\r\n";
+    if (line === "WATCH t REPLICATION") {
+      disconnect = () => { socket.end(); };
+      return encode(watchStart()) + encode(schema);
+    }
+    if (line === `WATCH t REPLICATION AFTER ${EPOCH} 2`) {
+      disconnect = () => { socket.end(); };
+      return encode(positionReply(EPOCH, 2n)) + encode(collect(EPOCH, 3n, 4n, 5n, 6n));
+    }
+    if (line === `WATCH t REPLICATION AFTER ${EPOCH} 3`) {
+      const resync = push(bulk("resync"), bulk(other), integer(8n), nullReply, nullReply);
+      return encode(positionReply(EPOCH, 3n)) + encode(resync) + encode(collect(other, 9n, 4n, 5n));
+    }
+    if (line === "DESCRIBE t") return encode(addFields(parsed(describeReply("u8")), { epoch: bulk(other), dims: integer(2n) }));
+    throw new Error(line);
+  });
+  const client = new ChunkClient({ port: server.port });
+  const watch = await client.watchReplicationResumable("t", { initialReconnectDelayMs: 1, maxReconnectDelayMs: 2 });
+  try {
+    assert.equal((await watch.next()).value.kind, "schema");
+    disconnect!();
+    assert.deepEqual((await watch.next()).value.chunks, [{ cx: 4n, cy: 5n, cz: 6n, version: 1n, commitTimeMs: 200n }]);
+    assert.equal(server.requests.filter(({ line }) => line === "DESCRIBE t").length, 0);
+    disconnect!();
+    assert.equal((await watch.next()).value.kind, "resync");
+    assert.deepEqual((await watch.next()).value.chunks, [{ cx: 4n, cy: 5n, version: 1n, commitTimeMs: 200n }]);
+    assert.equal(server.requests.filter(({ line }) => line === "DESCRIBE t").length, 1);
+  } finally { await watch.close(); await client.close(); await server.close(); }
 });

@@ -193,11 +193,12 @@ test("catalog reconnect rebuilds a restricted view after MANAGES USERS is grante
   const client = new ChunkClient({ port: server.port, user: "observer", password });
   const watch = await client.watchCatalogResumable(fast);
   try {
-    assert.deepEqual(await next(watch), { kind: "catalog", position: position(2), commitTimeMs: 1n, user: null, events: [], txn: null, whole: true });
+    assert.deepEqual(await next(watch), { kind: "catalog", position: position(2), commitTimeMs: 1n, user: null, events: [], txn: null, whole: true,
+      wire: Buffer.from(catalog(2, epoch, true)) });
     managesUsers = true;
     // The old watch retains its restricted view and advances past the grant.
     first.write(progress(5));
-    assert.deepEqual(await next(watch), { kind: "progress", position: position(5) });
+    assert.deepEqual(await next(watch), { kind: "progress", position: position(5), wire: Buffer.from(progress(5)) });
     first.end("-ERR INTERNAL reason=watch_feed_failed the catalog feed failed; watch the catalog again\r\n");
     assert.deepEqual(await next(watch), { kind: "resync", position: position(5), parentEpoch: null, forkRevision: null });
     const snapshot = await next(watch);

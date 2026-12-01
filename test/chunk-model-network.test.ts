@@ -219,7 +219,7 @@ for (const pooled of [false, true]) test(`2D ${pooled ? "pooled" : "client"} ite
 });
 
 test("scan decoder refuses stalled cursors, changed lifetimes and broken entry contracts", () => {
-  const { layout } = fixture();
+  const { layout, form } = fixture();
   const base = (rows: Buffer, more = false, lifetime = epoch, floor = 2n, position = integer(5)) => parseReply(map({ chunks: rows, more: bool(more), epoch: bulk(lifetime), retained_deletion_floor: integer(floor), position }))!.reply;
   const row = array(integer(1), integer(2), integer(0), integer(4));
   const options = { dims: 3 as const, since: 3n, withData: false, indexes: [0] };
@@ -231,6 +231,12 @@ test("scan decoder refuses stalled cursors, changed lifetimes and broken entry c
   assert.throws(() => decodeChunkScanPage(layout, base(array(array(integer(1), integer(2), integer(0), integer(3)))), options), /revision/);
   assert.throws(() => decodeChunkScanPage(layout, base(array(row), false, epoch, 2n, bulk("bad")), options), /frontier/);
   assert.throws(() => decodeChunkScanPage(layout, base(array(array(integer(1), integer(2), integer(0), integer(4), nil))), { ...options, since: undefined, withData: true }), /ordinary scan/);
+  const withData = { ...options, withData: true };
+  assert.throws(() => decodeChunkScanPage(layout, base(array(row)), withData), /invalid scan entry arity/);
+  assert.throws(() => decodeChunkScanPage(layout, base(array(array(integer(1), integer(2), integer(0), integer(4), integer(0)))), withData),
+    /scan data is neither a form nor a tombstone/);
+  assert.throws(() => decodeChunkScanPage(layout, base(array(array(integer(1), integer(2), integer(0), integer(4), bulk(form)))), withData),
+    /chunk form and scan version differ/);
 });
 
 test("3D WATCH and slot filters retain all six bounds and reject ambiguous arity", async () => {

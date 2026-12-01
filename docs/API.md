@@ -2,7 +2,7 @@
 
 The package exports `ChunkClient`, `connect`, `connectUri`, `ChunkPool`, `connectPool` and the types below from `@chunkdb/client`.
 All methods return promises unless stated otherwise.
-Start with the [first write and read](../README.md#first-write-and-read) example.
+Start with the [first write and read](../README.md#first-write-and-read) example. The [statement and reply inventory](statement-coverage.md) maps CQL forms to their helpers.
 
 A block is one grid cell; a chunk groups a fixed box of blocks.
 A chunk version identifies committed state and orders writes within the same table epoch.
@@ -10,11 +10,15 @@ A chunk version identifies committed state and orders writes within the same tab
 | Client method | Result / purpose |
 |---|---|
 | `getBlock(x, y, { table?, columns? }?)` | `ChunkRow | null` |
+| `getBlockAt(point, { table?, columns?, withVersion?, withSchema? }?)` | A row with independently requested metadata and exact 2D or 3D input coordinates |
+| `getBlocksAt(points, options?)` | [Point-list rows in input order](VALUES.md#read-several-blocks), with optional versions per entry and one schema version |
 | `getBlocksByValue(where, options?)` | [Matching block rows and an opaque cursor](INDEXES.md) |
-| `getBlocksInRange(range, where, options?)` | [Filtered chunk forms and a chunk cursor](INDEXES.md) |
+| `getBlocksInRange(range, where?, options?)` | [Block-range chunk forms and a chunk cursor](INDEXES.md) |
+| `getBlocksInRangeUnpaged(range, where?, options?)` | All matching chunk forms in one bounded response with a schema version |
 | `getBlockWithMetadata(x, y, readOptions?)` | `{ version: bigint | null, schemaVersion: bigint, row }` |
 | `setBlock(x, y, values, { table?, ifVersion?, condition?, args? }?)` | written chunk version (`bigint`) |
 | `deleteBlock(x, y, { table?, ifVersion?, condition?, args? }?)` | written chunk version |
+| `setBlockReturning(...)`, `deleteBlockReturning(...)` and their 3D variants | [Applied flag, nullable version and returned rows](VALUES.md#conditions-and-computed-values) |
 | `getChunk(cx, cy, readOptions?)` | `ChunkState` or `null` |
 | `setChunk(cx, cy, state, writeOptions?)` | written chunk version |
 | `setChunkColumns(cx, cy, columns, state, writeOptions?)` | replace selected block columns, preserve metadata |
@@ -32,10 +36,11 @@ A chunk version identifies committed state and orders writes within the same tab
 | `scanChunks({ table?, area?, after?, limit? }?)` | `ChunkScanPage`: `{ chunks, more }` |
 | `scanAllChunks({ table?, limit? }?)` | async generator of `{ cx, cy }` |
 | `scanChunksWithOptions(scanOptions?)` | retained versions, optional data and snapshot frontier |
+| `scanChunks2D(scanOptions?)` | same scan page with exact bigint coordinates and continuation |
 | `scanChunks3D(scanOptions?)`, `scanAllChunks3D(scanOptions?)` | three-axis page / populated-coordinate iterator |
 | `createTable(name, definition)` | create schema/geometry/options |
-| `alterTable(name, change)`, `dropTable(name)` | change schema/options or drop table |
-| `createIndex(table, name, column, { ifNotExists? }?)`, `dropIndex(table, name, { ifExists? }?)` | [Manage secondary indexes](INDEXES.md) |
+| `alterTable(name, change)`, `dropTable(name, { ifExists? }?)` | change schema/options or drop table |
+| `createIndex(table, name, column, { ifNotExists?, prefix? }?)`, `dropIndex(table, name, { ifExists? }?)` | [Manage secondary indexes](INDEXES.md) |
 | `listTables()`, `describe(table?)` | visible names / `ChunkTableSchema` |
 | `rowMapper(table, description)` | `ChunkRowMapper`, checked against `DESCRIBE` |
 | `swapTables(first, second)`, `recoverTable(name)` | exchange two table names / serve a fenced table again |
@@ -43,9 +48,9 @@ A chunk version identifies committed state and orders writes within the same tab
 | `tableStats(name)`, `checkTable(name, selector?)` | [Table statistics](TABLES.md) and [chunk file diagnostics](BACKUP.md#check-a-table) |
 | `compactTombstones(name, before)` | retained-deletion floor (`bigint`) |
 | `clearSchemaCache(table?)` | synchronous cache invalidation |
-| `createUser(name, password, { managesUsers?, requiresChannelBinding? }?)` | create user |
+| `createUser(name, password, { ifNotExists?, managesUsers?, requiresChannelBinding? }?)` | create user |
 | `setPassword(name, password)`, `addVerifier(name, verifier)`, `dropOldVerifier(name)`, `setManagesUsers(name, value)`, `setRequiresChannelBinding(name, value)` | change user; see [rotate a password](USERS.md#rotate-a-password) |
-| `dropUser(name)`, `grant(right, table, user)`, `revoke(right, table, user)` | manage users/rights |
+| `dropUser(name, { ifExists? }?)`, `grant(rightOrRights, table, user)`, `revoke(rightOrRights, table, user)` | manage users/rights |
 | `setUserLimits(name, { maxConnections?, statementsPerSec? })` | connection and statement-rate limits; zero disables a limit |
 | `listUsers()` | `ChunkUser[]` |
 | `transaction(fn, { retries?, readOnly?, tag? }?)` | commit version or null |
@@ -53,12 +58,13 @@ A chunk version identifies committed state and orders writes within the same tab
 | `listMigrations()` | `{ name, appliedMs, user, statement, outcome?, steps? }[]` in applied order |
 | `watch(table, watchOptions?)` | `ChunkWatch` async iterator |
 | `watchSlotMember(table, slot, member, { ackTimeoutMs })` | [Dedicated slot member with its assigned partitions](SLOTS.md#join-a-slot-member-group) |
-| `watchCatalog({ after? }?)`, `watchReplication(table, { after? }?)` | dedicated [catalog and replication streams](CHANGE_FEED.md#watch-the-catalog) |
+| `watchCatalog({ after? }?)`, `watchReplication(table, { after?, dims? }?)` | dedicated [catalog and replication streams](CHANGE_FEED.md#watch-the-catalog) |
 | `applyReplication(wire)` | `"applied"` or `"skipped"` for a replication commit or progress frame |
+| `applyCatalog(wire)`, `showAppliedCatalog()` | [Replay a catalog frame or inspect the saved position](CHANGE_FEED.md#apply-the-catalog) |
 | `watchResumable(table, watchOptions?)` | `ChunkResumableWatch` async iterator with bounded reconnects |
 | `watchReplicationResumable(table, positionOptions?)` | `ChunkResumableWatch` async iterator that resumes the [replication feed](CHANGE_FEED.md#watch-replication) |
 | `watchCatalogResumable({ after?, maxReconnectAttempts?, initialReconnectDelayMs?, maxReconnectDelayMs? }?)` | `ChunkResumableWatch` async iterator that rebuilds the [catalog view](CHANGE_FEED.md#watch-the-catalog) on reconnect |
-| `createSlot(table, name, slotOptions?)`, `dropSlot(table, name)`, `listSlots(table?, prefix?)` | slot administration / `ChunkSlot[]` |
+| `createSlot(table, name, slotOptions?)`, `dropSlot(table, name, { ifExists?, ifEpoch? }?)`, `listSlots(table?, prefix?)` | slot administration / `ChunkSlot[]` |
 | `enableFeature(name)`, `showStatus()` | feature activation with ADMIN on `*` / [server status](PROTOCOL.md#explicit-features) with MONITOR or ADMIN on `*` |
 | `execute(statement, parameters?)` | `ChunkReply` |
 | `ping()`, `flushWal()`, `metrics()` | `"PONG"` / durable prior WAL writes / Prometheus text |
@@ -69,17 +75,17 @@ A chunk version identifies committed state and orders writes within the same tab
 | `connect()`, `close()` | establish / permanently close client |
 | `serverInfo()`, `defaultTable()`, `uri()` | synchronous connection information |
 
-`readOptions` is `{ table?, columns? }`.
-`writeOptions` is `{ table?, ifVersion?: bigint, ifAbsent?: boolean, condition?: string, args?: ChunkArg[] }`; `ifVersion`, `ifAbsent` and `condition` exclude each other, `ifAbsent` applies only to chunk writes, and `condition` and `args` only to block writes.
+`readOptions` is `{ table?, columns? }`. Area reads also accept `where`, `scale` and `reduction`.
+`writeOptions` is `{ table?, ifVersion?: bigint, ifVersionParameter?: bigint, ifAbsent?: boolean, condition?: string, args?: ChunkArg[] }`. `ifVersion`, `ifVersionParameter`, `ifAbsent` and `condition` exclude each other. `ifAbsent` applies only to chunk writes. `condition`, `ifVersionParameter` and `args` apply only to block writes.
 A block value may be `expr(text)`, a value the server computes from the block; see [conditional writes](VALUES.md#conditions-and-computed-values).
 Batch writes take `table`, `ifVersion`, `ifAbsent`, `publish` and `tag`.
 Block and chunk writes accept a binary [commit tag](VALUES.md#tag-a-write) through `tag`.
 Block and chunk writes accept `publish: { channel, payload }` to attach an application message to the commit. See [change feed](CHANGE_FEED.md).
-`watchOptions` accepts `slot`, `partitions`, `area`, `area3D`, `areas`, `areas3D`, `after`, `columns`, `noBefore`, `chunks`, `ackTimeoutMs` and `takeover`.
+`watchOptions` accepts `slot`, `partitions`, `area`, `area3D`, `areas`, `areas3D`, `after`, `columns`, `noBefore`, `chunks`, `channels`, `ackTimeoutMs` and `takeover`.
 `watchResumable` also accepts `maxReconnectAttempts`, `initialReconnectDelayMs` and `maxReconnectDelayMs`.
 Both watch iterators expose `start` and `close()`. An ordinary table watch also supports `replaceAreas(areas)`.
 For a slot, `ChunkWatch.ack(revision)` takes a bigint and `ChunkResumableWatch.ack(position)` takes the event's epoch and revision.
-`slotOptions` accepts `area`, `area3D`, `columns`, `noBefore`, `chunks`, `ifNotExists` and `owner`.
+`slotOptions` accepts `area`, `area3D`, `areas`, `areas3D`, `columns`, `noBefore`, `chunks`, `channels`, `ifNotExists`, `ifEpoch`, `partitions` and `owner`.
 
 See [slots](SLOTS.md) for persisted filter identity.
 
@@ -90,7 +96,7 @@ The transaction and pool expose these metadata methods too.
 `ChunkRow` maps column names to `ChunkValue`.
 `ChunkRowMapper` infers each value type and exposes `getBlock(point, columns?)`, `mapBlock(row, columns?)`, `decodeChunk(form, options?)` and `schemaVersion`. [Typed rows](VALUES.md#typed-rows)
 `ChunkArea` is `{ cx0, cy0, cx1, cy1 }` or `{ cx, cy, radius }`.
-`ChunkTableDefinition` is `{ columns, chunkColumns?, chunk, large?, options? }`.
+`createTable` accepts `{ columns, chunkColumns?, chunk?, large?, options?, ifNotExists?, checks?, follower? }`.
 Geometry supports an optional `depth` axis.
 Explicit three-axis block, chunk and area methods use the `3D` suffix and accept safe numbers or int64 bigint axes.
 Read metadata methods use `getBlock3DWithMetadata`, `getArea3DWithSchema` and `getAreaRaw3DWithSchema`.
@@ -108,7 +114,7 @@ The [change feed](CHANGE_FEED.md) describes events.
 
 The pool exposes data, aggregate, table, user, transaction, watch, slot, backup, standalone execute, ping, flush, metrics and schema methods.
 It also has `withClient(fn)` and `close()`.
-Use a leased client for `serverInfo`, `uri`, `defaultTable`, `setBlock3DReturning` or `deleteBlock3DReturning`. For `migrate`, request an exclusive lease with `withClient(fn, { schemaChanges: true })`.
+Use a leased client for `serverInfo`, `uri` or `defaultTable`. For `migrate`, request an exclusive lease with `withClient(fn, { schemaChanges: true })`.
 Use a dedicated client for `rotatePassword` so subsequent connections use the updated credentials.
 [Connections](CONNECTIONS.md) documents `ChunkClientOptions`.
 

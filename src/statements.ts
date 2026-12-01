@@ -1,3 +1,4 @@
+import { blockBounds } from "./block-lookup.js";
 import { ChunkProtocolError } from "./errors.js";
 import type { ChunkReply } from "./protocol.js";
 import { epochOf, int64Of, mapOf, textOf, uint64Of } from "./schema.js";
@@ -14,6 +15,8 @@ import type {
   ChunkMigrationRecord,
   ChunkPromotionResult,
   ChunkRestoreResult,
+  ChunkRight,
+  ChunkUser,
   ChunkTableStats,
   ChunkUserLimits,
 } from "./types.js";
@@ -31,7 +34,7 @@ export function unsupportedBackupStream(): ChunkProtocolError {
 
 const TABLE_STATEMENT = /^[ \t]*(?:CREATE[ \t]+TABLE[ \t]+(?:IF[ \t]+NOT[ \t]+EXISTS[ \t]+)?|ALTER[ \t]+TABLE[ \t]+|DROP[ \t]+TABLE[ \t]+(?:IF[ \t]+EXISTS[ \t]+)?|(?:PROMOTE|RECOVER)[ \t]+TABLE[ \t]+)([a-z_][a-z0-9_]*)/i;
 const INDEX_STATEMENT = /^[ \t]*(?:CREATE[ \t]+INDEX[ \t]+(?:IF[ \t]+NOT[ \t]+EXISTS[ \t]+)?|DROP[ \t]+INDEX[ \t]+(?:IF[ \t]+EXISTS[ \t]+)?)[a-z_][a-z0-9_]*[ \t]+ON[ \t]+([a-z_][a-z0-9_]*)/i;
-const MULTI_TABLE_DDL = /^[ \t]*(?:RESTORE[ \t]+TABLE|SWAP[ \t]+TABLES|MIGRATE|ALTER[ \t]+TABLE[ \t]+[a-z_][a-z0-9_]*[ \t]+RENAME[ \t]+TO)\b/i;
+const MULTI_TABLE_DDL = /^[ \t]*(?:RESTORE[ \t]+TABLE|SWAP[ \t]+TABLES|MIGRATE|APPLY[ \t]+CATALOG|ALTER[ \t]+TABLE[ \t]+[a-z_][a-z0-9_]*[ \t]+RENAME[ \t]+TO)\b/i;
 
 /** The cache entry a raw statement can change, "*" for all tables, or null for none. */
 export function schemaChanges(statement: string): string | null {
@@ -49,6 +52,10 @@ function point(values: readonly ChunkAxis[], names: readonly string[]): string {
 
 /** A chunk, box or radius selector shared by AGGREGATE and CHECK TABLE. */
 export function aggregateSelector(selector: ChunkAggregateSelector, command = AGGREGATE): string {
+  if ("blocks" in selector) {
+    const [first, last] = blockBounds(selector.blocks, selector.blocks[0].length, command);
+    return `BLOCKS ${first.join(" ")} TO ${last.join(" ")}`;
+  }
   if ("chunk" in selector) {
     const chunk = selector.chunk;
     if (chunk.length !== 2 && chunk.length !== 3) throw requestError("a chunk needs two or three coordinates", command);
@@ -88,28 +95,26 @@ function aggregateValue(reply: ChunkReply, command: string): ChunkAggregateValue
   }
 }
 
-export function parseAggregate(reply: ChunkReply, count: number): ChunkAggregateResult {
-  if (reply.type !== "map" || reply.entries.length !== count) return malformed(`expected a map of ${count} results`, AGGREGATE);
+export function parseAggregate(reply: ChunkReply, names: readonly string[]): ChunkAggregateResult {
+  if (reply.type !== "map") return malformed("expected a map of results", AGGREGATE);
+  const expected = new Set(names);
   const result: ChunkAggregateResult = {};
   for (const [key, value] of reply.entries) {
     const name = textOf(key, "function name", AGGREGATE);
+    if (!expected.has(name)) continue;
     if (Object.hasOwn(result, name)) return malformed(`duplicate ${name}`, AGGREGATE);
     result[name] = aggregateValue(value, AGGREGATE);
   }
+  if (Object.keys(result).length !== names.length) return malformed("missing requested function result", AGGREGATE);
   return result;
 }
 
-export function parseAggregateRows(reply: ChunkReply, count: number): ChunkAggregateRow[] {
+export function parseAggregateRows(reply: ChunkReply, count: number, dims: number): ChunkAggregateRow[] {
   if (reply.type !== "array") return malformed("expected an array of rows", AGGREGATE);
   return reply.items.map((item) => {
-    if (item.type !== "array") return malformed("expected a row", AGGREGATE);
-    const dims = item.items.length - count;
-    if (dims !== 2 && dims !== 3) return malformed("a row with the wrong length", AGGREGATE);
-    const axes = item.items.slice(0, dims).map((axis) => {
-      if (axis.type !== "integer") return malformed("a non-integer coordinate", AGGREGATE);
-      return axis.value;
-    });
-    const values = item.items.slice(dims).map((value) => aggregateValue(value, AGGREGATE));
+    if (item.type !== "array" || item.items.length < dims + count) return malformed("a row with the wrong length", AGGREGATE);
+    const axes = item.items.slice(0, dims).map((axis) => int64Of(axis, "coordinate", AGGREGATE));
+    const values = item.items.slice(dims, dims + count).map((value) => aggregateValue(value, AGGREGATE));
     return { cx: axes[0], cy: axes[1], ...(dims === 3 ? { cz: axes[2] } : {}), values };
   });
 }
@@ -282,8 +287,59 @@ export function userLimitsClause(limits: ChunkUserLimits): string {
     if (!Number.isSafeInteger(value) || value < 0 || value > max) throw requestError(`${name} must be an integer from 0 through ${max}`, command);
     parts.push(`${name} = ${value}`);
   };
-  add("max_connections", limits.maxConnections, 0xffffffff);
+  if (limits.maxConnections !== undefined) {
+    const value = limits.maxConnections;
+    const count = typeof value === "number" && Number.isSafeInteger(value) ? BigInt(value) : value;
+    if (typeof count !== "bigint" || count < 0n || count >= (1n << 64n)) throw requestError("max_connections must be a uint64", command);
+    parts.push(`max_connections = ${count}`);
+  }
   add("statements_per_sec", limits.statementsPerSec, 65536);
   if (parts.length === 0) throw requestError("LIMIT needs maxConnections or statementsPerSec", command);
   return `LIMIT ${parts.join(", ")}`;
+}
+export const RIGHTS: readonly ChunkRight[] = ["READ", "WRITE", "ADMIN", "MONITOR", "BACKUP", "REPLICATION"];
+export const SERVER_RIGHTS: readonly ChunkRight[] = ["MONITOR", "BACKUP", "REPLICATION"];
+
+export function parseUser(reply: ChunkReply, command: string): ChunkUser {
+  const entries = mapOf(reply, command);
+  const name = entries.get("name");
+  const managesUsers = entries.get("manages_users");
+  // A server without channel binding has no such key: none of its users requires it.
+  const requiresChannelBinding = entries.get("requires_channel_binding") ?? { type: "boolean", value: false };
+  const grantsReply = entries.get("grants");
+  if (name === undefined || managesUsers?.type !== "boolean" || requiresChannelBinding.type !== "boolean" || grantsReply === undefined) {
+    throw new ChunkProtocolError(`malformed ${command} reply`, { phase: "protocol", command });
+  }
+  // fromEntries defines every table as its own key, `__proto__` included.
+  const grants = Object.fromEntries(
+    [...mapOf(grantsReply, command)].map(([table, right]): [string, ChunkRight] => {
+      const text = textOf(right, `the right on ${table}`, command);
+      const known = RIGHTS.find((candidate) => candidate === text);
+      if (known === undefined) {
+        throw new ChunkProtocolError(`malformed ${command} reply: unknown right ${text}`, { phase: "protocol", command });
+      }
+      return [table, known];
+    }),
+  );
+  const serverRightsReply = entries.get("server_rights");
+  const serverRights = serverRightsReply === undefined ? [] : arrayOf(serverRightsReply, "server_rights", command).map((item) => {
+    const text = textOf(item, "a server right", command);
+    const known = SERVER_RIGHTS.find((candidate) => candidate === text);
+    if (known === undefined) throw new ChunkProtocolError(`malformed ${command} reply: unknown server right ${text}`, { phase: "protocol", command });
+    return known;
+  });
+  const verifiersReply = entries.get("verifiers");
+  let verifiers: number | undefined;
+  if (verifiersReply !== undefined) {
+    if (verifiersReply.type !== "integer" || (verifiersReply.value !== 1n && verifiersReply.value !== 2n)) throw new ChunkProtocolError(`malformed ${command} reply: verifiers is not 1 or 2`, { phase: "protocol", command });
+    verifiers = Number(verifiersReply.value);
+  }
+  return {
+    name: textOf(name, "a user name", command),
+    managesUsers: managesUsers.value,
+    requiresChannelBinding: requiresChannelBinding.value,
+    grants,
+    serverRights,
+    ...(verifiers === undefined ? {} : { verifiers }),
+  };
 }

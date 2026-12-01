@@ -113,6 +113,8 @@ Chunk write requests use the hard format limit and leave growth-aware quota admi
 
 ## Conditions and computed values
 
+Pass `ifVersionParameter: version` on a block write to bind the uint64 version as a frame. `ifVersion` sends the same guard as an integer literal. Either form can be combined with RETURNING, PUBLISH or TAG. A transaction handles version conflicts at COMMIT and accepts expression conditions on block writes.
+
 Import `expr` and `ChunkConditionFailedError` alongside `connectUri`:
 
 ```ts docs-check
@@ -143,7 +145,7 @@ light is already at the maximum
 - A false or NULL condition writes nothing and rejects with `ChunkConditionFailedError`, whose `current` is the chunk version.
 - A computed value outside its column rejects with `ChunkOutOfRangeError`; `condition` excludes `ifVersion`.
 - `deleteBlock`, the 3D block writes and transaction block writes take `condition` and `args` too.
-- `setBlockReturning` and `deleteBlockReturning` add RETURNING and resolve `{ applied, version, rows }`; a refused condition or version resolves with `applied: false` instead of rejecting. `returning: { old: true }` returns the block before the write, which a delete requires; `columns` picks the returned columns.
+- `setBlockReturning` and `deleteBlockReturning` add RETURNING and resolve `{ applied, version, rows }`. A refused condition or version resolves with `applied: false`. `returning: { old: true }` returns the block before the write and is required by `deleteBlockReturning` and its 3D variant. `columns` picks the returned columns.
 
 ## Three dimensions
 
@@ -155,6 +157,12 @@ Explicit z=0 remains a three-axis request.
 The radius selects a three-dimensional ball.
 
 ## Areas and scans
+
+Area methods accept `where: { text, args? }` with block and chunk column references. The returned forms keep only matching blocks and still include chunk metadata. Pass `scale` and `reduction` to sample the filtered values. The paged methods advance their chunk cursor even across cells with no matches.
+
+Pass `blocks: [[x0, y0], [x1, y1]]` to `scanChunksWithOptions` to clip the scan to an inclusive block box. Use `scanChunks2D` for exact bigint coordinates in the returned chunks and cursor, or use three-axis endpoints with `scanChunks3D`. Choose either `blocks` or `area`. With `blocks` or `where`, follow the returned `after` while `more` is true, even on an empty page. Add `withData: true` to combine either filter with `since`.
+
+Typed area, rectangular block and scan reads enforce a budget of 4,194,304 decoded values per response. Each form costs at least one value per cell, plus its chunk columns. Scaled forms count their output sample cells. Scan tombstones carry no form and use none of this budget. Use a smaller page or projection when a reply exceeds the budget.
 
 Area boxes use inclusive chunk coordinates and return populated chunks only.
 `serverInfo()` reports the server's area and response limits.
@@ -231,6 +239,29 @@ Checked chunk forms preserve unknown column payloads as raw bytes during typed r
 `getChunkRaw` and `getAreaRaw` retain that undecoded form without knowing the unknown column's width.
 
 Mutations require known column types and reject unknown descriptors before sending SET.
+
+## Read several blocks
+
+Pass up to 1024 two- or three-axis points of the same dimensionality to `getBlocksAt`. Each entry has a `row`, which is null for a missing block. Input order and duplicates are preserved. Set `withVersion: true` for each entry's nullable chunk version and `withSchema: true` for the schema version of the whole list.
+
+```ts docs-check
+await client.setBlock(0, 0, { id: 7 });
+const { entries, schemaVersion } = await client.getBlocksAt([[0, 0], [16, 0], [0, 0]], {
+  table: "world_js",
+  columns: ["id"],
+  withVersion: true,
+  withSchema: true,
+});
+console.log(entries.map(({ row }) => row?.id ?? null));
+console.log(typeof entries[0].version, typeof schemaVersion);
+```
+
+```output
+[ 7, null, 7 ]
+bigint bigint
+```
+
+Use `getBlockAt(point, options)` to request the same metadata independently for one point. Point coordinates accept safe numbers or int64 bigint. Both methods are available inside transactions. Point lists outside a transaction read each point independently. [Server point-list reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/blocks/point-list-reads.md)
 
 ## Edit several blocks in one chunk
 

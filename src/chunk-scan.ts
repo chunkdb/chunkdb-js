@@ -3,7 +3,7 @@ import type { ChunkReply } from "./protocol.js";
 import { epochOf, isInt64, mapOf, uint64Of } from "./schema.js";
 import type { TableLayout } from "./schema.js";
 import type { ChunkCoord, ChunkCoord3D, ChunkScanEntry3D, ChunkScanOptions, ChunkScanOptions3D, ChunkScanPage, ChunkScanPage3D } from "./types.js";
-import { decodeSectionedChunk } from "./sectioned-chunk.js";
+import { checkDecodedChunkCells, decodeSectionedChunk } from "./sectioned-chunk.js";
 
 export interface ScanDecodeOptions {
   dims: 2 | 3;
@@ -13,7 +13,7 @@ export interface ScanDecodeOptions {
   withData: boolean;
   epoch?: string;
   indexes: readonly number[];
-  /** The scan has WHERE: the reply carries `after` and a page may be empty. */
+  /** The scan has WHERE or BLOCKS: the reply carries `after` and a page may be empty. */
   filtered?: boolean;
 }
 
@@ -39,10 +39,18 @@ export function decodeChunkScanPage(layout: TableLayout, reply: ChunkReply, opti
   if (options.since !== undefined && options.since < retainedDeletionFloor) bad("scan history precedes the retained deletion floor");
   if (options.limit !== undefined && rows.items.length > options.limit) bad("scan page exceeds the requested limit");
   const frontier = position.type === "null" ? null : uint64Of(position, "completed frontier", command);
+  const formIndex = options.dims + 1;
+  if (options.withData) {
+    let forms = 0;
+    for (const row of rows.items) {
+      if (row.type === "array" && row.items[formIndex]?.type === "bulk") forms += 1;
+    }
+    checkDecodedChunkCells(layout, options.indexes, forms, command);
+  }
   const chunks: ChunkScanEntry3D[] = [];
   let previous = options.after;
   for (const row of rows.items) {
-    if (row.type !== "array" || row.items.length < options.dims + 1 + (options.withData ? 1 : 0)) bad("invalid scan entry arity");
+    if (row.type !== "array" || row.items.length < formIndex + (options.withData ? 1 : 0)) bad("invalid scan entry arity");
     const point = row.items.slice(0, options.dims).map(axis);
     if (previous !== undefined && !less(previous, point)) bad("scan coordinates do not advance in order");
     previous = point;
@@ -50,7 +58,7 @@ export function decodeChunkScanPage(layout: TableLayout, reply: ChunkReply, opti
     if (options.since !== undefined && version <= options.since) bad("scan entry does not advance the requested revision");
     const entry: ChunkScanEntry3D = { cx: point[0], cy: point[1], cz: options.dims === 3 ? point[2] : 0n, version };
     if (options.withData) {
-      const form = row.items[options.dims + 1];
+      const form = row.items[formIndex];
       entry.deleted = form.type === "null";
       if (form.type === "null") {
         if (options.since === undefined) bad("ordinary scan contains a tombstone");
@@ -91,7 +99,7 @@ export async function* scanAllChunks(source: { scanChunks(options: ChunkScanOpti
 }
 
 export async function* scanAllChunks3D(source: { scanChunks3D(options: ChunkScanOptions3D): Promise<ChunkScanPage3D> },
-  options: Omit<ChunkScanOptions3D, "after" | "since" | "withData" | "columns" | "where">): AsyncGenerator<ChunkCoord3D, void, undefined> {
+  options: Omit<ChunkScanOptions3D, "after" | "since" | "withData" | "columns" | "where" | "blocks">): AsyncGenerator<ChunkCoord3D, void, undefined> {
   let after: ChunkCoord3D | undefined;
   let epoch = options.epoch;
   while (true) {

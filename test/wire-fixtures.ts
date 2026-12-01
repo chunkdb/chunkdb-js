@@ -1,5 +1,6 @@
 import { Socket } from "node:net";
 import type { TestContext } from "node:test";
+import { FormFlag, FormSection, serializeSectionedForm } from "../src/chunk-sections";
 import { FAKE_HELLO } from "./fake-server";
 
 export const EPOCH = "0123456789abcdef0123456789abcdef";
@@ -20,6 +21,39 @@ export function unsignedFrame(value: number | bigint): Buffer {
   const bytes = Buffer.alloc(8);
   bytes.writeBigUInt64LE(BigInt(value));
   return bytes;
+}
+
+/** CKCF projection for column id 2 (u1), with one present block. */
+export function sparseU1Form(blocks: number, version: bigint, factor?: number): Buffer {
+  const presence = Buffer.alloc(Math.ceil(blocks / 8));
+  presence[0] = 1;
+  const fixed = Buffer.from(presence);
+  const spans = Buffer.alloc(28);
+  spans.writeUInt32LE(1, 0);
+  spans.writeUInt32LE(2, 4);
+  spans.writeUInt32LE(1, 8);
+  spans.writeUInt32LE(fixed.length, 16);
+  const sections = new Map<number, Buffer>([[FormSection.presence, presence], [FormSection.fixed, fixed], [FormSection.descriptors, spans]]);
+  const form = serializeSectionedForm({ flags: FormFlag.projected, version, schemaVersion: 1n, commitTimeMs: 1n, sections });
+  if (factor === undefined) return form;
+
+  // The write serializer excludes the server's reply-only scale section.
+  const headerBytes = 36, directoryBytes = 12, scaleBytes = 8;
+  const directoryEnd = headerBytes + sections.size * directoryBytes;
+  const scaleAt = form.length + directoryBytes;
+  const scaled = Buffer.alloc(scaleAt + scaleBytes);
+  form.copy(scaled, 0, 0, directoryEnd);
+  scaled.writeUInt16LE(sections.size + 1, 32);
+  for (let at = headerBytes; at < directoryEnd; at += directoryBytes) {
+    scaled.writeUInt32LE(form.readUInt32LE(at + 4) + directoryBytes, at + 4);
+  }
+  scaled.writeUInt16LE(7, directoryEnd);
+  scaled.writeUInt32LE(scaleAt, directoryEnd + 4);
+  scaled.writeUInt32LE(scaleBytes, directoryEnd + 8);
+  form.copy(scaled, directoryEnd + directoryBytes, directoryEnd);
+  scaled.writeUInt32LE(factor, scaleAt);
+  scaled.writeUInt16LE(4, scaleAt + 4); // FIRST
+  return scaled;
 }
 
 /** Finds the client socket so a fixture can deliver exactly one data event. */

@@ -8,7 +8,9 @@ import { parseReply } from "../src/protocol";
 import { parseDescribe } from "../src/schema";
 import { encodeSectionedChunk } from "../src/sectioned-chunk";
 import { serializeSectionedForm } from "../src/chunk-sections";
-import { FAKE_HELLO, startFakeServer } from "./fake-server";
+import { describeReply, FAKE_HELLO, startFakeServer } from "./fake-server";
+import { emptyChunk } from "../src/chunk-form";
+import { extendMap, helloWith, sparseU1Form } from "./wire-fixtures";
 
 const bulk = (value: string | Buffer): Buffer => { const bytes = Buffer.isBuffer(value) ? value : Buffer.from(value); return Buffer.concat([Buffer.from(`$${bytes.length}\r\n`), bytes, Buffer.from("\r\n")]); };
 const integer = (value: bigint | number) => Buffer.from(`:${value}\r\n`);
@@ -370,11 +372,21 @@ test("a cold area page gets its layout before a later pipelined block read", { t
   } finally { await client.close(); await server.close(); }
 });
 
-test("pooled area pages copy selector, cursor and projection before waiting for a lease", async () => {
-  const describe = description(), layout = parseDescribe(parsed(describe));
-  const form = encodeSectionedChunk(layout, { present: [true], columns: { n: [9] } });
-  const server = await startFakeServer(({ line }) => line === "HELLO 3" ? hello() : line.startsWith("DESCRIBE") ? describe
-    : array(integer(1), page([array(integer(3), integer(0), bulk(form))], false, null)));
+test("pooled area pages copy selector, cursor, projection and binary WHERE parameters before waiting for a lease", async () => {
+  const describe = Buffer.from(extendMap(describeReply("bytes(8)"), { dims: ":2\r\n" }));
+  const layout = parseDescribe(parsed(describe));
+  const state = emptyChunk(layout.schema);
+  state.present[0] = true;
+  state.columns.id[0] = 9;
+  const original = Buffer.from([0, 255]);
+  state.columns.h[0] = original;
+  const form = encodeSectionedChunk(layout, state, [0]);
+  const server = await startFakeServer(({ line, frames }) => {
+    if (line === "HELLO 3") return hello();
+    if (line === "DESCRIBE t") return describe;
+    assert.deepEqual(frames, [original]);
+    return array(integer(1), page([array(integer(3), integer(0), bulk(form))], false, null));
+  });
   const pool = await connectPool({ port: server.port, table: "t", maxConnections: 1 });
   let acquired!: () => void, release!: () => void;
   const held = new Promise<void>((resolve) => { acquired = resolve; });
@@ -382,11 +394,66 @@ test("pooled area pages copy selector, cursor and projection before waiting for 
   const lease = pool.withClient(async () => { acquired(); await gate; });
   try {
     await held;
-    const area = { cx0: 0, cy0: 0, cx1: 3, cy1: 0 }, after = { cx: 1, cy: 0 }, columns = ["n"];
-    const pending = pool.getAreaPage(area, { limit: 2, after, columns });
-    area.cx1 = 99; after.cx = 99; columns[0] = "missing";
+    const area = { cx0: 0, cy0: 0, cx1: 3, cy1: 0 }, after = { cx: 1, cy: 0 }, columns = ["id"];
+    const input = Buffer.from(original);
+    const where = { text: "h = $1", args: [{ column: "h", value: input }] };
+    const pending = pool.getAreaPage(area, { limit: 2, after, columns, where });
+    area.cx1 = 99; after.cx = 99; columns[0] = "missing"; input.fill(42);
     release(); await lease;
     assert.equal((await pending).chunks[0].cx, 3n);
-    assert.equal(server.requests.at(-1)!.line, "GET AREA 0 0 TO 3 0 FROM t COLUMNS n LIMIT 2 AFTER 1 0 WITH SCHEMA");
+    assert.equal(server.requests.at(-1)!.line, "GET AREA 0 0 TO 3 0 FROM t COLUMNS id LIMIT 2 AFTER 1 0 WITH SCHEMA WHERE h = $1");
   } finally { release(); await lease; await pool.close(); await server.close(); }
+});
+
+test("GET AREA WHERE sends typed frames for an unpaged read and a schema page", async () => {
+  const desc = description();
+  const layout = parseDescribe(parsed(desc));
+  const form = encodeSectionedChunk(layout, { present: [true], columns: { n: [7] } }, [0], { version: 9n });
+  const row = array(integer(0), integer(0), bulk(form));
+  const server = await startFakeServer(({ line, frames }) => {
+    if (line === "HELLO 3") return hello();
+    if (line === "DESCRIBE t") return desc;
+    assert.deepEqual(frames, [Buffer.from([7, 0, 0, 0, 0, 0, 0, 0])]);
+    if (line === "GET AREA AROUND 0 0 RADIUS 0 FROM t COLUMNS n WHERE n = $1") return array(row);
+    assert.equal(line, "GET AREA AROUND 0 0 RADIUS 0 FROM t COLUMNS n LIMIT 1 WITH SCHEMA WHERE n = $1");
+    return array(integer(1), page([row], false, null));
+  });
+  const client = new ChunkClient({ port: server.port, table: "t" });
+  try {
+    const area = { cx: 0, cy: 0, radius: 0 };
+    const where = { text: "n = $1", args: [{ column: "n", value: 7 }] };
+    assert.equal((await client.getArea(area, { where }))[0].chunk.columns.n[0], 7);
+    const result = await client.getAreaPage(area, { where, limit: 1 });
+    assert.deepEqual([result.schemaVersion, result.more, result.after, result.chunks[0].chunk.version], [1n, false, null, 9n]);
+  } finally { await client.close(); await server.close(); }
+});
+
+test("scaled area and block-range budgets charge the samples, including unpaged reads", async () => {
+  const source = extendMap(describeReply("u1"), { dims: ":2\r\n" })
+    .replace("$5\r\nchunk\r\n*2\r\n:4\r\n:4\r\n", "$5\r\nchunk\r\n*2\r\n:1024\r\n:1024\r\n");
+  const form = sparseU1Form(512 * 512, 7n, 2);
+  const rows = Array.from({ length: 8 }, (_, cx) => array(integer(cx), integer(0), bulk(form)));
+  const server = await startFakeServer(({ line }) => {
+    if (line === "HELLO 3") return helloWith("area_paging", "area_scale");
+    if (line === "DESCRIBE t") return source;
+    assert.match(line, / COLUMNS h(?: LIMIT 8)?(?: WITH SCHEMA)? SCALE 2 USING FIRST$/);
+    const reply = line.includes(" LIMIT ") ? page(rows, false, null) : array(...rows);
+    return line.includes(" WITH SCHEMA") ? array(integer(1), reply) : reply;
+  });
+  const client = new ChunkClient({ port: server.port, table: "t" });
+  const area = { cx0: 0, cy0: 0, cx1: 7, cy1: 0 };
+  const range = [[0, 0], [7 * 1024, 0]] as const;
+  const options = { columns: ["h"], scale: 2, reduction: "FIRST" } as const;
+  const check = (entries: { chunk: { width: number; columns: Record<string, readonly unknown[]> } }[]) => {
+    assert.equal(entries.length, 8);
+    assert.equal(entries[0].chunk.width, 512);
+    assert.equal(entries[0].chunk.columns.h.length, 512 * 512);
+    assert.equal(entries[0].chunk.columns.h[0], 1);
+  };
+  try {
+    check(await client.getArea(area, options));
+    check((await client.getAreaPage(area, { ...options, limit: 8 })).chunks);
+    check((await client.getBlocksInRangeUnpaged(range, undefined, options)).entries);
+    check((await client.getBlocksInRange(range, undefined, { ...options, limit: 8 })).chunks);
+  } finally { await client.close(); await server.close(); }
 });
