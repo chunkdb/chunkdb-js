@@ -28,6 +28,7 @@ test("APPLY CATALOG seeds a version-two follower from the primary's schema histo
     });
     await source.alterTable("catalog_seed", { kind: "addColumn", column: { name: "label", type: "text(8)", nullable: true } });
     for (const feature of ["catalog_revision", "catalog_apply", "feed_slots"]) await receiver.enableFeature(feature);
+    await receiver.grant("REPLICATION", "*", receiverServer.user);
     assert.equal(await receiver.showAppliedCatalog(), null);
 
     watch = await source.watchCatalog();

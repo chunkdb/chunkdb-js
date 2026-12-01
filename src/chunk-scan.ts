@@ -39,20 +39,18 @@ export function decodeChunkScanPage(layout: TableLayout, reply: ChunkReply, opti
   if (options.since !== undefined && options.since < retainedDeletionFloor) bad("scan history precedes the retained deletion floor");
   if (options.limit !== undefined && rows.items.length > options.limit) bad("scan page exceeds the requested limit");
   const frontier = position.type === "null" ? null : uint64Of(position, "completed frontier", command);
+  const formIndex = options.dims + 1;
   if (options.withData) {
     let forms = 0;
     for (const row of rows.items) {
-      if (row.type !== "array" || row.items.length < options.dims + 2) bad("invalid scan entry arity");
-      const form = row.items[options.dims + 1];
-      if (form.type === "bulk") forms += 1;
-      else if (form.type !== "null" || options.since === undefined) bad("invalid scan form or tombstone");
+      if (row.type === "array" && row.items[formIndex]?.type === "bulk") forms += 1;
     }
     checkDecodedChunkCells(layout, options.indexes, forms, command);
   }
   const chunks: ChunkScanEntry3D[] = [];
   let previous = options.after;
   for (const row of rows.items) {
-    if (row.type !== "array" || row.items.length < options.dims + 1 + (options.withData ? 1 : 0)) bad("invalid scan entry arity");
+    if (row.type !== "array" || row.items.length < formIndex + (options.withData ? 1 : 0)) bad("invalid scan entry arity");
     const point = row.items.slice(0, options.dims).map(axis);
     if (previous !== undefined && !less(previous, point)) bad("scan coordinates do not advance in order");
     previous = point;
@@ -60,7 +58,7 @@ export function decodeChunkScanPage(layout: TableLayout, reply: ChunkReply, opti
     if (options.since !== undefined && version <= options.since) bad("scan entry does not advance the requested revision");
     const entry: ChunkScanEntry3D = { cx: point[0], cy: point[1], cz: options.dims === 3 ? point[2] : 0n, version };
     if (options.withData) {
-      const form = row.items[options.dims + 1];
+      const form = row.items[formIndex];
       entry.deleted = form.type === "null";
       if (form.type === "null") {
         if (options.since === undefined) bad("ordinary scan contains a tombstone");
