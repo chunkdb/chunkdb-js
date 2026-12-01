@@ -1,5 +1,9 @@
 # Find blocks by value
 
+For a text or bytes index, `createIndex(table, name, column, { prefix: 16 })` indexes the first 16 bytes. Prefix lengths range from 1 through 256 bytes. During an online build, `describe()` reports `state: "building"` with `chunksDone` and the server's estimate `chunksTotal`.
+
+Use `getBlocksInRange(range, undefined, options)` for an unfiltered block box. Both range methods accept `scale` and `reduction`. Use `getBlocksInRangeUnpaged(range, where?, options?)` to read the entire box in one response under the server's unpaged bounds.
+
 Use a secondary index to find present blocks by a fixed-width column. Creating or dropping an index requires ADMIN on the table. A server administrator with ADMIN on `*` can enable `secondary_indexes` before creating the first index.
 
 Run this after creating `world_js` in the [first write and read](../README.md#first-write-and-read) example.

@@ -56,6 +56,18 @@ MONITOR, BACKUP and REPLICATION are server rights granted on `"*"`. MONITOR can 
 `listUsers()` reports them in `serverRights`.
 `ChunkPermissionError` reports grant alternatives in `rights`, such as `["MONITOR", "ADMIN"]`, and preserves a combined grant requirement as one expression. `rightsOn` is the table, prefix or `"*"` when the server supplies a scope. With older servers these fields are inferred only from simple grant diagnostics.
 
+## Guards and atomic grants
+
+Use `createUser(name, password, { ifNotExists: true })` and `dropUser(name, { ifExists: true })` for conditional administration. Pass an array of rights to apply them atomically.
+
+```ts
+await client.grant(["MONITOR", "REPLICATION"], "*", "replicator");
+```
+
+`setUserLimits` accepts a bigint `maxConnections` through uint64 and a numeric `statementsPerSec` through 65536. Zero disables a limit.
+
+To use an already prepared SCRAM verifier, run `client.execute("CREATE USER bot VERIFIER $1", [Buffer.from(verifier)])` or `client.execute("ALTER USER bot VERIFIER $1", [Buffer.from(verifier)])`. Pass the verifier string as a parameter frame. The server accepts an escaped text literal as well. [Server verifier format](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/users/user-statements.md)
+
 ## Rotate a password
 
 A user can hold two verifiers, so clients move to a new password while the old one still logs in.

@@ -144,3 +144,61 @@ test("batch edits reject block conditions and arguments before an IF ABSENT writ
     assert.deepEqual(unexpected, []);
   } finally { await client.close(); await server.close(); }
 });
+
+test("bound block versions use a u64 frame before publish and tag, and transactions decode RETURNING", async () => {
+  const max = (1n << 64n) - 1n;
+  const applied = (version: string, rows: string) => map({ applied: "#t\r\n", version, rows });
+  const server = await startFakeServer(({ line, frames }) => {
+    switch (line) {
+      case "HELLO 3": return helloWith("returning", "write_tags", "messages");
+      case "DESCRIBE t": return describeReply("u8");
+      case "SET BLOCK 0 0 IN t h = $1 IF VERSION $2 PUBLISH 'world.edit' $3 TAG $4":
+        assert.deepEqual(frames, [unsignedFrame(7), unsignedFrame(max), Buffer.from("saved"), Buffer.from([0])]);
+        return integer(max);
+      case "DELETE BLOCK 0 0 FROM t IF VERSION $1 RETURNING h":
+        assert.deepEqual(frames, [unsignedFrame(max)]);
+        return map({ applied: "#f\r\n", version: integer(5), rows: array() });
+      case "BEGIN": return "+OK\r\n";
+      case "SET BLOCK 0 0 IN t h = $1 RETURNING h":
+        assert.deepEqual(frames, [unsignedFrame(7)]);
+        return applied(NULL, array(array(integer(0), integer(0), integer(7))));
+      case "COMMIT": return integer(6);
+      default: throw new Error(line);
+    }
+  });
+  const client = new ChunkClient({ port: server.port, table: "t" });
+  try {
+    assert.equal(await client.setBlock(0, 0, { h: 7 }, {
+      ifVersionParameter: max, publish: { channel: "world.edit", payload: "saved" }, tag: Uint8Array.of(0),
+    }), max);
+    assert.deepEqual(await client.deleteBlockReturning(0, 0, { ifVersionParameter: max, returning: { columns: ["h"] } }),
+      { applied: false, version: 5n, rows: [] });
+    assert.equal(await client.transaction(async (tx) => {
+      assert.deepEqual(await tx.setBlockReturning(0, 0, { h: 7 }, { returning: { columns: ["h"] } }), {
+        applied: true, version: null, rows: [{ x: 0n, y: 0n, values: { h: 7 } }],
+      });
+    }), 6n);
+  } finally { await client.close(); await server.close(); }
+});
+
+test("HELLO preserves parameter bytes and tolerates future capabilities", async () => {
+  const tag = Buffer.from([0xff, 0, 0x0a]);
+  const name = Buffer.from("world");
+  const server = await startFakeServer(({ line, frames }) => {
+    assert.equal(line, "HELLO 3 WITH block_value_lookup = TRUE, client_name = $1, statement_timeout_ms = $2, default_tag = $3");
+    assert.deepEqual(frames, [name, unsignedFrame(500), tag]);
+    const reply = extendMap(helloWith("write_tags", "future_feature"), {
+      options: map({ statement_timeout_ms: integer(500), client_name: bulk("world"), default_tag: bulk("XXX"), block_value_lookup: "#t\r\n" }),
+      future: array(NULL),
+    });
+    const start = reply.indexOf("XXX");
+    return Buffer.concat([Buffer.from(reply.slice(0, start)), tag, Buffer.from(reply.slice(start + 3))]);
+  });
+  const client = new ChunkClient({ port: server.port, helloOptions: { block_value_lookup: true },
+    helloOptionParameters: { client_name: name, statement_timeout_ms: unsignedFrame(500), default_tag: tag } });
+  try {
+    await client.connect();
+    assert.deepEqual(client.serverInfo()?.features, ["write_tags", "future_feature"]);
+    assert.deepEqual(client.serverInfo()?.options, { client_name: "world", statement_timeout_ms: 500, default_tag: tag, block_value_lookup: true });
+  } finally { await client.close(); await server.close(); }
+});

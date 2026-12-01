@@ -71,3 +71,92 @@ test("catalog table alterations expose added and removed index definitions", asy
     } finally { await watch.close(); }
   } finally { await client.close(); await server.close(); }
 });
+
+test("CREATE INDEX emits a byte prefix and DESCRIBE preserves online progress and fencing", async () => {
+  const building = array(map({ name: bulk("by_h"), column: bulk("h"), prefix: integer(16), state: bulk("building"),
+    chunks_done: integer(5), chunks_total: integer(6), future: array() }));
+  const server = await startFakeServer(({ line }) => {
+    switch (line) {
+      case "HELLO 3": return helloWith("secondary_indexes", "future_feature");
+      case "CREATE INDEX IF NOT EXISTS by_h ON t (h PREFIX 16)": return "+OK\r\n";
+      case "DESCRIBE t": return extendMap(describeReply("text(32)"), { indexes: building, fenced: bulk("recover me"), revision: NULL });
+      default: throw new Error(line);
+    }
+  });
+  const pool = new ChunkPool({ port: server.port, maxConnections: 1 });
+  try {
+    await pool.createIndex("t", "by_h", "h", { ifNotExists: true, prefix: 16 });
+    const schema = await pool.describe("t");
+    assert.equal(schema.fenced, "recover me");
+    assert.equal(schema.revision, null);
+    assert.deepEqual(schema.indexes, [{ name: "by_h", column: "h", prefix: 16n, state: "building", chunksDone: 5n, chunksTotal: 6n }]);
+    await assert.rejects(pool.createIndex("t", "by_h", "h", { prefix: 257 }), /1 through 256/);
+  } finally { await pool.close(); await server.close(); }
+});
+
+test("catalog replay forwards exact marker and progress pushes and invalidates pooled schemas", async () => {
+  const history = "stub\0history";
+  const table = extendMap(describeReply("u8").replace(bulk("version") + integer(1), bulk("version") + integer(2)), {
+    dims: integer(2), epoch: bulk(EPOCH), chunk_columns: array(), block_schema: bulk(history), chunk_schema: bulk("chunk"),
+  });
+  const user = map({ name: bulk("admin"), manages_users: "#t\r\n", requires_channel_binding: "#f\r\n",
+    verifiers: integer(1), grants: map({ "*": bulk("ADMIN") }), server_rights: array(bulk("REPLICATION")) });
+  const filters = map({ area: NULL, areas: NULL, column_ids: NULL, columns: NULL, no_before: "#f\r\n",
+    chunks: "#f\r\n", channels: array(bulk("world.edit")) });
+  const entry = (kind: string, name: string, table: string, data: string) =>
+    map({ kind: bulk(kind), action: bulk("create"), name: bulk(name), table, data });
+  const snapshot = push(bulk("catalog"), bulk(EPOCH), integer(2), integer(11), NULL, array(
+    entry("table", "t", NULL, table),
+    entry("user", "admin", NULL, user),
+    entry("slot", "workers", bulk("t"), map({ filters, owner: NULL })),
+  ), NULL, "#t\r\n", bulk("snapshot"));
+  const progress = push(bulk("progress"), bulk(EPOCH), integer(3));
+  let saved: string | null = null;
+  let describes = 0;
+  const server = await startFakeServer(({ line, frames }) => {
+    switch (line) {
+      case "HELLO 3": return helloWith("watch_catalog", "catalog_apply", "future");
+      case "WATCH CATALOG": return watchPosition(EPOCH, 2) + snapshot + progress;
+      case "UNWATCH": return "+OK\r\n";
+      case "DESCRIBE t": describes += 1; return describeReply("u8");
+      case "GET BLOCK 0 0 FROM t COLUMNS id, h": return array(integer(1), integer(2));
+      case "APPLY CATALOG $1": {
+        const wire = frames[0]?.toString();
+        assert.equal(wire, saved === null ? snapshot : progress);
+        saved = map({ epoch: bulk(EPOCH), revision: integer(wire === snapshot ? 2 : 3), future: array() });
+        return saved;
+      }
+      case "SHOW APPLIED CATALOG": return saved ?? NULL;
+      case "SHOW STATUS":
+        return map({ directory: map({ enabled: array(), compat: integer(0), ro_compat: integer(0), incompat: integer(0) }),
+          tables: array(), activation_pending: "#f\r\n", applied_catalog: saved ?? NULL });
+      default: throw new Error(line);
+    }
+  });
+  const pool = new ChunkPool({ port: server.port, table: "t", maxConnections: 1 });
+  try {
+    assert.equal(await pool.showAppliedCatalog(), null);
+    assert.equal((await pool.showStatus()).appliedCatalog, null);
+    assert.deepEqual(await pool.getBlock(0, 0), { id: 1, h: 2 });
+    const watch = await pool.watchCatalog();
+    try {
+      const catalog = await watch.next();
+      if (catalog.done || catalog.value.kind !== "catalog") throw new Error("expected catalog");
+      const event = catalog.value;
+      assert.equal(event.marker, "snapshot");
+      assert.equal(event.whole, true);
+      assert.equal(event.events[0].tableSchema?.version, 2);
+      assert.deepEqual(event.events[0].blockSchema, Buffer.from(history));
+      assert.deepEqual(event.events[1].user?.serverRights, ["REPLICATION"]);
+      assert.deepEqual(event.events[2].slot?.filters.channels, ["world.edit"]);
+      assert.deepEqual(await pool.applyCatalog(event.wire!), { epoch: EPOCH, revision: 2n });
+      assert.deepEqual(await pool.getBlock(0, 0), { id: 1, h: 2 });
+      assert.equal(describes, 2);
+      const next = await watch.next();
+      if (next.done || next.value.kind !== "progress") throw new Error("expected progress");
+      assert.deepEqual(await pool.applyCatalog(next.value.wire!), { epoch: EPOCH, revision: 3n });
+      assert.deepEqual((await pool.showStatus()).appliedCatalog, { epoch: EPOCH, revision: 3n });
+      assert.deepEqual(await pool.showAppliedCatalog(), { epoch: EPOCH, revision: 3n });
+    } finally { await watch.close(); }
+  } finally { await pool.close(); await server.close(); }
+});

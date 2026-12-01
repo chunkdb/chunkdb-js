@@ -11,6 +11,12 @@ export function slotName(name: string): string {
   return `'${name}'`;
 }
 
+export function slotEpoch(epoch: string | undefined, command: string): string {
+  if (epoch === undefined) return "";
+  if (typeof epoch !== "string" || !/^[0-9a-f]{32}$/i.test(epoch)) throw requestError("IF EPOCH needs 32 hex digits", command);
+  return ` IF EPOCH '${epoch}'`;
+}
+
 export function slotOwner(owner: string | undefined): string {
   return owner === undefined ? "" : ` OWNER ${checkName(owner, "a user name")}`;
 }
@@ -61,6 +67,57 @@ export function parseSlotAssignment(reply: ChunkReply): ChunkSlotAssignment {
   return Object.freeze({ generation, partitions: Object.freeze(partitions) });
 }
 
+export function parseSlotFilters(reply: ChunkReply, command: string): NonNullable<ChunkSlot["filters"]> {
+  const malformed = (what: string): never => { throw new ChunkProtocolError(`malformed ${command} reply: ${what}`, { phase: "protocol", command }); };
+  const filters = mapOf(reply, command);
+  const required = (key: string): ChunkReply => filters.get(key) ?? malformed(`missing filter ${key}`);
+  const list = <T>(key: string, read: (item: ChunkReply) => T): T[] | null => {
+    const value = required(key);
+    if (value.type === "null") return null;
+    if (value.type !== "array") return malformed(`filter ${key} is not an array`);
+    return value.items.map(read);
+  };
+  const readArea = (item: ChunkReply): bigint[] => {
+    if (item.type !== "array" || (item.items.length !== 4 && item.items.length !== 6)) return malformed("area needs lower and upper axes");
+    const bounds = item.items.map((axis) => int64Of(axis, "area coordinate", command));
+    const dims = bounds.length / 2;
+    if (bounds.some((value, i) => i < dims && value > bounds[i + dims])) return malformed("area bounds reversed");
+    return bounds;
+  };
+  const legacyArea = required("area");
+  const area = legacyArea.type === "null" ? null : readArea(legacyArea);
+  const columns = list("columns", (item) => item.type === "null" ? null : textOf(item, "column name", command));
+  const columnIds = list("column_ids", (item) => uint64Of(item, "column id", command));
+  if ((columns === null) !== (columnIds === null) || columns?.length !== columnIds?.length) return malformed("column names and ids do not align");
+  const bool = (key: string) => { const value = required(key); if (value.type !== "boolean") return malformed(`${key} is not boolean`); return value.value; };
+  const result: NonNullable<ChunkSlot["filters"]> = { area, columns, columnIds, noBefore: bool("no_before"), chunks: bool("chunks") };
+  if (filters.has("channels")) result.channels = list("channels", (item) => textOf(item, "channel name", command));
+  if (filters.has("areas")) {
+    const wire = required("areas");
+    if (wire.type !== "null" && (wire.type !== "array" || wire.items.length === 0 || wire.items.length > 64)) {
+      return malformed("invalid area list");
+    }
+    const areas = wire.type === "array" ? wire.items.map(readArea) : null;
+    if (areas !== null && areas.some((bounds) => bounds.length !== areas[0].length)) {
+      return malformed("invalid area list");
+    }
+    const only = areas?.length === 1 ? areas[0] : null;
+    if (area === null ? only !== null : only === null || area.length !== only.length || area.some((axis, i) => axis !== only[i])) {
+      return malformed("area and areas disagree");
+    }
+    result.areas = areas;
+  }
+  return result;
+}
+
+export function parseSlotOwner(reply: ChunkReply, command: string): string | null {
+  const owner = reply.type === "null" ? null : textOf(reply, "owner", command);
+  if (owner !== null && !/^[a-z_][a-z0-9_]*$/.test(owner)) {
+    throw new ChunkProtocolError(`malformed ${command} reply: invalid owner`, { phase: "protocol", command });
+  }
+  return owner;
+}
+
 export function parseSlots(reply: ChunkReply): ChunkSlot[] {
   const command = "SHOW SLOTS";
   const malformed = (message: string): never => {
@@ -89,51 +146,9 @@ export function parseSlots(reply: ChunkReply): ChunkSlot[] {
       slot.lostReason = value.type === "null" ? null : textOf(value, "lost_reason", command);
     }
     if (fields.has("filters")) {
-      const filters = mapOf(field("filters"), command);
-      const required = (key: string): ChunkReply => filters.get(key) ?? malformed(`missing filter ${key}`);
-      const list = <T>(key: string, read: (item: ChunkReply) => T): T[] | null => {
-        const value = required(key);
-        if (value.type === "null") return null;
-        if (value.type !== "array") return malformed(`filter ${key} is not an array`);
-        return value.items.map(read);
-      };
-      const readArea = (item: ChunkReply): bigint[] => {
-        if (item.type !== "array" || (item.items.length !== 4 && item.items.length !== 6)) return malformed("area needs lower and upper axes");
-        const bounds = item.items.map((axis) => int64Of(axis, "area coordinate", command));
-        const dims = bounds.length / 2;
-        if (bounds.some((value, i) => i < dims && value > bounds[i + dims])) return malformed("area bounds reversed");
-        return bounds;
-      };
-      const legacyArea = required("area");
-      const area = legacyArea.type === "null" ? null : readArea(legacyArea);
-      const columns = list("columns", (item) => item.type === "null" ? null : textOf(item, "column name", command));
-      const columnIds = list("column_ids", (item) => uint64Of(item, "column id", command));
-      if ((columns === null) !== (columnIds === null) || columns?.length !== columnIds?.length) return malformed("column names and ids do not align");
-      const bool = (key: string) => { const value = required(key); if (value.type !== "boolean") return malformed(`${key} is not boolean`); return value.value; };
-      slot.filters = { area, columns, columnIds, noBefore: bool("no_before"), chunks: bool("chunks") };
-      if (filters.has("channels")) slot.filters.channels = list("channels", (item) => textOf(item, "channel name", command));
-      if (filters.has("areas")) {
-        const wire = required("areas");
-        if (wire.type !== "null" && (wire.type !== "array" || wire.items.length === 0 || wire.items.length > 64)) {
-          return malformed("invalid area list");
-        }
-        const areas = wire.type === "array" ? wire.items.map(readArea) : null;
-        if (areas !== null && areas.some((bounds) => bounds.length !== areas[0].length)) {
-          return malformed("invalid area list");
-        }
-        const only = areas?.length === 1 ? areas[0] : null;
-        if (area === null ? only !== null : only === null || area.length !== only.length || area.some((axis, i) => axis !== only[i])) {
-          return malformed("area and areas disagree");
-        }
-        slot.filters.areas = areas;
-      }
+      slot.filters = parseSlotFilters(field("filters"), command);
     }
-    if (fields.has("owner")) {
-      const value = field("owner");
-      const owner = value.type === "null" ? null : textOf(value, "owner", command);
-      if (owner !== null && !/^[a-z_][a-z0-9_]*$/.test(owner)) return malformed("invalid owner");
-      slot.owner = owner;
-    }
+    if (fields.has("owner")) slot.owner = parseSlotOwner(field("owner"), command);
     if (fields.has("revision")) {
       const attached = field("attached");
       if (attached.type !== "boolean") return malformed("attached is not a boolean");

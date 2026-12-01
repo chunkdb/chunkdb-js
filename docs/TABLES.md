@@ -71,6 +71,12 @@ To create a follower, pass the primary's epoch as `follower` in the table defini
 Dropping a table removes its specific grants. SWAP TABLES, RENAME TO, RESTORE TABLE and PROMOTE TABLE can invalidate previously read chunk versions even when the statement fails. Read the chunk again before retrying a conditional write.
 `tableStats(name)` returns the epoch, completed revision, dimensions, retained tombstones, retained-deletion floor and counts of chunks, loaded chunks, files, slots and watches. `cacheBytes`, `historyBytes` and `feedBytes` track memory. `openTransactions` counts transactions using the table. The disk listing reports `diskBytes`, `imageBytes`, `walBytes`, `archiveBytes` and `indexBytes`. `presentBlocks` counts occupied positions, including positions with zero or NULL values. `walArchiveBytes` counts sealed WALs at the continuous archive destination or in local command staging. It is null when disabled or unavailable, as indicated by `walArchiveState`. File listing cost grows with the number of files. Counts and bytes are bigint. See the [server table stats reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/chunks/table-stats.md).
 
+## Guards and checks
+
+Use `ifNotExists: true` on a table definition or on an `addColumn` or `addChunkColumn` change. Use `ifExists: true` with `dropTable` or with a drop-column or drop-check change. Leaving out `chunk` in a table definition uses the server's default geometry.
+
+Set `checks: [{ name: "positive", condition: "height >= 0" }]` on a table definition, or set `checks` on a block column for inline CHECK clauses. Leave out a check's `name` to let the server name it. Set `options.expireColumn` to null or the empty string to clear an expiry column. When a table is fenced, `describe()` reports its `fenced` reason.
+
 ## Promote a follower
 
 Fence the former primary against writes and stop incoming replication before promoting a follower. Open a connection directly to the follower using one address and run `promoteTable(table)` with table ADMIN. The server needs the `table_lineage` feature, exclusive writer access and space for a private copy of the table.

@@ -67,6 +67,10 @@ If reattachment finds a different table epoch, `next()` rejects with `ChunkProto
 
 ## Filters and deadlines
 
+Set `channels: ["world.edit"]` to select commits publishing on that channel. On a slot watch, an omitted channel list inherits the persisted list, and an explicit list must match the slot's channels. The options also work with `watchSlotMember`.
+
+Supply `ifEpoch` to `createSlot` or `dropSlot` to bind the operation to a specific table identity. A different epoch refuses the operation, including with `ifNotExists` or `ifExists`. Pass `ifExists: true` to `dropSlot` to tolerate an absent slot in the correct epoch.
+
 Pass `area`, `columns`, `noBefore` and `chunks` when creating a slot to persist its filters. Choose one of `area`, `area3D`, `areas` or `areas3D` for inclusive chunk bounds.
 A slot watch inherits omitted filters; explicit filters must match the persisted canonical identity.
 `ifNotExists` checks that identity instead of silently replacing filters.

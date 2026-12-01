@@ -79,7 +79,7 @@ export class ChunkResumableWatch implements AsyncIterableIterator<ChunkWatchEven
     const policy = reconnectPolicy(options);
     const after = options.after === undefined ? undefined : { ...options.after };
     const captured = mode !== "table" ? { after } : { ...options, ...copyWatchAreas(options), columns: options.columns?.slice(),
-      partitions: options.partitions?.slice(), after };
+      partitions: options.partitions?.slice(), channels: options.channels?.slice(), after };
     const initial = await ChunkWatch.open(createClient, table, captured, undefined, mode, describeOnStream);
     return new ChunkResumableWatch(createClient, table, captured, policy, mode, describeOnStream, initial);
   }

@@ -119,6 +119,10 @@ Use `pool.withClient(fn, { schemaChanges: true })` when a callback needs to chan
 Both `client.execute()` and `pool.execute()` refuse `BACKUP STREAM`. Use `backup(destination)` for server-side backup.
 Closing a client or pool is final; create a new instance afterward.
 
+## HELLO parameters
+
+Use `helloOptions` for literal greeting options. Use `helloOptionParameters` to send frames, for example `{ client_name: Buffer.from("workers"), default_tag: tagBytes }`. A framed `statement_timeout_ms` is an eight-byte little-endian integer, and a framed `block_value_lookup` is one Boolean byte. Option names are case-insensitive and must be unique across both objects. `serverInfo()` reports applied values and why the server skipped requested options.
+
 ## Timeouts and TLS
 
 `connectTimeoutMs` bounds connection establishment and the login (HELLO and AUTH); `commandTimeoutMs` bounds each later reply.

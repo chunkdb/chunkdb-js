@@ -109,6 +109,14 @@ An explicit `after` applies to the first attachment. Supply it only when you can
 
 Table catalog events expose `indexes` when the table has secondary indexes. `CREATE INDEX` and `DROP INDEX` arrive as table alterations. See [secondary indexes](INDEXES.md).
 
+## Apply the catalog
+
+Use `applyCatalog(wire)` with the exact `wire` bytes from each `catalog` or catalog `progress` event. The receiver needs REPLICATION on `*` and an exclusive writer with `catalog_revision` and `catalog_apply`. Start with a `marker: "snapshot"` event, then forward `delta` and progress frames in order. After a resync, wait for another complete snapshot. If the marker is `"incomplete"`, reopen the watch for a complete snapshot.
+
+`applyCatalog` resolves the saved `{ epoch, revision }`. If it fails, stop forwarding and read `showAppliedCatalog()` before resuming. That position also appears as `showStatus().appliedCatalog`. A position can be null before the first apply or on a read-only or shared server. Catalog records also expose `tableSchema`, `user` or `slot` when the corresponding descriptor is present. Table records can carry the original `blockSchema` and `chunkSchema` history bytes.
+
+`APPLY GROUP $1 [$2 ...]` is reserved for commit group replication. The current server refuses it. To inspect that refusal with REPLICATION, send `client.execute("APPLY GROUP $1", [wire])` on an ordinary connection. Pass contiguous parameter numbers with the corresponding frames and keep the frames below the server's discarded-input limit. [Server APPLY reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/feed/apply.md)
+
 ## Watch replication
 
 `client.watchReplication(table, { after: savedPosition })` and `pool.watchReplication(...)` open a dedicated single-table replication stream. The server needs to advertise `replication_watch`, and the login needs REPLICATION on `*`. Omit `after` to start at the server's current position.

@@ -237,9 +237,15 @@ test("WATCH CATALOG carries complete snapshots and resumes with a supplied posit
     const first = (await watch.next()).value;
     assert.equal(first.kind, "catalog");
     assert.equal(first.whole, true);
-    assert.deepEqual(first.events, [{ kind: "table", action: "create", name: "t", table: null, data: table }]);
+    assert.deepEqual(first.events, [{
+      kind: "table", action: "create", name: "t", table: null, data: table, tableSchema: parseDescribe(table).schema,
+    }]);
+    assert.deepEqual(first.wire, Buffer.from(encode(snapshot), "latin1"));
     assert.equal((await watch.next()).value.whole, false);
-    assert.deepEqual((await watch.next()).value, { kind: "progress", position: { epoch: EPOCH, revision: 10n } });
+    const progress = push(bulk("progress"), bulk(EPOCH), integer(10n));
+    assert.deepEqual((await watch.next()).value, {
+      kind: "progress", position: { epoch: EPOCH, revision: 10n }, wire: Buffer.from(encode(progress), "latin1"),
+    });
     await assert.rejects(watch.replaceAreas({ area: { cx0: 0, cy0: 0, cx1: 1, cy1: 1 } }), ChunkProtocolError);
     assert.equal(server.connections, 1);
   } finally { await watch.close(); await pool.close(); await server.close(); }

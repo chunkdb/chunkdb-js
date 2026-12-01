@@ -390,3 +390,26 @@ test("pooled area pages copy selector, cursor and projection before waiting for 
     assert.equal(server.requests.at(-1)!.line, "GET AREA 0 0 TO 3 0 FROM t COLUMNS n LIMIT 2 AFTER 1 0 WITH SCHEMA");
   } finally { release(); await lease; await pool.close(); await server.close(); }
 });
+
+test("GET AREA WHERE sends typed frames for an unpaged read and a schema page", async () => {
+  const desc = description();
+  const layout = parseDescribe(parsed(desc));
+  const form = encodeSectionedChunk(layout, { present: [true], columns: { n: [7] } }, [0], { version: 9n });
+  const row = array(integer(0), integer(0), bulk(form));
+  const server = await startFakeServer(({ line, frames }) => {
+    if (line === "HELLO 3") return hello();
+    if (line === "DESCRIBE t") return desc;
+    assert.deepEqual(frames, [Buffer.from([7, 0, 0, 0, 0, 0, 0, 0])]);
+    if (line === "GET AREA AROUND 0 0 RADIUS 0 FROM t COLUMNS n WHERE n = $1") return array(row);
+    assert.equal(line, "GET AREA AROUND 0 0 RADIUS 0 FROM t COLUMNS n LIMIT 1 WITH SCHEMA WHERE n = $1");
+    return array(integer(1), page([row], false, null));
+  });
+  const client = new ChunkClient({ port: server.port, table: "t" });
+  try {
+    const area = { cx: 0, cy: 0, radius: 0 };
+    const where = { text: "n = $1", args: [{ column: "n", value: 7 }] };
+    assert.equal((await client.getArea(area, { where }))[0].chunk.columns.n[0], 7);
+    const result = await client.getAreaPage(area, { where, limit: 1 });
+    assert.deepEqual([result.schemaVersion, result.more, result.after, result.chunks[0].chunk.version], [1n, false, null, 9n]);
+  } finally { await client.close(); await server.close(); }
+});

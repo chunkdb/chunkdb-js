@@ -113,6 +113,8 @@ Chunk write requests use the hard format limit and leave growth-aware quota admi
 
 ## Conditions and computed values
 
+Pass `ifVersionParameter: version` on a block write to bind the uint64 version as a frame. `ifVersion` sends the same guard as an integer literal. Either form can be combined with RETURNING, PUBLISH or TAG. A transaction handles version conflicts at COMMIT and accepts expression conditions on block writes.
+
 Import `expr` and `ChunkConditionFailedError` alongside `connectUri`:
 
 ```ts docs-check
@@ -143,7 +145,7 @@ light is already at the maximum
 - A false or NULL condition writes nothing and rejects with `ChunkConditionFailedError`, whose `current` is the chunk version.
 - A computed value outside its column rejects with `ChunkOutOfRangeError`; `condition` excludes `ifVersion`.
 - `deleteBlock`, the 3D block writes and transaction block writes take `condition` and `args` too.
-- `setBlockReturning` and `deleteBlockReturning` add RETURNING and resolve `{ applied, version, rows }`; a refused condition or version resolves with `applied: false` instead of rejecting. `returning: { old: true }` returns the block before the write, which a delete requires; `columns` picks the returned columns.
+- `setBlockReturning` and `deleteBlockReturning` add RETURNING and resolve `{ applied, version, rows }`; a refused condition or version resolves with `applied: false` instead of rejecting. `returning: { old: true }` returns the block before the write. A delete uses the old row by default. `columns` picks the returned columns.
 
 ## Three dimensions
 
@@ -155,6 +157,10 @@ Explicit z=0 remains a three-axis request.
 The radius selects a three-dimensional ball.
 
 ## Areas and scans
+
+Area methods accept `where: { text, args? }` with block and chunk column references. The returned forms keep only matching blocks and still include chunk metadata. Pass `scale` and `reduction` to sample the filtered values. The paged methods advance their chunk cursor even across cells with no matches.
+
+Pass `blocks: [[x0, y0], [x1, y1]]` to `scanChunksWithOptions` to clip the scan to an inclusive block box. Use three-axis endpoints with `scanChunks3D`. Choose either `blocks` or `area`. With `blocks` or `where`, follow the returned `after` while `more` is true, even on an empty page. Add `withData: true` to combine either filter with `since`.
 
 Area boxes use inclusive chunk coordinates and return populated chunks only.
 `serverInfo()` reports the server's area and response limits.
@@ -231,6 +237,21 @@ Checked chunk forms preserve unknown column payloads as raw bytes during typed r
 `getChunkRaw` and `getAreaRaw` retain that undecoded form without knowing the unknown column's width.
 
 Mutations require known column types and reject unknown descriptors before sending SET.
+
+## Read several blocks
+
+Pass up to 1024 two- or three-axis points of the same dimensionality to `getBlocksAt`. Each entry has a `row`, which is null for a missing block. Input order and duplicates are preserved. Set `withVersion: true` for each entry's nullable chunk version and `withSchema: true` for the schema version of the whole list.
+
+```ts
+const { entries, schemaVersion } = await client.getBlocksAt([[0, 0], [1, 0], [0, 0]], {
+  table: "world_js",
+  columns: ["id"],
+  withVersion: true,
+  withSchema: true,
+});
+```
+
+Use `getBlockAt(point, options)` to request the same metadata independently for one point. Point coordinates accept safe numbers or int64 bigint. Both methods are available inside transactions. Point lists outside a transaction read each point independently. [Server point-list reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/blocks/point-list-reads.md)
 
 ## Edit several blocks in one chunk
 

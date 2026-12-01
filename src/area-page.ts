@@ -52,7 +52,8 @@ function axis(value: unknown): bigint {
 
 /** Copy before entering a client or pool queue; cursors never alias caller state. */
 export function copyAreaPageArguments<A extends Area, O extends Options>(area: A, options: O): { area: A; options: O } {
-  return { area: { ...area }, options: { ...options, ...(options.after === undefined ? {} : { after: { ...options.after } }), ...(options.columns === undefined ? {} : { columns: [...options.columns] }) } };
+  return { area: { ...area }, options: { ...options, ...(options.after === undefined ? {} : { after: { ...options.after } }), ...(options.columns === undefined ? {} : { columns: [...options.columns] }),
+    ...(options.where === undefined ? {} : { where: { text: options.where.text, args: options.where.args?.map((arg) => ({ ...arg })) } }) } };
 }
 
 export function captureAreaPage(area: Area, options: Options, dims: 2 | 3): AreaPageRequest {

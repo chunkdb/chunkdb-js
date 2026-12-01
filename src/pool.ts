@@ -28,6 +28,9 @@ import type {
   ChunkRestoreResult,
   ChunkBlockLookupOptions,
   ChunkBlockLookupPage,
+  ChunkBlockPointsOptions,
+  ChunkBlockPointsResult,
+  ChunkBlockReadResult,
   ChunkBatchWriteOptions,
   ChunkBlockEdit,
   ChunkBlockPoint,
@@ -43,10 +46,12 @@ import type {
   ChunkConnectionInfo,
   ChunkAxis,
   ChunkArea3D,
+  ChunkAreaReadOptions,
   ChunkArea2D,
   ChunkAreaPageOptions,
   ChunkAreaPageOptions3D,
   ChunkAreaPage,
+  ChunkAreaPageEntry,
   ChunkAreaRawPage,
   ChunkAreaPage3D,
   ChunkAreaRawPage3D,
@@ -74,6 +79,8 @@ import type {
   ChunkScanPage,
   ChunkSlot,
   ChunkSlotOptions,
+  ChunkDropSlotOptions,
+  ChunkPosition,
   ChunkState,
   ChunkStateInput,
   ChunkTableChange,
@@ -154,6 +161,7 @@ function toClientOptions(options: ChunkPoolOptions): ChunkClientOptions {
     pipelineBytes: options.pipelineBytes,
     table: options.table,
     helloOptions: options.helloOptions,
+    helloOptionParameters: options.helloOptionParameters,
   };
 }
 
@@ -337,11 +345,11 @@ export class ChunkPool {
     return this.withClient((client) => client.getBlockWithMetadata(x, y, options));
   }
 
-  getAreaWithSchema(area: ChunkArea, options: ChunkReadOptions = {}): Promise<ChunkAreaMetadata<ChunkAreaEntry>> {
+  getAreaWithSchema(area: ChunkArea, options: ChunkAreaReadOptions = {}): Promise<ChunkAreaMetadata<ChunkAreaEntry>> {
     return this.withClient((client) => client.getAreaWithSchema(area, options));
   }
 
-  getAreaRawWithSchema(area: ChunkArea, options: ChunkReadOptions = {}): Promise<ChunkAreaMetadata<ChunkAreaRawEntry>> {
+  getAreaRawWithSchema(area: ChunkArea, options: ChunkAreaReadOptions = {}): Promise<ChunkAreaMetadata<ChunkAreaRawEntry>> {
     return this.withClient((client) => client.getAreaRawWithSchema(area, options));
   }
 
@@ -349,15 +357,15 @@ export class ChunkPool {
     return this.withClient((client) => client.createSlot(table, name, options));
   }
 
-  dropSlot(table: string, name: string): Promise<void> {
-    return this.withClient((client) => client.dropSlot(table, name));
+  dropSlot(table: string, name: string, options: ChunkDropSlotOptions = {}): Promise<void> {
+    return this.withClient((client) => client.dropSlot(table, name, options));
   }
 
   listSlots(table?: string, prefix?: string): Promise<ChunkSlot[]> {
     return this.withClient((client) => client.listSlots(table, prefix));
   }
 
-  createTable(name: string, definition: ChunkTableDefinition): Promise<void> {
+  createTable(name: string, definition: ChunkTableDefinition | Omit<ChunkTableDefinition, "chunk">): Promise<void> {
     return this.tableStatement([name], (client) => client.createTable(name, definition));
   }
 
@@ -366,8 +374,8 @@ export class ChunkPool {
     return this.tableStatement(captured.kind === "renameTable" ? [name, captured.to] : [name], (client) => client.alterTable(name, captured));
   }
 
-  dropTable(name: string): Promise<void> {
-    return this.tableStatement([name], (client) => client.dropTable(name));
+  dropTable(name: string, options: { ifExists?: boolean } = {}): Promise<void> {
+    return this.tableStatement([name], (client) => client.dropTable(name, options));
   }
 
   recoverTable(name: string): Promise<void> {
@@ -378,7 +386,7 @@ export class ChunkPool {
     return this.tableStatement([first, second], (client) => client.swapTables(first, second));
   }
 
-  createIndex(table: string, name: string, column: string, options: { ifNotExists?: boolean } = {}): Promise<void> {
+  createIndex(table: string, name: string, column: string, options: { ifNotExists?: boolean; prefix?: number } = {}): Promise<void> {
     return this.tableStatement([table], (client) => client.createIndex(table, name, column, options));
   }
 
@@ -450,6 +458,14 @@ export class ChunkPool {
     return this.withClient(async (client) => await client.deleteBlockReturning(x, y, options));
   }
 
+  setBlock3DReturning(x: ChunkAxis, y: ChunkAxis, z: ChunkAxis, values: Readonly<Record<string, ChunkValue | ChunkExpr>>, options: ChunkReturningOptions = {}): Promise<ChunkWriteResult> {
+    return this.withClient((client) => client.setBlock3DReturning(x, y, z, values, options));
+  }
+
+  deleteBlock3DReturning(x: ChunkAxis, y: ChunkAxis, z: ChunkAxis, options: ChunkReturningOptions = {}): Promise<ChunkWriteResult> {
+    return this.withClient((client) => client.deleteBlock3DReturning(x, y, z, options));
+  }
+
   setBlock3D(x: ChunkAxis, y: ChunkAxis, z: ChunkAxis, values: Readonly<Record<string, ChunkValue | ChunkExpr>>, options: ChunkWriteOptions = {}): Promise<bigint> {
     return this.withClient(async (client) => client.setBlock3D(x, y, z, values, options));
   }
@@ -490,7 +506,7 @@ export class ChunkPool {
     return this.withClient(async (client) => client.setChunkMetadata3D(x, y, z, values, options));
   }
 
-  getArea3D(area: ChunkArea3D, options: ChunkReadOptions = {}): Promise<ChunkAreaEntry3D[]> {
+  getArea3D(area: ChunkArea3D, options: ChunkAreaReadOptions = {}): Promise<ChunkAreaEntry3D[]> {
     return this.withClient(async (client) => client.getArea3D(area, options));
   }
 
@@ -514,15 +530,15 @@ export class ChunkPool {
     return this.withClient((client) => client.getAreaRawPage3D(input.area, input.options));
   }
 
-  getAreaRaw3D(area: ChunkArea3D, options: ChunkReadOptions = {}): Promise<ChunkAreaRawEntry3D[]> {
+  getAreaRaw3D(area: ChunkArea3D, options: ChunkAreaReadOptions = {}): Promise<ChunkAreaRawEntry3D[]> {
     return this.withClient(async (client) => client.getAreaRaw3D(area, options));
   }
 
-  getArea3DWithSchema(area: ChunkArea3D, options: ChunkReadOptions = {}): Promise<ChunkAreaMetadata<ChunkAreaEntry3D>> {
+  getArea3DWithSchema(area: ChunkArea3D, options: ChunkAreaReadOptions = {}): Promise<ChunkAreaMetadata<ChunkAreaEntry3D>> {
     return this.withClient(async (client) => client.getArea3DWithSchema(area, options));
   }
 
-  getAreaRaw3DWithSchema(area: ChunkArea3D, options: ChunkReadOptions = {}): Promise<ChunkAreaMetadata<ChunkAreaRawEntry3D>> {
+  getAreaRaw3DWithSchema(area: ChunkArea3D, options: ChunkAreaReadOptions = {}): Promise<ChunkAreaMetadata<ChunkAreaRawEntry3D>> {
     return this.withClient(async (client) => client.getAreaRaw3DWithSchema(area, options));
   }
 
@@ -530,11 +546,11 @@ export class ChunkPool {
     return this.withClient(async (client) => await client.setChunkRaw(cx, cy, form, options));
   }
 
-  getArea(area: ChunkArea, options: ChunkReadOptions = {}): Promise<ChunkAreaEntry[]> {
+  getArea(area: ChunkArea, options: ChunkAreaReadOptions = {}): Promise<ChunkAreaEntry[]> {
     return this.withClient(async (client) => await client.getArea(area, options));
   }
 
-  getAreaRaw(area: ChunkArea, options: ChunkReadOptions = {}): Promise<ChunkAreaRawEntry[]> {
+  getAreaRaw(area: ChunkArea, options: ChunkAreaReadOptions = {}): Promise<ChunkAreaRawEntry[]> {
     return this.withClient(async (client) => await client.getAreaRaw(area, options));
   }
 
@@ -546,7 +562,20 @@ export class ChunkPool {
     return this.withClient((client) => client.setChunkBlocks(chunk, edits, options));
   }
 
-  getBlocksInRange(range: ChunkBlockRange, where: ChunkCondition, options: ChunkBlockRangeOptions = {}): Promise<ChunkAreaPage | ChunkAreaPage3D> {
+  getBlockAt(point: ChunkBlockPoint, options: ChunkBlockPointsOptions = {}): Promise<ChunkBlockReadResult> {
+    return this.withClient((client) => client.getBlockAt(point, options));
+  }
+
+  getBlocksAt(points: readonly ChunkBlockPoint[], options: ChunkBlockPointsOptions = {}): Promise<ChunkBlockPointsResult> {
+    return this.withClient((client) => client.getBlocksAt(points, options));
+  }
+
+  getBlocksInRangeUnpaged(range: ChunkBlockRange, where?: ChunkCondition,
+    options: Omit<ChunkBlockRangeOptions, "limit" | "after"> = {}): Promise<ChunkAreaMetadata<ChunkAreaPageEntry | ChunkAreaEntry3D>> {
+    return this.withClient((client) => client.getBlocksInRangeUnpaged(range, where, options));
+  }
+
+  getBlocksInRange(range: ChunkBlockRange, where?: ChunkCondition, options: ChunkBlockRangeOptions = {}): Promise<ChunkAreaPage | ChunkAreaPage3D> {
     return this.withClient((client) => client.getBlocksInRange(range, where, options));
   }
 
@@ -570,7 +599,7 @@ export class ChunkPool {
     return this.withClient(async (client) => client.scanChunks3D(options));
   }
 
-  scanAllChunks3D(options: Omit<ChunkScanOptions3D, "after" | "since" | "withData" | "columns" | "where"> = {}): AsyncGenerator<ChunkCoord3D, void, undefined> {
+  scanAllChunks3D(options: Omit<ChunkScanOptions3D, "after" | "since" | "withData" | "columns" | "where" | "blocks"> = {}): AsyncGenerator<ChunkCoord3D, void, undefined> {
     return scanAllChunks3D(this, options);
   }
 
@@ -611,6 +640,14 @@ export class ChunkPool {
     return this.withClient((client) => client.applyReplication(wire));
   }
 
+  applyCatalog(wire: Uint8Array): Promise<ChunkPosition> {
+    return this.tableStatement(undefined, (client) => client.applyCatalog(wire));
+  }
+
+  showAppliedCatalog(): Promise<ChunkPosition | null> {
+    return this.withClient((client) => client.showAppliedCatalog());
+  }
+
   restoreTable(table: string, backup: string, options: { as?: string } = {}): Promise<ChunkRestoreResult> {
     const as = options.as;
     return this.tableStatement([as ?? table], (client) => client.restoreTable(table, backup, { as }));
@@ -644,8 +681,8 @@ export class ChunkPool {
     return this.withClient(async (client) => await client.setRequiresChannelBinding(name, requiresChannelBinding));
   }
 
-  dropUser(name: string): Promise<void> {
-    return this.withClient(async (client) => await client.dropUser(name));
+  dropUser(name: string, options: { ifExists?: boolean } = {}): Promise<void> {
+    return this.withClient(async (client) => await client.dropUser(name, options));
   }
 
   addVerifier(name: string, verifier: string): Promise<void> {
@@ -656,11 +693,11 @@ export class ChunkPool {
     return this.withClient(async (client) => await client.dropOldVerifier(name));
   }
 
-  grant(right: ChunkRight, table: string, user: string): Promise<void> {
+  grant(right: ChunkRight | readonly ChunkRight[], table: string, user: string): Promise<void> {
     return this.withClient(async (client) => await client.grant(right, table, user));
   }
 
-  revoke(right: ChunkRight, table: string, user: string): Promise<void> {
+  revoke(right: ChunkRight | readonly ChunkRight[], table: string, user: string): Promise<void> {
     return this.withClient(async (client) => await client.revoke(right, table, user));
   }
 

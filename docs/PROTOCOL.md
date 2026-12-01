@@ -23,6 +23,8 @@ Schema versions use number within JavaScript's safe range and bigint above it.
 Chunk versions, revisions, connection IDs, commit timestamps and transaction IDs remain bigint.
 Producer versions must fit uint64; malformed producer replies raise `ChunkProtocolError`.
 
+The [statement and reply inventory](statement-coverage.md) lists wire fields and links to their decoders.
+
 Compare chunk versions only within the same table epoch; revisions can have gaps.
 
 ## Watch controls

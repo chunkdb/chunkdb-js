@@ -93,6 +93,13 @@ export function requestError(message: string, command?: string): ChunkProtocolEr
 const NAME = /^[a-z_][a-z0-9_]*$/;
 
 /** Table, column and option names: `[a-z_][a-z0-9_]*`. */
+export function checkChannel(channel: string, clause: string, command: string): string {
+  if (typeof channel !== "string" || !/^[a-z_][a-z0-9_.]{0,62}$/.test(channel)) {
+    throw requestError(`${clause} needs a channel of 1 through 63 lowercase ASCII letters, digits, underscores or dots, starting with a letter or underscore`, command);
+  }
+  return channel;
+}
+
 export function checkName(name: string, what: string): string {
   if (typeof name !== "string" || !NAME.test(name)) {
     throw requestError(`${what} must match [a-z_][a-z0-9_]*, got ${JSON.stringify(name)}`);

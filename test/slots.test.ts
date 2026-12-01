@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { ChunkClient, ChunkPool, ChunkProtocolError, ChunkServerError } from "../src/index";
-import { FAKE_HELLO, startFakeServer } from "./fake-server";
+import { describeReply, FAKE_HELLO, startFakeServer, watchPosition } from "./fake-server";
 
 const epoch = "0123456789abcdef0123456789abcdef";
 const bulk = (value: string) => `$${Buffer.byteLength(value)}\r\n${value}\r\n`;
@@ -179,5 +179,53 @@ test("slots accept several areas and a partition count and list each written pos
       { partition: 1, acked: position, attached: false, peer: null, lastAckMs: null },
     ]);
     await assert.rejects(client.listSlots("t", "bad"), ChunkProtocolError);
+  } finally { await client.close(); await server.close(); }
+});
+
+test("slot epoch guards and channel names follow the server's clause order", async () => {
+  const filter = " CHANNEL 'world.edit', 'system'";
+  const server = await startFakeServer(({ line }) => {
+    if (line === "HELLO 3") return FAKE_HELLO;
+    if (line === `CREATE SLOT IF NOT EXISTS 'consumer' ON t IF EPOCH '${epoch}'${filter}`) return "+OK\r\n";
+    if (line === `DROP SLOT IF EXISTS 'consumer' ON t IF EPOCH '${epoch}'`) return "+OK\r\n";
+    if (line === "SHOW SLOTS ON t PREFIX 'cons'") return slot({ filters: map({
+      area: "_\r\n", areas: "_\r\n", column_ids: "_\r\n", columns: "_\r\n", no_before: "#f\r\n", chunks: "#f\r\n",
+      channels: "*2\r\n" + bulk("world.edit") + bulk("system"),
+    }) });
+    throw new Error(line);
+  });
+  const pool = new ChunkPool({ port: server.port, maxConnections: 1 });
+  try {
+    await pool.createSlot("t", "consumer", { ifNotExists: true, ifEpoch: epoch, channels: ["world.edit", "system"] });
+    assert.deepEqual((await pool.listSlots("t", "cons"))[0].filters?.channels, ["world.edit", "system"]);
+    await pool.dropSlot("t", "consumer", { ifExists: true, ifEpoch: epoch });
+    await assert.rejects(pool.dropSlot("t", "consumer", { ifEpoch: "short" }), /32 hex digits/);
+    await assert.rejects(pool.createSlot("t", "consumer", { channels: ["bad-channel"] }), /needs a channel/);
+  } finally { await pool.close(); await server.close(); }
+});
+
+test("WATCH CHANNEL works on an ordinary watch and a slot member", async () => {
+  const start = watchPosition(epoch, 0);
+  const memberStart = map({ epoch: bulk(epoch), revision: ":0\r\n", generation: bulk("g1"), partitions: "*1\r\n:1\r\n" });
+  const hello = FAKE_HELLO.replace("%8", "%9") + bulk("features") + "*1\r\n" + bulk("slot_members");
+  const server = await startFakeServer(({ line }) => {
+    switch (line) {
+      case "HELLO 3": return hello;
+      case "DESCRIBE t": return describeReply("u8");
+      case "WATCH t AREA -9223372036854775808 0 TO -9223372036854775808 1 CHANNEL 'world.edit'": return start;
+      case "WATCH t SLOT 'workers' MEMBER 'a' ACK TIMEOUT 100 CHANNEL 'world.edit'": return memberStart;
+      case "UNWATCH": return "+OK\r\n";
+      default: throw new Error(line);
+    }
+  });
+  const client = new ChunkClient({ port: server.port });
+  try {
+    const cx = -(1n << 63n);
+    const watch = await client.watch("t", { area: { cx0: cx, cy0: 0, cx1: cx, cy1: 1 }, channels: ["world.edit"] });
+    await watch.close();
+    const member = await client.watchSlotMember("t", "workers", "a", { ackTimeoutMs: 100, channels: ["world.edit"] });
+    try {
+      assert.deepEqual(member.assignment, { generation: "g1", partitions: [1] });
+    } finally { await member.close(); }
   } finally { await client.close(); await server.close(); }
 });

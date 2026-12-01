@@ -71,6 +71,8 @@ export interface ChunkClientOptions {
   table?: string;
   /** HELLO WITH options; unknown names are reported as not applied. */
   helloOptions?: Readonly<Record<string, ChunkValue>>;
+  /** HELLO WITH options supplied as raw parameter frames. Keys must be distinct from helloOptions. */
+  helloOptionParameters?: Readonly<Record<string, Uint8Array | null>>;
 }
 
 /** The `channelBinding` option: `"auto"`, `"off"` or `"require"`. */
@@ -164,6 +166,7 @@ export interface ChunkUser {
 }
 
 export interface ChunkCreateUserOptions {
+  ifNotExists?: boolean;
   /** The user may manage users and rights. Default false. */
   managesUsers?: boolean;
   /** The user logs in only with a login bound to its TLS connection. Default false. */
@@ -201,6 +204,20 @@ export interface ChunkBlockMetadata {
   schemaVersion: bigint;
   row: ChunkRow | null;
 }
+/** Options for exact point reads. Point-list results preserve input order and duplicates. */
+export interface ChunkBlockPointsOptions extends ChunkReadOptions {
+  withVersion?: boolean;
+  withSchema?: boolean;
+}
+export interface ChunkBlockReadResult {
+  row: ChunkRow | null;
+  version?: bigint | null;
+  schemaVersion?: bigint;
+}
+export interface ChunkBlockPointsResult {
+  schemaVersion?: bigint;
+  entries: Array<Omit<ChunkBlockReadResult, "schemaVersion">>;
+}
 export interface ChunkAreaMetadata<T> { schemaVersion: bigint; entries: T[] }
 export interface ChunkFeatureStatus { enabled: string[]; compat: bigint; roCompat: bigint; incompat: bigint }
 /** A table in SHOW STATUS; fenced and frozen tables have a reason. */
@@ -235,6 +252,8 @@ export interface ChunkStatus {
   fenced?: Array<{ name: string; reason: string }>;
   /** Present while continuous WAL archiving is enabled. */
   archive?: ChunkArchiveStatus;
+  /** Saved catalog replay position, null until the first apply. */
+  appliedCatalog?: ChunkPosition | null;
 }
 
 export interface ChunkPosition {
@@ -255,21 +274,27 @@ export interface ChunkWatchOptions extends ChunkWatchPositionOptions {
   /** Slot partitions to hold, numbered 0 through 255. Omit to hold every partition. */
   partitions?: readonly number[];
   /** Inclusive chunk coordinates. */
-  area?: { cx0: number; cy0: number; cx1: number; cy1: number };
+  area?: { cx0: ChunkAxis; cy0: ChunkAxis; cx1: ChunkAxis; cy1: ChunkAxis };
   area3D?: ChunkBox3D;
   /** Several inclusive areas (`AREA ..., AREA ...`, at most 64) without a slot; a chunk inside any of them is kept. */
-  areas?: ReadonlyArray<{ cx0: number; cy0: number; cx1: number; cy1: number }>;
+  areas?: ReadonlyArray<{ cx0: ChunkAxis; cy0: ChunkAxis; cx1: ChunkAxis; cy1: ChunkAxis }>;
   areas3D?: readonly ChunkBox3D[];
   /** Block columns in the requested order; chunk metadata remains complete. */
   columns?: readonly string[];
   noBefore?: boolean;
   chunks?: boolean;
+  /** Select commits publishing on any of these channels. */
+  channels?: readonly string[];
   ackTimeoutMs?: number;
   takeover?: boolean;
 }
 
 /** A member must supply the group's acknowledgment timeout in milliseconds. */
-export interface ChunkSlotMemberOptions {
+export interface ChunkSlotMemberOptions extends ChunkWatchAreas {
+  columns?: readonly string[];
+  noBefore?: boolean;
+  chunks?: boolean;
+  channels?: readonly string[];
   ackTimeoutMs: number;
 }
 
@@ -295,6 +320,9 @@ export interface ChunkResumableWatchOptions extends ChunkWatchOptions, ChunkResu
 
 /** Filters persisted when a durable slot is created. */
 export interface ChunkSlotOptions extends ChunkWatchAreas {
+  channels?: readonly string[];
+  /** Refuse creation if the table has another epoch. */
+  ifEpoch?: string;
   columns?: readonly string[];
   noBefore?: boolean;
   chunks?: boolean;
@@ -303,6 +331,12 @@ export interface ChunkSlotOptions extends ChunkWatchAreas {
   owner?: string;
   /** Number of partitions, from 1 through 256. Defaults to one. */
   partitions?: number;
+}
+
+export interface ChunkDropSlotOptions {
+  ifExists?: boolean;
+  /** Refuse the drop if the table has another epoch. */
+  ifEpoch?: string;
 }
 
 /** A slot partition's written acknowledgment and active holder. */
@@ -422,10 +456,28 @@ export interface ChunkCatalogEvent {
   position: ChunkPosition;
   commitTimeMs: bigint;
   user: string | null;
-  events: Array<{ kind: string; action: string | null; name: string | null; table: string | null; data: ChunkReply | null; indexes?: ChunkIndexDefinition[] }>;
+  events: ChunkCatalogRecord[];
   txn: bigint | null;
   /** True if a snapshot includes every table identity. Absent on older servers. */
   whole?: boolean;
+  /** Snapshot completeness or delta marker, when supplied by the server. */
+  marker?: string;
+  /** Complete original RESP3 frame, usable with applyCatalog. */
+  wire?: Buffer;
+}
+
+export interface ChunkCatalogRecord {
+  kind: string;
+  action: string | null;
+  name: string | null;
+  table: string | null;
+  data: ChunkReply | null;
+  indexes?: ChunkIndexDefinition[];
+  tableSchema?: ChunkTableSchema;
+  blockSchema?: Buffer;
+  chunkSchema?: Buffer;
+  user?: ChunkUser;
+  slot?: { owner: string | null; filters: NonNullable<ChunkSlot["filters"]> };
 }
 
 /** Full row in schema order, retaining parameter bytes and NULLs. */
@@ -523,8 +575,8 @@ export interface ChunkTableOptions {
   slotMaxBytes?: number;
   /** Table file byte limit. Zero removes the limit. */
   maxDiskBytes?: number | bigint;
-  /** Name of the u64 block column with expiry times. An empty string disables expiry. */
-  expireColumn?: string;
+  /** Name of the u64 block column with expiry times. Null or an empty string disables expiry. */
+  expireColumn?: string | null;
 }
 
 /** A table's options as `describe` reports them. */
@@ -548,6 +600,8 @@ export interface ChunkIndexDefinition {
   column: string;
   prefix: bigint | null;
   state: string;
+  chunksDone?: bigint;
+  chunksTotal?: bigint;
 }
 
 /** The `DESCRIBE` reply. */
@@ -563,12 +617,19 @@ export interface ChunkTableSchema {
   options: ChunkTableOptionValues;
   epoch?: string;
   revision?: bigint | null;
+  /** Reason the table is fenced, when DESCRIBE reports it. */
+  fenced?: string;
   dims?: number;
   chunkColumns?: ChunkColumn[];
   /** CHECK constraints: a name and a condition no present block may make false; absent without any. */
   checks?: Array<{ name: string; expression: string }>;
   /** Omitted when the server reports no secondary indexes. */
   indexes?: ChunkIndexDefinition[];
+}
+
+export interface ChunkCheckDefinition {
+  name?: string;
+  condition: string;
 }
 
 export interface ChunkColumnDefinition {
@@ -581,6 +642,8 @@ export interface ChunkColumnDefinition {
   default?: ChunkValue;
   /** Use DEFAULT COMMIT_TIME on a non-null u64 block column. */
   defaultCommitTime?: boolean;
+  /** Inline CHECK clauses for block columns in CREATE TABLE. */
+  checks?: readonly ChunkCheckDefinition[];
 }
 
 export interface ChunkTableDefinition {
@@ -588,6 +651,8 @@ export interface ChunkTableDefinition {
   chunkColumns?: readonly ChunkColumnDefinition[];
   chunk: ChunkSize;
   large?: ChunkSize;
+  ifNotExists?: boolean;
+  checks?: readonly ChunkCheckDefinition[];
   options?: ChunkTableOptions;
   /** Create a follower with this primary table epoch. */
   follower?: string;
@@ -599,14 +664,14 @@ export type ChunkSetOption = {
   [K in keyof ChunkTableOptions]-?: {
     kind: "setOption";
     option: K;
-    value: NonNullable<ChunkTableOptions[K]>;
+    value: Exclude<ChunkTableOptions[K], undefined>;
   };
 }[keyof ChunkTableOptions];
 
 /** One `ALTER TABLE` change. */
 export type ChunkTableChange =
-  | { kind: "addColumn"; column: ChunkColumnDefinition }
-  | { kind: "dropColumn"; column: string }
+  | { kind: "addColumn"; column: ChunkColumnDefinition; ifNotExists?: boolean }
+  | { kind: "dropColumn"; column: string; ifExists?: boolean }
   | { kind: "renameColumn"; column: string; to: string }
   | { kind: "addChunkColumn"; column: ChunkColumnDefinition; ifNotExists?: boolean }
   | { kind: "dropChunkColumn"; column: string; ifExists?: boolean }
@@ -699,8 +764,9 @@ export interface ChunkCoordExact { cx: bigint; cy: bigint }
 export type ChunkArea2D =
   | { cx0: ChunkAxis; cy0: ChunkAxis; cx1: ChunkAxis; cy1: ChunkAxis }
   | { cx: ChunkAxis; cy: ChunkAxis; radius: ChunkAxis };
-export interface ChunkAreaPageOptions extends ChunkReadOptions, ChunkAreaScaleOptions { limit?: number; after?: { cx: ChunkAxis; cy: ChunkAxis } }
-export interface ChunkAreaPageOptions3D extends ChunkReadOptions, ChunkAreaScaleOptions { limit?: number; after?: ChunkPoint3D }
+export interface ChunkAreaReadOptions extends ChunkReadOptions, ChunkAreaScaleOptions { where?: ChunkCondition }
+export interface ChunkAreaPageOptions extends ChunkAreaReadOptions { limit?: number; after?: { cx: ChunkAxis; cy: ChunkAxis } }
+export interface ChunkAreaPageOptions3D extends ChunkAreaReadOptions { limit?: number; after?: ChunkPoint3D }
 export interface ChunkAreaPageEntry extends ChunkCoordExact { chunk: ChunkState }
 export interface ChunkAreaRawPageEntry extends ChunkCoordExact { chunk: Buffer }
 export interface ChunkPage<T, C> { chunks: T[]; more: boolean; after: C | null; schemaVersion: bigint }
@@ -777,7 +843,7 @@ export type ChunkBlockRange = readonly [
   to: readonly [ChunkAxis, ChunkAxis, ChunkAxis],
 ];
 
-export interface ChunkBlockRangeOptions extends ChunkReadOptions {
+export interface ChunkBlockRangeOptions extends ChunkReadOptions, ChunkAreaScaleOptions {
   /** Maximum chunk cells to examine. */
   limit?: number;
   /** Chunk cursor from the preceding page, even when that page returned no chunks. */
@@ -819,12 +885,14 @@ export interface ChunkWriteOptions extends ChunkConditionOptions {
    * changes nothing and rejects with `ChunkVersionMismatchError`.
    */
   ifVersion?: bigint;
+  /** Block writes only. Send the version as a uint64 parameter in IF VERSION. */
+  ifVersionParameter?: bigint;
   /** Chunk writes only; tombstones count as absent and metadata-only chunks remain present. */
   ifAbsent?: boolean;
 }
 
 /** Options for SET CHUNK BLOCKS. Its guard applies to the whole chunk. */
-export interface ChunkBatchWriteOptions extends Omit<ChunkWriteOptions, "condition" | "args"> {
+export interface ChunkBatchWriteOptions extends Omit<ChunkWriteOptions, "condition" | "args" | "ifVersionParameter"> {
   condition?: never;
   args?: never;
 }
@@ -861,6 +929,8 @@ export interface ChunkScanOptions extends ChunkTableOption {
 }
 
 export interface ChunkScanDataOptions extends ChunkScanOptions {
+  /** Clip to an inclusive block box. Excludes area. */
+  blocks?: ChunkBlockRange;
   since?: bigint;
   /**
    * Keep only the blocks for which the condition is true. A page can hold
@@ -897,7 +967,7 @@ export interface ChunkScanEntry3D extends ChunkCoord3D {
 export interface ChunkScanDataPage {
   chunks: ChunkScanEntry[];
   more: boolean;
-  /** With `where` and `more`: the last chunk the page visited, kept or not; pass it as the next `after`. */
+  /** With `where` or `blocks`, and `more`: the last chunk the page visited, kept or not; pass it as the next `after`. */
   after?: ChunkCoord;
   epoch: string;
   position: bigint | null;
@@ -930,7 +1000,10 @@ export interface ChunkTransactionOptions {
 export interface ChunkTransaction {
   setChunkBlocks(chunk: ChunkBlockPoint, edits: readonly ChunkBlockEdit[], options?: Omit<ChunkBatchWriteOptions, "ifVersion" | "ifAbsent">): Promise<void>;
   getBlocksByValue(where: ChunkCondition, options?: ChunkBlockLookupOptions): Promise<ChunkBlockLookupPage>;
-  getBlocksInRange(range: ChunkBlockRange, where: ChunkCondition, options?: ChunkBlockRangeOptions): Promise<ChunkAreaPage | ChunkAreaPage3D>;
+  getBlockAt(point: ChunkBlockPoint, options?: ChunkBlockPointsOptions): Promise<ChunkBlockReadResult>;
+  getBlocksAt(points: readonly ChunkBlockPoint[], options?: ChunkBlockPointsOptions): Promise<ChunkBlockPointsResult>;
+  getBlocksInRange(range: ChunkBlockRange, where?: ChunkCondition, options?: ChunkBlockRangeOptions): Promise<ChunkAreaPage | ChunkAreaPage3D>;
+  getBlocksInRangeUnpaged(range: ChunkBlockRange, where?: ChunkCondition, options?: Omit<ChunkBlockRangeOptions, "limit" | "after">): Promise<ChunkAreaMetadata<ChunkAreaPageEntry | ChunkAreaEntry3D>>;
   getAreaPage(area: ChunkArea2D, options?: ChunkAreaPageOptions): Promise<ChunkAreaPage>;
   getAreaRawPage(area: ChunkArea2D, options?: ChunkAreaPageOptions): Promise<ChunkAreaRawPage>;
   getAreaPage3D(area: ChunkArea3D, options?: ChunkAreaPageOptions3D): Promise<ChunkAreaPage3D>;
@@ -943,12 +1016,19 @@ export interface ChunkTransaction {
   getChunkRaw(cx: number, cy: number, options?: ChunkReadOptions): Promise<Buffer | null>;
   setChunk(cx: number, cy: number, state: ChunkStateInput, options?: ChunkPublishOptions): Promise<void>;
   setChunkRaw(cx: number, cy: number, form: Uint8Array, options?: ChunkPublishOptions): Promise<void>;
-  getArea(area: ChunkArea, options?: ChunkReadOptions): Promise<ChunkAreaEntry[]>;
+  getArea(area: ChunkArea, options?: ChunkAreaReadOptions): Promise<ChunkAreaEntry[]>;
   aggregate(selector: ChunkAggregateSelector, functions: readonly ChunkAggregateFunction[], options?: ChunkAggregateOptions): Promise<ChunkAggregateResult>;
   aggregateByChunk(selector: ChunkAggregateSelector, functions: readonly ChunkAggregateFunction[], options?: ChunkAggregateOptions): Promise<ChunkAggregateRow[]>;
-  getAreaRaw(area: ChunkArea, options?: ChunkReadOptions): Promise<ChunkAreaRawEntry[]>;
-  getAreaWithSchema(area: ChunkArea, options?: ChunkReadOptions): Promise<ChunkAreaMetadata<ChunkAreaEntry>>;
-  getAreaRawWithSchema(area: ChunkArea, options?: ChunkReadOptions): Promise<ChunkAreaMetadata<ChunkAreaRawEntry>>;
+  getAreaRaw(area: ChunkArea, options?: ChunkAreaReadOptions): Promise<ChunkAreaRawEntry[]>;
+  getAreaWithSchema(area: ChunkArea, options?: ChunkAreaReadOptions): Promise<ChunkAreaMetadata<ChunkAreaEntry>>;
+  getAreaRawWithSchema(area: ChunkArea, options?: ChunkAreaReadOptions): Promise<ChunkAreaMetadata<ChunkAreaRawEntry>>;
+  describe(table?: string): Promise<ChunkTableSchema>;
+  scanChunksWithOptions(options?: ChunkScanDataOptions): Promise<ChunkScanDataPage>;
+  scanChunks3D(options?: ChunkScanOptions3D): Promise<ChunkScanPage3D>;
+  setBlockReturning(x: number, y: number, values: Readonly<Record<string, ChunkValue | ChunkExpr>>, options?: Omit<ChunkReturningOptions, "ifVersion" | "ifVersionParameter" | "ifAbsent">): Promise<ChunkWriteResult>;
+  deleteBlockReturning(x: number, y: number, options?: Omit<ChunkReturningOptions, "ifVersion" | "ifVersionParameter" | "ifAbsent">): Promise<ChunkWriteResult>;
+  setBlock3DReturning(x: ChunkAxis, y: ChunkAxis, z: ChunkAxis, values: Readonly<Record<string, ChunkValue | ChunkExpr>>, options?: Omit<ChunkReturningOptions, "ifVersion" | "ifVersionParameter" | "ifAbsent">): Promise<ChunkWriteResult>;
+  deleteBlock3DReturning(x: ChunkAxis, y: ChunkAxis, z: ChunkAxis, options?: Omit<ChunkReturningOptions, "ifVersion" | "ifVersionParameter" | "ifAbsent">): Promise<ChunkWriteResult>;
   getBlock3D(x: ChunkAxis, y: ChunkAxis, z: ChunkAxis, options?: ChunkReadOptions): Promise<ChunkRow | null>;
   getBlock3DWithMetadata(x: ChunkAxis, y: ChunkAxis, z: ChunkAxis, options?: ChunkReadOptions): Promise<ChunkBlockMetadata>;
   setBlock3D(x: ChunkAxis, y: ChunkAxis, z: ChunkAxis, values: Readonly<Record<string, ChunkValue | ChunkExpr>>, options?: ChunkConditionOptions): Promise<void>;
@@ -957,10 +1037,10 @@ export interface ChunkTransaction {
   getChunkRaw3D(cx: ChunkAxis, cy: ChunkAxis, cz: ChunkAxis, options?: ChunkReadOptions): Promise<Buffer | null>;
   setChunk3D(cx: ChunkAxis, cy: ChunkAxis, cz: ChunkAxis, state: ChunkStateInput, options?: ChunkPublishOptions): Promise<void>;
   setChunkRaw3D(cx: ChunkAxis, cy: ChunkAxis, cz: ChunkAxis, form: Uint8Array, options?: ChunkPublishOptions): Promise<void>;
-  getArea3D(area: ChunkArea3D, options?: ChunkReadOptions): Promise<ChunkAreaEntry3D[]>;
-  getAreaRaw3D(area: ChunkArea3D, options?: ChunkReadOptions): Promise<ChunkAreaRawEntry3D[]>;
-  getArea3DWithSchema(area: ChunkArea3D, options?: ChunkReadOptions): Promise<ChunkAreaMetadata<ChunkAreaEntry3D>>;
-  getAreaRaw3DWithSchema(area: ChunkArea3D, options?: ChunkReadOptions): Promise<ChunkAreaMetadata<ChunkAreaRawEntry3D>>;
+  getArea3D(area: ChunkArea3D, options?: ChunkAreaReadOptions): Promise<ChunkAreaEntry3D[]>;
+  getAreaRaw3D(area: ChunkArea3D, options?: ChunkAreaReadOptions): Promise<ChunkAreaRawEntry3D[]>;
+  getArea3DWithSchema(area: ChunkArea3D, options?: ChunkAreaReadOptions): Promise<ChunkAreaMetadata<ChunkAreaEntry3D>>;
+  getAreaRaw3DWithSchema(area: ChunkArea3D, options?: ChunkAreaReadOptions): Promise<ChunkAreaMetadata<ChunkAreaRawEntry3D>>;
   setChunkColumns(cx: number, cy: number, columns: readonly string[], state: ChunkStateInput, options?: ChunkPublishOptions): Promise<void>;
   setChunkColumns3D(cx: ChunkAxis, cy: ChunkAxis, cz: ChunkAxis, columns: readonly string[], state: ChunkStateInput, options?: ChunkPublishOptions): Promise<void>;
   setChunkMetadata(cx: number, cy: number, values: Readonly<ChunkRow>, options?: ChunkPublishOptions): Promise<void>;
@@ -982,7 +1062,9 @@ export type ChunkAggregateFunction =
   | { fn: "sum" | "min" | "max" | "avg"; column: string };
 
 /** The chunks AGGREGATE reads: one chunk, a two- or three-dimensional box, or a ball. */
-export type ChunkAggregateSelector =
+export type ChunkAggregateSelector = { blocks: ChunkBlockRange } | ChunkCheckTableSelector;
+
+export type ChunkCheckTableSelector =
   | { chunk: readonly [ChunkAxis, ChunkAxis] | readonly [ChunkAxis, ChunkAxis, ChunkAxis] }
   | ChunkArea2D
   | ChunkArea3D;
@@ -1049,7 +1131,6 @@ export interface ChunkDamage {
 }
 
 /** The chunk, box or radius checked by CHECK TABLE. */
-export type ChunkCheckTableSelector = ChunkAggregateSelector;
 
 export interface ChunkCheckTableResult {
   chunks: bigint;
@@ -1091,6 +1172,6 @@ export interface ChunkRestoreResult {
 
 /** `ALTER USER ... LIMIT`: zero disables a limit; an omitted limit stays as it is. */
 export interface ChunkUserLimits {
-  maxConnections?: number;
+  maxConnections?: number | bigint;
   statementsPerSec?: number;
 }

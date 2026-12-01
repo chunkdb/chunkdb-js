@@ -13,7 +13,7 @@ export interface ScanDecodeOptions {
   withData: boolean;
   epoch?: string;
   indexes: readonly number[];
-  /** The scan has WHERE: the reply carries `after` and a page may be empty. */
+  /** The scan has WHERE or BLOCKS: the reply carries `after` and a page may be empty. */
   filtered?: boolean;
 }
 
@@ -91,7 +91,7 @@ export async function* scanAllChunks(source: { scanChunks(options: ChunkScanOpti
 }
 
 export async function* scanAllChunks3D(source: { scanChunks3D(options: ChunkScanOptions3D): Promise<ChunkScanPage3D> },
-  options: Omit<ChunkScanOptions3D, "after" | "since" | "withData" | "columns" | "where">): AsyncGenerator<ChunkCoord3D, void, undefined> {
+  options: Omit<ChunkScanOptions3D, "after" | "since" | "withData" | "columns" | "where" | "blocks">): AsyncGenerator<ChunkCoord3D, void, undefined> {
   let after: ChunkCoord3D | undefined;
   let epoch = options.epoch;
   while (true) {

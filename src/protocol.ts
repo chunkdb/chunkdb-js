@@ -49,7 +49,7 @@ export interface ArrayReply {
 export interface PushReply {
   type: "push";
   items: ChunkReply[];
-  /** Exact frame bytes on replication commits and progress, when requested by the reader. */
+  /** Exact frame bytes on catalog, replication and progress pushes when requested by the reader. */
   wire?: Buffer;
 }
 
@@ -145,8 +145,8 @@ export interface ReplyLimits {
   maxBytes: number;
   maxAreaChunks: number;
   shape?: "rows" | "page" | "schemaRows" | "schemaPage" | "lookupPage";
-  /** Coordinates and projected values in each GET BLOCKS lookup row. */
-  lookupRowWidth?: number;
+  /** Maximum known slots per GET BLOCKS row, excluding the row entry itself. */
+  blockRowWidth?: number;
 }
 
 type ReplyShape = ReplyLimits["shape"] | "watch" | "messages" | "message" | "messageChannel" | "messagePayload";
@@ -184,7 +184,7 @@ function childReplyShape(shape: ReplyShape, index: number, key: string | undefin
 }
 
 function replyLimit(budget: ScanBudget): never {
-  const command = budget.limits.shape === "lookupPage" ? "GET BLOCKS" : "GET AREA";
+  const command = budget.limits.blockRowWidth !== undefined ? "GET BLOCKS" : "GET AREA";
   throw protocolError(`${command} reply exceeds its negotiated limit`);
 }
 
@@ -467,7 +467,7 @@ export class ReplyReader {
   }
 
   /** The next complete reply, or null. */
-  next(limits?: ReplyLimits, watchMessages = false, captureReplication = false): ChunkReply | null {
+  next(limits?: ReplyLimits, watchMessages = false, captureFeedWire = false): ChunkReply | null {
     if (limits !== undefined && (!Number.isSafeInteger(limits.maxBytes) || limits.maxBytes <= 0 || !Number.isSafeInteger(limits.maxAreaChunks) || limits.maxAreaChunks <= 0)) {
       throw protocolError("invalid GET AREA reply limits");
     }
@@ -480,8 +480,8 @@ export class ReplyReader {
     let budget: ScanBudget | undefined;
     if (bounded) {
       let maxSlots = MAX_REPLY_SLOTS;
-      if (shape === "lookupPage") {
-        const width = limits.lookupRowWidth;
+      if (shape === "lookupPage" || limits.blockRowWidth !== undefined) {
+        const width = limits.blockRowWidth;
         if (width === undefined || !Number.isSafeInteger(width) || width <= 0) throw protocolError("invalid GET BLOCKS reply limits");
         // Reserve the requested row entries and their cells separately from
         // the general allowance for framing and extra fields.
@@ -496,10 +496,10 @@ export class ReplyReader {
       return null;
     }
     const { reply } = readReply(view, 0);
-    if (captureReplication && reply.type === "push") {
+    if (captureFeedWire && reply.type === "push") {
       const head = reply.items[0];
       const kind = head?.type === "bulk" ? head.value.toString("utf8") : undefined;
-      if (kind === "replication" || kind === "progress") reply.wire = Buffer.from(view.subarray(0, scanned));
+      if (kind === "replication" || kind === "catalog" || kind === "progress") reply.wire = Buffer.from(view.subarray(0, scanned));
     }
     this.start += scanned;
     this.need = 1;
