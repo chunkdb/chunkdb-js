@@ -55,6 +55,14 @@ On a second run, the server skips the recorded migration and the example prints 
 A block is one grid cell with named, typed columns. A chunk groups a fixed box of blocks. An area selects chunks.
 A URI path such as `/world_js` supplies the default table. Set `table` in the connection options to choose a different default, or in a method's options to override it for that call.
 
+## Find blocks by value
+
+Use `createIndex(table, name, column)` for a fixed-width block column with a key of at most 256 bytes. For text or bytes, pass `{ prefix: 16 }` as the fourth argument to index up to the first 16 bytes. Prefix lengths are integers from 1 through 256.
+
+`getBlocksByValue` requires a usable index or `{ allowScan: true }`, which sends `ALLOW SCAN`. Keep it enabled on every page of a scan. An indexed cursor needs the same usable index plan. If a transactional lookup reaches its index candidate budget, `allowScan: true` lets it continue as a scan. If the table is replaced or its block schema changes, omit `after` to restart.
+
+For `getBlocksInRange` and `getBlocksInRangeUnpaged` with a `where` filter, scan permission is required when `client.serverInfo()?.options?.block_value_lookup === true`, the rectangle spans more than 16 chunk cells, and no usable index plan can serve the page. Set `helloOptions: { block_value_lookup: true }` to request this behavior. Smaller rectangles and default connections can scan without the flag. [Index and lookup guide](https://github.com/chunkdb/chunkdb-js/blob/main/docs/INDEXES.md)
+
 ## Guides and reference
 
 - [Connections and errors](https://github.com/chunkdb/chunkdb-js/blob/main/docs/CONNECTIONS.md) covers login, TLS, pools and [pipelining](https://github.com/chunkdb/chunkdb-js/blob/main/docs/CONNECTIONS.md#pipelining).

@@ -8,6 +8,7 @@ This client uses CQL protocol 3 with chunkdb 2.x; see the server's [compatibilit
 
 ### Changed
 - Ordinary calls pipeline by default, with up to eight requests and 256 MiB of framed requests awaiting replies per connection. Set `pipelineDepth: 1` for sequential operation or use `pipelineBytes` to change the wire-size limit. Transactions and WATCH transitions remain sequential. ([chunkdb#151](https://github.com/chunkdb/chunkdb/issues/151))
+- Document the fixed-width index key limit, the prefix required for text and bytes indexes, when to restart a table-wide lookup, and when to pass `allowScan` for table-wide and rectangular queries. ([chunkdb#147](https://github.com/chunkdb/chunkdb/issues/147), [chunkdb#151](https://github.com/chunkdb/chunkdb/issues/151))
 
 ### Added
 - Add exact point and point-list reads with independent metadata, filtered area and block-range reads, block-box scans and aggregates, and transaction RETURNING and snapshot scans. `scanChunks2D` returns exact bigint coordinates and continuation cursors for two-axis scans. ([chunkdb#151](https://github.com/chunkdb/chunkdb/issues/151))
