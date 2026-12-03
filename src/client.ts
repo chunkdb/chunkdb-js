@@ -1244,7 +1244,7 @@ export class ChunkClient {
     });
   }
 
-  /** Builds an index on a block column, with an optional byte prefix for text or bytes. */
+  /** Builds an index with a fixed-width key up to 256 bytes or a text or bytes prefix of 1 through 256 bytes. */
   createIndex(table: string, name: string, column: string, options: { ifNotExists?: boolean; prefix?: number } = {}): Promise<void> {
     return this.enqueueSchema("CREATE INDEX", async () => {
       const command = "CREATE INDEX";

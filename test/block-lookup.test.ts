@@ -41,9 +41,36 @@ test("GET BLOCKS WHERE decodes 3D rows, an empty continuation and a terminal pag
       rows: [{ x: min, y: -1n, z: 0n, values: { h: max, id: 7 } }], more: false, after: null,
     });
     await pool.transaction(async (tx) => {
+      assert.deepEqual(await tx.getBlocksByValue(where, { ...options, allowScan: false }), first);
       assert.deepEqual(await tx.getBlocksByValue(where, { ...options, allowScan: true }), { rows: [], more: false, after: null });
     }, { readOnly: true });
   } finally { await pool.close(); await server.close(); }
+});
+
+test("selectorless GET BLOCKS requires explicit ALLOW SCAN on each scan page", async () => {
+  const statement = "GET BLOCKS FROM t WHERE id <> 1 COLUMNS id, h";
+  const continuation = statement + " AFTER 'scan=='";
+  const server = await startFakeServer(({ line }) => {
+    switch (line) {
+      case "HELLO 3": return helloWith("block_value_lookup");
+      case "DESCRIBE t": return describeReply("u8");
+      case statement + " ALLOW SCAN": return page(array(), "scan==");
+      case continuation: return "-ERR INVALID_ARGUMENT reason=no_index columns=id WHERE needs a usable secondary index or ALLOW SCAN\r\n";
+      case continuation + " ALLOW SCAN": return page(array(), null);
+      default: throw new Error(line);
+    }
+  });
+  const client = new ChunkClient({ port: server.port, table: "t" });
+  try {
+    const where = { text: "id <> 1" };
+    const first = await client.getBlocksByValue(where, { allowScan: true });
+    assert.deepEqual(first, { rows: [], more: true, after: "scan==" });
+    await assert.rejects(client.getBlocksByValue(where, { after: first.after!, allowScan: false }), { keys: { reason: "no_index", columns: "id" } });
+    assert.deepEqual(await client.getBlocksByValue(where, { after: first.after!, allowScan: true }), { rows: [], more: false, after: null });
+    assert.deepEqual(server.requests.map(({ line }) => line).filter((line) => line.startsWith("GET BLOCKS")), [
+      statement + " ALLOW SCAN", continuation, continuation + " ALLOW SCAN",
+    ]);
+  } finally { await client.close(); await server.close(); }
 });
 
 test("GET BLOCKS keeps a refused scan visible and rejects a malformed page", async () => {
@@ -203,12 +230,61 @@ test("default HELLO permits rectangular GET BLOCKS coordinate scans above sixtee
     await client.getBlocksInRange([[0, 0], [64, 0]], condition);
     assert.deepEqual(await client.getBlocksInRangeUnpaged([[0, 0], [64, 0]], condition), { entries: [], schemaVersion: 1n });
     await client.getBlocksInRange([[0, 0], [64, 0]], condition, { allowScan: true });
+    await client.getBlocksInRangeUnpaged([[0, 0], [64, 0]], condition, { allowScan: true });
+    await assert.rejects(client.getBlocksInRangeUnpaged([[0, 0], [64, 0]], undefined, { allowScan: true }), /ALLOW SCAN requires WHERE/);
     assert.deepEqual(server.requests.map(({ line }) => line).filter((line) => line.startsWith("GET")), [
       "GET BLOCKS 0 0 TO 0 0 FROM t COLUMNS id, h LIMIT 256 WITH SCHEMA WHERE id = 1",
       "GET BLOCKS 0 0 TO 63 0 FROM t COLUMNS id, h LIMIT 256 WITH SCHEMA WHERE id = 1",
       "GET BLOCKS 0 0 TO 64 0 FROM t COLUMNS id, h LIMIT 256 WITH SCHEMA WHERE id = 1",
       "GET BLOCKS 0 0 TO 64 0 FROM t COLUMNS id, h WITH SCHEMA WHERE id = 1",
       "GET BLOCKS 0 0 TO 64 0 FROM t COLUMNS id, h LIMIT 256 WITH SCHEMA WHERE id = 1 ALLOW SCAN",
+      "GET BLOCKS 0 0 TO 64 0 FROM t COLUMNS id, h WITH SCHEMA WHERE id = 1 ALLOW SCAN",
+    ]);
+  } finally { await client.close(); await server.close(); }
+});
+
+test("applied framed HELLO requires ALLOW SCAN above sixteen chunks even with LIMIT 1", async () => {
+  const hello = "HELLO 3 WITH block_value_lookup = $1";
+  const small = "GET BLOCKS 0 0 TO 63 0 FROM t COLUMNS h LIMIT 1 WITH SCHEMA WHERE id = 1";
+  const large = "GET BLOCKS 0 0 TO 64 0 FROM t COLUMNS h LIMIT 1 WITH SCHEMA WHERE id = 1";
+  const form = sparseU1Form(16, 9n);
+  const marker = "x".repeat(form.length);
+  const wire = array(integer(1), map({
+    chunks: array(array(integer(0), integer(0), bulk(marker))), more: "#t\r\n", after: array(integer(0), integer(0)),
+  }));
+  const at = wire.indexOf(marker);
+  const scanned = Buffer.concat([Buffer.from(wire.slice(0, at)), form, Buffer.from(wire.slice(at + marker.length))]);
+  const server = await startFakeServer(({ line }) => {
+    switch (line) {
+      case hello: return extendMap(helloWith("block_value_lookup", "area_paging"), { options: map({ block_value_lookup: "#t\r\n" }) });
+      case "DESCRIBE t": return describeReply("u1");
+      case small:
+      case large + " ALLOW SCAN": return scanned;
+      case large: return "-ERR INVALID_ARGUMENT reason=no_index columns=id WHERE needs a usable secondary index or ALLOW SCAN\r\n";
+      default: return "-ERR INVALID_ARGUMENT reason=unexpected_statement unexpected statement\r\n";
+    }
+  });
+  const enabled = Buffer.from([1]);
+  const client = new ChunkClient({ port: server.port, table: "t", helloOptionParameters: { block_value_lookup: enabled } });
+  const condition = { text: "id = 1" };
+  const options = { columns: ["h"], limit: 1 };
+  const range = [[0, 0], [64, 0]] as const;
+  try {
+    assert.equal((await client.getBlocksInRange([[0, 0], [63, 0]], condition, options)).chunks.length, 1);
+    assert.equal(client.serverInfo()?.options?.block_value_lookup, true);
+    await assert.rejects(client.getBlocksInRange(range, condition, options), {
+      serverCode: "INVALID_ARGUMENT", keys: { reason: "no_index", columns: "id" },
+    });
+    const page = await client.getBlocksInRange(range, condition, { ...options, allowScan: true });
+    assert.equal(page.schemaVersion, 1n);
+    assert.equal(page.more, true);
+    assert.deepEqual(page.after, { cx: 0n, cy: 0n });
+    assert.equal(page.chunks.length, 1);
+    const [{ cx, cy, chunk }] = page.chunks;
+    assert.deepEqual([cx, cy, chunk.version, chunk.present[0], chunk.columns.h[0]], [0n, 0n, 9n, true, 1]);
+    assert.deepEqual(server.requests[0], { line: hello, frames: [enabled] });
+    assert.deepEqual(server.requests.map(({ line }) => line).filter((line) => line.startsWith("GET BLOCKS")), [
+      small, large, large + " ALLOW SCAN",
     ]);
   } finally { await client.close(); await server.close(); }
 });

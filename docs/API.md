@@ -12,9 +12,9 @@ A chunk version identifies committed state and orders writes within the same tab
 | `getBlock(x, y, { table?, columns? }?)` | `ChunkRow | null` |
 | `getBlockAt(point, { table?, columns?, withVersion?, withSchema? }?)` | A row with independently requested metadata and exact 2D or 3D input coordinates |
 | `getBlocksAt(points, options?)` | [Point-list rows in input order](VALUES.md#read-several-blocks), with optional versions per entry and one schema version |
-| `getBlocksByValue(where, options?)` | [Matching block rows and an opaque cursor](INDEXES.md) |
-| `getBlocksInRange(range, where?, options?)` | [Block-range chunk forms and a chunk cursor](INDEXES.md) |
-| `getBlocksInRangeUnpaged(range, where?, options?)` | All matching chunk forms in one bounded response with a schema version |
+| `getBlocksByValue(where, options?)` | Matching block rows and an opaque cursor. `options.allowScan` permits a [table-wide scan](INDEXES.md#table-wide-lookups) |
+| `getBlocksInRange(range, where?, options?)` | Block-range chunk forms and a chunk cursor. `options.allowScan` permits [scan fallback with `where`](INDEXES.md#rectangular-lookups) |
+| `getBlocksInRangeUnpaged(range, where?, options?)` | All matching chunk forms in one bounded response with a schema version. Accepts the same [scan option](INDEXES.md#rectangular-lookups) |
 | `getBlockWithMetadata(x, y, readOptions?)` | `{ version: bigint | null, schemaVersion: bigint, row }` |
 | `setBlock(x, y, values, { table?, ifVersion?, condition?, args? }?)` | written chunk version (`bigint`) |
 | `deleteBlock(x, y, { table?, ifVersion?, condition?, args? }?)` | written chunk version |
@@ -40,7 +40,7 @@ A chunk version identifies committed state and orders writes within the same tab
 | `scanChunks3D(scanOptions?)`, `scanAllChunks3D(scanOptions?)` | three-axis page / populated-coordinate iterator |
 | `createTable(name, definition)` | create schema/geometry/options |
 | `alterTable(name, change)`, `dropTable(name, { ifExists? }?)` | change schema/options or drop table |
-| `createIndex(table, name, column, { ifNotExists?, prefix? }?)`, `dropIndex(table, name, { ifExists? }?)` | [Manage secondary indexes](INDEXES.md) |
+| `createIndex(table, name, column, { ifNotExists?, prefix? }?)`, `dropIndex(table, name, { ifExists? }?)` | Fixed-width keys can be at most 256 bytes. Text and bytes require `prefix` from 1 through 256 bytes. [Manage secondary indexes](INDEXES.md) |
 | `listTables()`, `describe(table?)` | visible names / `ChunkTableSchema` |
 | `rowMapper(table, description)` | `ChunkRowMapper`, checked against `DESCRIBE` |
 | `swapTables(first, second)`, `recoverTable(name)` | exchange two table names / serve a fenced table again |

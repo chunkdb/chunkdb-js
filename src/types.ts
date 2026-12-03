@@ -828,9 +828,9 @@ export interface ChunkCondition {
 
 export interface ChunkBlockLookupOptions extends ChunkReadOptions {
   limit?: number;
-  /** Opaque cursor from the preceding page. */
+  /** Opaque cursor from the preceding page, valid for the same table identity and block schema version. */
   after?: string;
-  /** Permit the server to scan when it cannot use an index. */
+  /** Permit a scan when the server cannot use an index. Required on each page of a scan. */
   allowScan?: boolean;
 }
 
@@ -855,6 +855,7 @@ export interface ChunkBlockRangeOptions extends ChunkReadOptions, ChunkAreaScale
   limit?: number;
   /** Chunk cursor from the preceding page, even when that page returned no chunks. */
   after?: { cx: ChunkAxis; cy: ChunkAxis; cz?: ChunkAxis };
+  /** Permit scan fallback for a filtered rectangle when an index cannot serve the page. */
   allowScan?: boolean;
 }
 

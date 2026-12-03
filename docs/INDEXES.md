@@ -1,10 +1,8 @@
 # Find blocks by value
 
-For a text or bytes index, `createIndex(table, name, column, { prefix: 16 })` indexes the first 16 bytes. Prefix lengths range from 1 through 256 bytes. During an online build, `describe()` reports `state: "building"` with `chunksDone` and the server's estimate `chunksTotal`.
+Use a secondary index to find present blocks by a fixed-width, text or bytes block column. Creating or dropping an index requires ADMIN on the table. Before the first index, a server administrator with ADMIN on `*` must enable `secondary_indexes`.
 
-Use `getBlocksInRange(range, undefined, options)` for an unfiltered block box. Both range methods accept `scale` and `reduction`. Use `getBlocksInRangeUnpaged(range, where?, options?)` to read the entire box in one response under the server's unpaged bounds. Supply `limit` and `after` only to the paged method.
-
-Use a secondary index to find present blocks by a fixed-width column. Creating or dropping an index requires ADMIN on the table. A server administrator with ADMIN on `*` can enable `secondary_indexes` before creating the first index.
+Fixed-width index keys can be at most 256 bytes, so `bits(2048)` fits. Use `prefix` only for text or bytes. These column types require an integer prefix from 1 through 256 bytes. For example, `createIndex(table, name, column, { prefix: 16 })` indexes up to the first 16 bytes of each value. The server uses bytewise ordering and checks the full value when it rechecks a prefix-index candidate.
 
 Run this after creating `world_js` in the [first write and read](../README.md#first-write-and-read) example.
 
@@ -28,11 +26,23 @@ do {
 0n 0n { id: 42, light: 7 }
 ```
 
-Lookup methods require the `block_value_lookup` HELLO feature. Put the preferred indexed comparison first among the condition's top-level AND terms. The server checks the whole condition on its candidates. If it cannot use an index, the call fails unless you pass `allowScan: true`. A transaction uses scans of its snapshot and staged writes, and needs that permission.
+## Table-wide lookups
 
-Each row has exact bigint coordinates, including `z` on a 3D table, and a `values` object. The limit is 1 through 1024 rows. Pass the opaque `after` cursor back with the same filter, arguments and options while `more` is true, even after an empty page. If the index that served an earlier page becomes unavailable, restart at the first page. A cursor names an order in the selected index or scan. Outside a transaction each page can see later commits. Call `describe(table)` to pick up columns added by another client when you want the default projection to include them.
+`getBlocksByValue` requires the `block_value_lookup` feature advertised by HELLO. Put the preferred indexed term first in a top-level AND. A bare column compared with a literal or parameter, such as `id = $1`, can select an index. The server checks the whole condition on its candidates. Transactions can use an index and see their snapshot and staged writes. Read-only servers can use an index when its persisted coverage matches the visible chunk state. [Eligible predicates](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/blocks/block-value-lookups.md)
 
-For an inclusive rectangular block range, use `getBlocksInRange([[x0, y0], [x1, y1]], where, options)`. Include a third axis in both corners for a 3D table. It returns decoded chunk forms with only the matching blocks. Its limit counts chunk cells and its `after` cursor contains chunk coordinates. With the default connection options, the server permits coordinate scans within its ordinary area limits. With `helloOptions: { block_value_lookup: true }`, filtered rectangles spanning more than 16 chunk cells need a usable index or `allowScan: true`.
+Set `allowScan: true` on the first page if the server cannot use an index or if a transactional seek exceeds the candidate budget. The option sends `ALLOW SCAN` and still lets the server select an eligible index. A scan cursor requires `allowScan: true` on every page. An indexed cursor requires a usable plan on the same index slot and column with the same prefix length. If that plan is unavailable, restart from the first page with `allowScan: true` to permit a scan. Within a transaction, the same option lets a page that reaches the candidate budget continue as a scan in coordinate order.
+
+Each row has exact bigint coordinates, including `z` on a 3D table, and a `values` object. The limit is 1 through 1024 rows. Pass the opaque `after` cursor back with the same filter and arguments while `more` is true, even after an empty page. Continue transactional pages within the same transaction. Outside a transaction each page can see later commits.
+
+Scan and index cursors both bind to the table identity and block schema version. A block schema change, including adding a column unrelated to the filter, or a table replacement makes the server reject the old cursor with `INVALID_ARGUMENT`. Restart at the first page by omitting `after`. Call `describe(table)` to refresh the schema if you want the default projection to include columns added by another client.
+
+## Rectangular lookups
+
+Use `getBlocksInRange([[x0, y0], [x1, y1]], where, options)` for an inclusive rectangle. Include a third axis in both corners for a 3D table. It returns decoded chunk forms containing the matching blocks. Its limit counts chunk cells and `after` contains chunk coordinates. `getBlocksInRangeUnpaged(range, where?, options?)` reads the rectangle in one response under the server's unpaged bounds. Both methods accept `scale` and `reduction`. Supply `limit` and `after` only to the paged method.
+
+Filtered rectangles covering at most 16 chunk cells use coordinate scans. Larger filtered rectangles also scan by default. When `client.serverInfo()?.options?.block_value_lookup === true`, a larger filtered rectangle requires `allowScan: true` if no index qualifies, the selected index is unavailable, or the index plan exceeds its page bounds. Request the option with `helloOptions: { block_value_lookup: true }` or `helloOptionParameters: { block_value_lookup: Buffer.from([1]) }`. The 16-cell threshold applies to the entire rectangle even if `limit` is smaller. With either connection setting, passing `allowScan: true` for a larger rectangle allows the server to try an index and fall back to a scan. To read an unfiltered rectangle, pass `undefined` for `where` and omit `allowScan`.
+
+## Inspect or drop indexes
 
 `describe(table).indexes` reports each index's `name`, `column`, `prefix` and `state`. `prefix` is the configured byte count as a bigint, or null for an index without a prefix. During an online build the state is `"building"` and the definition includes `chunksDone` and `chunksTotal`. A published index has state `"ready"`. Catalog table events expose index definitions through `event.events[i].indexes` when the table has indexes. Use `dropIndex(table, name, { ifExists: true })` to remove a definition. With MONITOR, call `showConnections()` on a separate client to read `progress.chunksDone` and `progress.chunksTotal` while an index builds.
 

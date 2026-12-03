@@ -90,8 +90,32 @@ test("CREATE INDEX emits a byte prefix and DESCRIBE preserves online progress an
     assert.equal(schema.fenced, "recover me");
     assert.equal(schema.revision, null);
     assert.deepEqual(schema.indexes, [{ name: "by_h", column: "h", prefix: 16n, state: "building", chunksDone: 5n, chunksTotal: 6n }]);
-    await assert.rejects(pool.createIndex("t", "by_h", "h", { prefix: 257 }), /1 through 256/);
   } finally { await pool.close(); await server.close(); }
+});
+
+test("CREATE INDEX sends both prefix bounds and rejects invalid lengths before sending", async () => {
+  const server = await startFakeServer(({ line }) => {
+    switch (line) {
+      case "HELLO 3": return helloWith("secondary_indexes");
+      case "CREATE INDEX by_label ON t (label PREFIX 1)":
+      case "CREATE INDEX IF NOT EXISTS by_payload ON t (payload PREFIX 256)": return "+OK\r\n";
+      default: throw new Error(line);
+    }
+  });
+  const client = new ChunkClient({ port: server.port });
+  const pool = new ChunkPool({ port: server.port, maxConnections: 1 });
+  try {
+    await client.createIndex("t", "by_label", "label", { prefix: 1 });
+    await pool.createIndex("t", "by_payload", "payload", { ifNotExists: true, prefix: 256 });
+    for (const prefix of [-1, 0, 1.5, 257, NaN, Infinity]) {
+      await assert.rejects(client.createIndex("t", "by_label", "label", { prefix }), /1 through 256/);
+    }
+    await assert.rejects(pool.createIndex("t", "by_payload", "payload", { prefix: 257 }), /1 through 256/);
+    assert.deepEqual(server.requests.map(({ line }) => line).filter((line) => line.startsWith("CREATE INDEX")), [
+      "CREATE INDEX by_label ON t (label PREFIX 1)",
+      "CREATE INDEX IF NOT EXISTS by_payload ON t (payload PREFIX 256)",
+    ]);
+  } finally { await client.close(); await pool.close(); await server.close(); }
 });
 
 test("catalog replay forwards exact marker and progress pushes and invalidates pooled schemas", async () => {

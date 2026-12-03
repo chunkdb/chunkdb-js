@@ -15,7 +15,7 @@ Without one it fails locally; the client does not select an implicit table.
 `serverInfo()` exposes `connectionId`, `features`, applied `options`, `notApplied`, `idleTimeoutMs`, `limits` and `replication` when the server provides them.
 
 `client_name` and `statement_timeout_ms` are applied. With `write_tags` enabled, HELLO accepts `default_tag` as up to 256 bytes and reports the applied value as a Buffer in `serverInfo().options.default_tag`. Without the feature, `notApplied.default_tag.reason` is `feature_disabled`. Reconnect after activation to apply it.
-Set `helloOptions: { block_value_lookup: true }` to require an index or explicit scan permission for larger [rectangular block lookups](INDEXES.md). The applied Boolean is available as `serverInfo().options.block_value_lookup`.
+When `client.serverInfo()?.options?.block_value_lookup === true`, filtered rectangles covering more than 16 chunk cells require a usable index or explicit scan permission. Request the option with `helloOptions: { block_value_lookup: true }` or `helloOptionParameters: { block_value_lookup: Buffer.from([1]) }`. Table-wide lookups require a usable index or explicit scan permission with either connection setting. [Block lookups](INDEXES.md)
 Inspect `notApplied` before relying on an option, including an unknown option's `unknown_option` reason.
 `commandTimeoutMs` remains the client's independent reply timeout.
 
