@@ -18,9 +18,9 @@ const array = (...values: Buffer[]) => Buffer.concat([Buffer.from(`*${values.len
 const map = (fields: Record<string, Buffer>) => Buffer.concat([Buffer.from(`%${Object.keys(fields).length}\r\n`), ...Object.entries(fields).flatMap(([name, value]) => [bulk(name), value])]);
 const nil = Buffer.from("_\r\n"), bool = (value: boolean) => Buffer.from(value ? "#t\r\n" : "#f\r\n");
 
-function description(dims = 3): Buffer {
+function description(dims = 3, lifetime = epoch): Buffer {
   const column = (id: number, name: string, type: string, nullable: boolean, required: boolean, value: Buffer) => map({ id: integer(id), name: bulk(name), type: bulk(type), null: bool(nullable), required: bool(required), default: value });
-  return map({ table: bulk("space"), version: integer(7), epoch: bulk(epoch), dims: integer(dims),
+  return map({ table: bulk("space"), version: integer(7), epoch: bulk(lifetime), dims: integer(dims),
     columns: array(column(1, "n", "u8", false, false, integer(0))), chunk_columns: array(column(1, "title", "text(8)", true, true, nil)),
     chunk: dims === 3 ? array(integer(2), integer(2), integer(2)) : array(integer(2), integer(2)),
     large: dims === 3 ? array(integer(8), integer(8), integer(8)) : array(integer(8), integer(8)),
@@ -252,7 +252,8 @@ test("3D WATCH and slot filters retain all six bounds and reject ambiguous arity
     await client.createSlot("space", "reader", { area3D, columns: ["n"], noBefore: true, chunks: true });
     assert.equal(server.requests.at(-1)?.line, "CREATE SLOT 'reader' ON space AREA -1 -2 0 TO 3 4 0 COLUMNS n NO BEFORE CHUNKS");
     const watch = await client.watch("space", { area3D, columns: ["n"], chunks: true });
-    assert.equal(server.requests.at(-1)?.line, "WATCH space AREA -1 -2 0 TO 3 4 0 COLUMNS n CHUNKS");
+    assert.deepEqual(server.requests.slice(-3).map(({ line }) => line),
+      ["WATCH space AREA -1 -2 0 TO 3 4 0 COLUMNS n CHUNKS", "HELLO 3", "DESCRIBE space"]);
     await watch.close();
     const before = server.requests.length;
     await assert.rejects(client.watch("space", { area: { cx0: 0, cy0: 0, cx1: 1, cy1: 1 }, area3D }), /either two or three/);
@@ -301,3 +302,46 @@ test("filtered scan decoder reads after and allows empty pages", () => {
   const missing = parseReply(map({ chunks: array(), more: bool(false), epoch: bulk(epoch), position: integer(5), retained_deletion_floor: integer(2) }))!.reply;
   assert.throws(() => decodeChunkScanPage(layout, missing, options), /missing after/);
 });
+
+for (const pooled of [false, true]) {
+  test("simple scan refuses a 3D layout before dropping z on " + (pooled ? "a pool" : "a client"), async () => {
+    const server = await startFakeServer(({ line }) => {
+      if (line === "HELLO 3") return FAKE_HELLO;
+      if (line === "DESCRIBE space") return description(3);
+      return map({ chunks: array(...[0, 1].map((z) => array(integer(2), integer(3), integer(z), integer(z + 1)))),
+        more: bool(false), epoch: bulk(epoch), position: integer(2), retained_deletion_floor: integer(0) });
+    });
+    const options = { port: server.port, table: "space" };
+    const client = pooled ? await connectPool({ ...options, maxConnections: 1 }) : await connect(options);
+    try {
+      await assert.rejects(client.scanChunks(), /needs 3 coordinates/);
+      await assert.rejects(client.scanAllChunks({ limit: 1 }).next(), /needs 3 coordinates/);
+      assert.ok(!server.requests.some(({ line }) => line.startsWith("SCAN")));
+      assert.deepEqual((await client.scanChunks3D()).chunks.map(({ cz }) => cz), [0n, 1n]);
+    } finally { await client.close(); await server.close(); }
+  });
+
+  test("simple scan pins the first page epoch on " + (pooled ? "a pool" : "a client"), async () => {
+    let replaced = false;
+    const server = await startFakeServer(({ line }) => {
+      if (line === "HELLO 3") return FAKE_HELLO;
+      const lifetime = replaced ? "b".repeat(32) : epoch;
+      if (line === "DESCRIBE space") return description(2, lifetime);
+      return map({ chunks: array(array(integer(replaced ? 2 : 1), integer(3), integer(7))), more: bool(!replaced),
+        epoch: bulk(lifetime), position: integer(8), retained_deletion_floor: integer(4) });
+    });
+    const options = { port: server.port, table: "space" };
+    const client = pooled ? await connectPool({ ...options, maxConnections: 2 }) : await connect(options);
+    try {
+      const page = await client.scanChunks({ limit: 1 });
+      assert.deepEqual(page, { chunks: [{ cx: 1, cy: 3 }], more: true });
+      assert.deepEqual(JSON.parse(JSON.stringify(page)), page);
+      const iterator = client.scanAllChunks({ limit: 1 });
+      assert.deepEqual((await iterator.next()).value, { cx: 1, cy: 3 });
+      replaced = true;
+      // Even a fresh lease that sees the new schema must keep the old page's epoch.
+      client.clearSchemaCache("space");
+      await assert.rejects(iterator.next(), /another table epoch/);
+    } finally { await client.close(); await server.close(); }
+  });
+}

@@ -3,7 +3,7 @@ import {
   ChunkTimeoutError,
   isTransportError,
 } from "./errors.js";
-import { ChunkClient, kGroupLease, kPoolSchemaChanges } from "./client.js";
+import { ChunkClient, kGroupLease, kPoolReusable, kPoolSchemaChanges } from "./client.js";
 import { managedGroup } from "./managed-group.js";
 import { copyAreaPageArguments } from "./area-page.js";
 import { scanAllChunks, scanAllChunks3D } from "./chunk-scan.js";
@@ -13,7 +13,7 @@ import { ChunkRowMapper, kRowLayout, type ChunkRowDescription } from "./row-mapp
 import type { ChunkParameter, ChunkReply } from "./protocol.js";
 import type { TableLayout } from "./schema.js";
 import type { ChunkExpr } from "./conditions.js";
-import { RAW_BACKUP_STREAM, RAW_SESSION_STATEMENT, schemaChanges, unsupportedBackupStream } from "./statements.js";
+import { RAW_BACKUP_STREAM, RAW_PEER_STATEMENT, RAW_SESSION_STATEMENT, schemaChanges, unsupportedBackupStream } from "./statements.js";
 import { requestError } from "./values.js";
 import type {
   ChunkAggregateFunction,
@@ -266,7 +266,8 @@ export class ChunkPool {
       discard = isTransportError(error);
       throw error;
     } finally {
-      if (pin && await client[kGroupLease](false)) discard = true;
+      // Unfinished work stays bound to the leased session until the pool closes it.
+      if (pin && client[kPoolReusable]()) await client[kGroupLease](false);
       if (exclusive) client[kPoolSchemaChanges](false);
       await this.release(client, discard);
     }
@@ -275,7 +276,7 @@ export class ChunkPool {
   /** Executes one statement that can run on a shared connection. */
   async execute(statement: string, parameters: readonly ChunkParameter[] = []): Promise<ChunkReply> {
     if (RAW_BACKUP_STREAM.test(statement)) throw unsupportedBackupStream();
-    if (RAW_SESSION_STATEMENT.test(statement)) {
+    if (RAW_SESSION_STATEMENT.test(statement) || RAW_PEER_STATEMENT.test(statement)) {
       throw requestError("pool.execute requires a standalone statement; use a dedicated client for session statements", "EXECUTE");
     }
     const changed = schemaChanges(statement);
@@ -826,7 +827,7 @@ export class ChunkPool {
       return;
     }
 
-    if (discard || this.closing) {
+    if (discard || this.closing || !client[kPoolReusable]()) {
       this.clients.delete(client);
       const drained = this.drainClient(client);
       this.pumpWaiters();

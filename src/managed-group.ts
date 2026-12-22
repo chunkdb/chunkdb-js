@@ -1,10 +1,10 @@
 import timers from "node:timers/promises";
-import { ChunkConnectionError, ChunkProtocolError, ChunkRateLimitedError } from "./errors.js";
+import { ChunkBusyError, ChunkConnectionError, ChunkInternalError, ChunkInvalidArgumentError, ChunkProtocolError, ChunkRateLimitedError } from "./errors.js";
 import { unavailableEndpoint } from "./primary-discovery.js";
-import type { ChunkGroupInfo, ChunkGroupMember, ChunkManagedGroupOptions, ChunkReadPreference, ChunkReplicationGroup, ChunkServerInfo } from "./types.js";
+import type { ChunkManagedGroupOptions, ChunkReadPreference, ChunkReplicationGroup, ChunkReplicationGroupInfo, ChunkReplicationVoter, ChunkServerInfo } from "./types.js";
 import { parseChunkUri, resolveAddresses, type Endpoint } from "./uri.js";
 
-type Identity = Extract<ChunkGroupInfo, { state: "bootstrapped" }>;
+type Identity = Extract<ChunkReplicationGroupInfo, { state: "bootstrapped" }>;
 type Status = Extract<ChunkReplicationGroup, { state: "bootstrapped" }>;
 type Inspect = (hello: Identity, status: Status) => boolean;
 type Open = (address: Endpoint, inspect: Inspect) => Promise<ChunkServerInfo | null>;
@@ -33,6 +33,13 @@ function endpoint(uri: string): Endpoint {
   }
 }
 
+// One overloaded or damaged member must not hide the others. A member that
+// needs a restart answers replication_fenced to every statement, HELLO included.
+function unavailableMember(error: unknown): boolean {
+  return unavailableEndpoint(error) || error instanceof ChunkBusyError || error instanceof ChunkInternalError ||
+    error instanceof ChunkInvalidArgumentError && error.reason === "replication_fenced";
+}
+
 function sameGroup(first: Identity, next: Identity): boolean {
   return first.groupId === next.groupId && first.genesis === next.genesis && first.rosterDigest === next.rosterDigest;
 }
@@ -50,7 +57,7 @@ export class ManagedGroup {
   private readonly maxMs: number;
   readonly groupId?: string;
   private identity?: Identity;
-  private members = new Map<string, ChunkGroupMember & Endpoint>();
+  private members = new Map<string, ChunkReplicationVoter & Endpoint>();
   private addresses = new Map<string, string>();
   private term = 0n;
   private leader?: string;
@@ -66,7 +73,8 @@ export class ManagedGroup {
     if (!["leader", "follower", "prefer_follower", "any"].includes(this.readPreference)) {
       throw new TypeError('managedGroup.readPreference must be "leader", "follower", "prefer_follower" or "any"');
     }
-    this.maxReconnectAttempts = options.maxReconnectAttempts ?? 3;
+    // The default passes outlast an election timeout of up to two seconds.
+    this.maxReconnectAttempts = options.maxReconnectAttempts ?? 6;
     this.initialMs = options.initialReconnectDelayMs ?? 50;
     this.maxMs = options.maxReconnectDelayMs ?? 2000;
     if (!Number.isSafeInteger(this.maxReconnectAttempts) || this.maxReconnectAttempts < 0 ||
@@ -127,7 +135,7 @@ export class ManagedGroup {
     if (status.learners?.some((member) => voters.has(member.memberId))) return invalid("a voter cannot be a learner");
     const localVoter = voters.has(status.memberId);
     const localLearner = status.learners?.some((member) => member.memberId === status.memberId);
-    if (!localVoter && !localLearner && status.role !== "removed") return invalid("local member absent from group roster");
+    if (!localVoter && !localLearner && status.role !== "removed" && status.role !== "fenced") return invalid("local member absent from group roster");
     this.members = members;
     this.addresses = addresses;
     // HELLO binds the session to its term. An election between HELLO and
@@ -167,7 +175,7 @@ export class ManagedGroup {
           if (error instanceof ChunkRateLimitedError) {
             const previous = failures.limited;
             if (!previous || (error.retryAfterMs ?? 0n) > (previous.retryAfterMs ?? 0n)) failures.limited = error;
-          } else if (unavailableEndpoint(error)) cause = error;
+          } else if (unavailableMember(error)) cause = error;
           else throw error;
           return null;
         }

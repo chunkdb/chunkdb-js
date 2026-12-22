@@ -26,6 +26,7 @@ const AGGREGATE = "AGGREGATE";
 const AGGREGATE_FUNCTIONS = new Set(["count", "sum", "min", "max", "avg"]);
 
 export const RAW_SESSION_STATEMENT = /^[ \t]*(?:BEGIN|COMMIT|ROLLBACK|WATCH|UNWATCH|ACK|HELLO|AUTH)\b/i;
+export const RAW_PEER_STATEMENT = /^[ \t]*REPLICATION[ \t]+(?:HELLO|FETCH|VOTE|APPEND)\b/i;
 export const RAW_BACKUP_STREAM = /^[ \t]*BACKUP[ \t]+STREAM\b/i;
 
 export function unsupportedBackupStream(): ChunkProtocolError {

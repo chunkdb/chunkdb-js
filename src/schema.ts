@@ -1,6 +1,6 @@
 import { ChunkProtocolError } from "./errors.js";
 import type { ChunkReply } from "./protocol.js";
-import type { ChunkGroupInfo, ChunkGroupMember, ChunkReplicationGroup } from "./types.js";
+import type { ChunkReplicationGroup, ChunkReplicationGroupInfo, ChunkReplicationVoter, ChunkTableOptionValues } from "./types.js";
 import type { ChunkIndexDefinition, ChunkColumn, ChunkServerInfo, ChunkSize, ChunkTableSchema, ChunkValue, ChunkSchemaVersion, ChunkFeatureStatus, ChunkStatus, ChunkTableStatus, ChunkPosition } from "./types.js";
 import { formatColumnType, parseColumnType, valueFromReply } from "./values.js";
 
@@ -89,51 +89,56 @@ function groupFields(reply: ChunkReply, command: string): Map<string, ChunkReply
 }
 
 const MEMBER_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const GROUP_ROLES = ["leader", "follower", "candidate", "learner", "removed", "fenced"] as const;
 
-function groupInfo(entries: Map<string, ChunkReply>, command: string): ChunkGroupInfo {
-  const text = (key: string) => textOf(field(entries, key, command), key, command);
+function groupInfo(fields: Map<string, ChunkReply>, command: string): ChunkReplicationGroupInfo {
+  const text = (key: string) => textOf(field(fields, key, command), key, command);
   const state = text("state");
-  const writesFenced = booleanOf(field(entries, "writes_fenced", command), "writes_fenced", command);
-  const electionsFenced = booleanOf(field(entries, "elections_fenced", command), "elections_fenced", command);
-  if (state === "bootstrap_required" && writesFenced && electionsFenced) return { state, writesFenced, electionsFenced };
-  if (state !== "bootstrapped") throw malformed("invalid group state", command);
+  if (state === "standalone") return { state };
+  if (state !== "bootstrap_required" && state !== "bootstrapped") throw malformed("invalid replication group state", command);
+  const fences = {
+    writesFenced: booleanOf(field(fields, "writes_fenced", command), "writes_fenced", command),
+    electionsFenced: booleanOf(field(fields, "elections_fenced", command), "elections_fenced", command),
+  };
+  if (state === "bootstrap_required") {
+    if (!fences.writesFenced || !fences.electionsFenced) throw malformed("invalid replication group fences", command);
+    return { state, ...fences };
+  }
   const groupId = text("group_id"), memberId = text("member_id"), genesis = text("genesis"), rosterDigest = text("roster_digest");
   if (!/^[0-9a-f]{32}$/.test(groupId) || /^0+$/.test(groupId) || !MEMBER_ID.test(memberId) ||
       !/^[0-9a-f]{64}$/.test(genesis) || /^0+$/.test(genesis) || !/^[0-9a-f]{64}$/.test(rosterDigest)) {
-    throw malformed("invalid group identity", command);
+    throw malformed("invalid replication group identity", command);
   }
-  const info: ChunkGroupInfo = { state, writesFenced, electionsFenced, groupId, memberId, genesis, rosterDigest };
-  if (entries.has("term")) info.term = uint64Of(field(entries, "term", command), "term", command);
-  if (entries.has("role")) {
-    const role = text("role");
-    if (role !== "leader" && role !== "follower" && role !== "candidate" && role !== "learner" &&
-        role !== "removed" && role !== "fenced") throw malformed("invalid group role", command);
-    info.role = role;
-    info.leaderId = text("leader_id");
-    info.leaderEndpoint = text("leader_endpoint");
-    if (info.term === undefined || (info.leaderId !== "" && !MEMBER_ID.test(info.leaderId)) ||
-        (role === "leader" && (info.leaderId !== memberId || info.term === 0n))) {
+  const info: Extract<ChunkReplicationGroupInfo, { state: "bootstrapped" }> = { state, ...fences, groupId, memberId, genesis, rosterDigest };
+  if (fields.has("term")) info.term = uint64Of(field(fields, "term", command), "term", command);
+  if (fields.has("role")) {
+    const name = text("role"), role = GROUP_ROLES.find((known) => known === name);
+    if (role === undefined) throw malformed("invalid replication group role", command);
+    const leaderId = text("leader_id");
+    if (info.term === undefined || (leaderId !== "" && !MEMBER_ID.test(leaderId)) ||
+        (role === "leader" && (leaderId !== memberId || info.term === 0n))) {
       throw malformed("invalid election fields", command);
     }
+    Object.assign(info, { role, leaderId, leaderEndpoint: text("leader_endpoint") });
   }
-  if ((!writesFenced && (info.role !== "leader" || electionsFenced)) || (!electionsFenced && info.role === undefined)) {
-    throw malformed("invalid group fences", command);
+  if ((!info.writesFenced && (info.role !== "leader" || info.electionsFenced)) || (!info.electionsFenced && info.role === undefined)) {
+    throw malformed("invalid replication group fences", command);
   }
   return info;
 }
 
 export function parseReplicationGroup(reply: ChunkReply): ChunkReplicationGroup {
   const command = "SHOW REPLICATION GROUP";
-  const entries = groupFields(reply, command);
-  if (textOf(field(entries, "state", command), "state", command) === "standalone") return { state: "standalone" };
-  const info = groupInfo(entries, command);
-  const members = (key: string): ChunkGroupMember[] => {
-    const array = field(entries, key, command);
-    if (array.type !== "array" || array.items.length > 64) throw malformed(`invalid ${key}`, command);
+  const fields = groupFields(reply, command);
+  const info = groupInfo(fields, command);
+  if (info.state === "standalone") return info;
+  const members = (key: string): ChunkReplicationVoter[] => {
+    const roster = field(fields, key, command);
+    if (roster.type !== "array" || roster.items.length > 64) throw malformed(`invalid ${key}`, command);
     const seen = new Set<string>();
-    return array.items.map((item) => {
-      const values = groupFields(item, command);
-      const text = (name: string) => textOf(field(values, name, command), name, command);
+    return roster.items.map((entry) => {
+      const member = groupFields(entry, command);
+      const text = (name: string) => textOf(field(member, name, command), name, command);
       const memberId = text("member_id"), endpoint = text("endpoint"), peerUser = text("peer_user");
       if (!MEMBER_ID.test(memberId) || seen.has(memberId) || !/^[a-z_][a-z0-9_]{0,62}$/.test(peerUser)) {
         throw malformed(`invalid member in ${key}`, command);
@@ -143,15 +148,20 @@ export function parseReplicationGroup(reply: ChunkReply): ChunkReplicationGroup 
     });
   };
   const voters = members("voters");
-  if ((info.state === "bootstrap_required") !== (voters.length === 0)) throw malformed("invalid voter count", command);
-  const group: ChunkReplicationGroup = { ...info, voters };
-  if (entries.has("incoming_voters")) group.incomingVoters = members("incoming_voters");
-  if (entries.has("learners")) group.learners = members("learners");
-  if (entries.has("voted_for")) group.votedFor = textOf(field(entries, "voted_for", command), "voted_for", command);
-  for (const [key, name] of [["commit_term", "commitTerm"], ["commit_index", "commitIndex"],
-    ["last_term", "lastTerm"], ["last_index", "lastIndex"], ["applied_index", "appliedIndex"]] as const) {
-    if (entries.has(key)) group[name] = uint64Of(field(entries, key, command), key, command);
+  if ((info.state === "bootstrap_required") !== (voters.length === 0)) throw malformed("invalid voters", command);
+  const group: Exclude<ChunkReplicationGroup, { state: "standalone" }> = { ...info, voters };
+  if (fields.has("incoming_voters")) group.incomingVoters = members("incoming_voters");
+  if (fields.has("learners")) group.learners = members("learners");
+  if (fields.has("voted_for")) group.votedFor = textOf(field(fields, "voted_for", command), "voted_for", command);
+  // A log position is a term and an index. One without the other is malformed.
+  for (const [term, index, termName, indexName] of [["commit_term", "commit_index", "commitTerm", "commitIndex"],
+    ["last_term", "last_index", "lastTerm", "lastIndex"]] as const) {
+    if (!fields.has(term) && !fields.has(index)) continue;
+    if (info.state !== "bootstrapped") throw malformed("unexpected log position", command);
+    group[termName] = uint64Of(field(fields, term, command), term, command);
+    group[indexName] = uint64Of(field(fields, index, command), index, command);
   }
+  if (fields.has("applied_index")) group.appliedIndex = uint64Of(field(fields, "applied_index", command), "applied_index", command);
   return group;
 }
 
@@ -177,7 +187,8 @@ export function parseServerInfo(reply: ChunkReply): ChunkServerInfo {
     maxScanLimit: integer("max_scan_limit"),
     serverSignature: signature.type === "null" ? null : textOf(signature, "server_signature", command),
     ...(replication === undefined || role === undefined ? {} : { replication: { role,
-      readOnly: booleanOf(field(replication, "read_only", command), "read_only", command), ...(group && { group }) } }),
+      readOnly: booleanOf(field(replication, "read_only", command), "read_only", command),
+      ...(group && { group }) } }),
     ...(entries.has("connection_id") ? { connectionId: uint64Of(field(entries, "connection_id", command), "connection_id", command, false) } : {}),
     ...(entries.has("features") ? { features: stringArray(field(entries, "features", command), command) } : {}),
     ...(entries.has("options") ? { options: Object.fromEntries([...mapOf(field(entries, "options", command), command)].filter(([key]) => ["client_name", "statement_timeout_ms", "default_tag", "block_value_lookup"].includes(key)).map(([key, value]) => [key, optionValue(value, command, key)])) } : {}),
@@ -255,6 +266,7 @@ export function parseDescribe(reply: ChunkReply, command = "DESCRIBE"): TableLay
   const follower = options.has("follower");
   if (follower && !booleanOf(option("follower"), "follower", command)) throw malformed("follower must be true when present", command);
   const version = schemaVersionOf(field(entries, "version", command), command);
+  const slotMaxBytes = uint64Of(option("slot_max_bytes"), "slot_max_bytes", command);
   return {
     schema: {
       table: textOf(field(entries, "table", command), "table", command),
@@ -269,7 +281,7 @@ export function parseDescribe(reply: ChunkReply, command = "DESCRIBE"): TableLay
       columns: parsed.map(({ column }) => column),
       chunk,
       large,
-      options: {
+      options: withExactSlotBudget(slotMaxBytes, command, {
         durabilityMode: textOf(option("durability_mode"), "durability_mode", command),
         checkpointUpdates: integerOf(option("checkpoint_updates"), "checkpoint_updates", command),
         checkpointWalBytes: integerOf(option("checkpoint_wal_bytes"), "checkpoint_wal_bytes", command),
@@ -277,11 +289,11 @@ export function parseDescribe(reply: ChunkReply, command = "DESCRIBE"): TableLay
         checkpointCompression: textOf(option("checkpoint_compression"), "checkpoint_compression", command),
         varMaxChunkBytes: integerOf(option("var_max_chunk_bytes"), "var_max_chunk_bytes", command),
         feedBufferBytes: integerOf(option("feed_buffer_bytes"), "feed_buffer_bytes", command),
-        slotMaxBytes: integerOf(option("slot_max_bytes"), "slot_max_bytes", command),
+        slotMaxBytes: Number(slotMaxBytes),
         ...(follower ? { follower: true as const } : {}),
         ...(options.has("expire_column") ? { expireColumn: textOf(option("expire_column"), "expire_column", command) } : {}),
         ...(options.has("max_disk_bytes") ? { maxDiskBytes: uint64Of(option("max_disk_bytes"), "max_disk_bytes", command, false) } : {}),
-      },
+      }),
     },
     ids: parsed.map(({ id }) => id),
     ...(chunkColumnsReply !== undefined ? { chunkColumnIds: chunkParsed.map(({ id }) => id) } : {}),
@@ -439,5 +451,17 @@ export function checksOf(reply: ChunkReply, command: string): Array<{ name: stri
   return reply.items.map((item) => {
     const values = mapOf(item, command);
     return { name: textOf(field(values, "name", command), "check name", command), expression: textOf(field(values, "expression", command), "check expression", command) };
+  });
+}
+
+/** Keeps the schema readable when the number field cannot hold the budget, without returning a rounded value. */
+function withExactSlotBudget(exact: bigint, command: string, options: ChunkTableOptionValues): ChunkTableOptionValues {
+  if (exact <= BigInt(Number.MAX_SAFE_INTEGER)) return options;
+  // Not enumerable, so copying or printing the options does not throw.
+  return Object.defineProperty({ ...options, slotMaxBytesExact: exact }, "slotMaxBytes", {
+    enumerable: false,
+    get(): number {
+      throw new ChunkProtocolError("slotMaxBytes exceeds Number.MAX_SAFE_INTEGER; read slotMaxBytesExact", { phase: "protocol", command });
+    },
   });
 }

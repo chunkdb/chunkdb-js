@@ -8,6 +8,7 @@ import { ChunkClient, ChunkConnectionError, ChunkPool, ChunkProtocolError, Chunk
 import { ReplyReader } from "../src/protocol";
 import { describeReply, FAKE_HELLO, startFakeServer, watchPosition } from "./fake-server";
 import { testTlsPem } from "./tls-cert";
+import { array, extendMap, integer, NULL, push } from "./wire-fixtures";
 
 const EPOCH = "0123456789abcdef0123456789abcdef";
 const bulk = (text: string) => `$${Buffer.byteLength(text)}\r\n${text}\r\n`;
@@ -202,7 +203,7 @@ test("WATCH fallback keeps projected column IDs and order after a rename", async
   const server = await startFakeServer(({ line }) => {
     if (line === "HELLO 3") return FAKE_HELLO;
     if (line === "DESCRIBE t") {
-      return ++descriptions === 1 ? describeReply("u8") : describeReply("u64")
+      return ++descriptions <= 2 ? extendMap(describeReply("u8"), { epoch: bulk(EPOCH) }) : describeReply("u64")
         .replace(`${bulk("version")}:1`, `${bulk("version")}:2`).replace(bulk("h"), bulk("renamed"));
     }
     if (line === "WATCH t COLUMNS h, id") return watchPosition(EPOCH, 1) +
@@ -218,7 +219,7 @@ test("WATCH fallback keeps projected column IDs and order after a rename", async
       assert.equal(event.kind, "change");
       assert.deepEqual(event.blocks[0].after, { renamed: 9007199254740993n, id: 3 });
       assert.deepEqual(Object.keys(event.blocks[0].after!), ["renamed", "id"]);
-      assert.equal(descriptions, 2);
+      assert.equal(descriptions, 3);
     } finally { await watch.close(); }
   } finally { await client.close(); await server.close(); }
 });
@@ -240,7 +241,7 @@ test("WATCH returns the server error for an unknown projected column", async () 
 test("WATCH refuses a projected column added after its description", async () => {
   const server = await startFakeServer(({ line }) => {
     if (line === "HELLO 3") return FAKE_HELLO;
-    if (line === "DESCRIBE t") return describeReply("u8");
+    if (line === "DESCRIBE t") return extendMap(describeReply("u8"), { epoch: bulk(EPOCH) });
     if (line === "WATCH t COLUMNS added, id") return watchPosition(EPOCH, 1);
     if (line === "UNWATCH") return "+OK\r\n";
     throw new Error(line);
@@ -616,6 +617,7 @@ for (const kind of ["schema", "resync"] as const) {
 }
 
 const rateLimitedAck = "-ERR RATE_LIMITED reason=statements_per_sec retry_after_ms=7 limited\r\n";
+const busyAck = "-ERR BUSY reason=user_admission_memory allocation refused\r\n";
 
 test("a rate-limited ACK on a resumable slot is reported once and the stream continues", async () => {
   const server = await startFakeServer(({ line }) => {
@@ -644,7 +646,7 @@ test("a rate-limited ACK on a resumable slot is reported once and the stream con
   } finally { await client.close(); await server.close(); }
 });
 
-for (const refusal of ["-ERR INVALID_ARGUMENT rejected ACK\r\n", rateLimitedAck]) {
+for (const refusal of ["-ERR INVALID_ARGUMENT rejected ACK\r\n", rateLimitedAck, busyAck]) {
   test(`an ACK ${refusal.split(" ")[1]} during close cannot consume the UNWATCH acknowledgment`, async () => {
     const received = deferred(); const rejected = deferred();
     const server = await startFakeServer(async ({ line }) => {
@@ -734,5 +736,77 @@ test("ordinary WATCH rejects ACK locally and retains its stream", async () => {
     const watch = await client.watch("t"); await assert.rejects(watch.ack(1n), ChunkProtocolError);
     assert.equal((await watch.next()).value.kind, "change"); await watch.close();
     assert.equal(server.requests.some(({ line }) => line.startsWith("ACK ")), false);
+  } finally { await client.close(); await server.close(); }
+});
+
+test("WATCH refuses two same-type renames during setup before exposing a projected push", async () => {
+  let opened = false;
+  const server = await startFakeServer(({ line }) => {
+    if (line === "HELLO 3") return FAKE_HELLO;
+    if (line === "DESCRIBE t") {
+      const initial = describeReply("u10");
+      const renamed = initial.replace(bulk("name") + bulk("id"), bulk("name") + bulk("c"))
+        .replace(bulk("name") + bulk("h"), bulk("name") + bulk("id"))
+        .replace(bulk("version") + integer(1), bulk("version") + integer(3));
+      return extendMap(opened ? renamed : initial, { epoch: bulk(EPOCH) });
+    }
+    if (line === "WATCH t COLUMNS id") {
+      opened = true;
+      const row = array(integer(0), integer(0), NULL, array(integer(7)));
+      return watchPosition(EPOCH, 3) + push(bulk("change"), bulk(EPOCH), integer(4), integer(1), NULL, integer(3), array(row), NULL, NULL, array());
+    }
+    throw new Error(line);
+  });
+  const client = new ChunkClient({ port: server.port });
+  try {
+    await assert.rejects(client.watch("t", { columns: ["id"] }), /projected schema changed/);
+    assert.deepEqual(server.requests.map(({ line }) => line), ["HELLO 3", "DESCRIBE t", "WATCH t COLUMNS id", "HELLO 3", "DESCRIBE t"]);
+  } finally { await client.close(); await server.close(); }
+});
+
+test("drained WATCH bounds schema history and fails closed on an evicted, unavailable layout", async () => {
+  const updates = Array.from({ length: 100 }, (_, i) => schema(i + 2, "u8").replace(bulk("h"), bulk(i % 2 ? "h" : "renamed")));
+  let describes = 0;
+  const server = await startFakeServer(({ line }) => {
+    if (line === "HELLO 3") return FAKE_HELLO;
+    if (line === "DESCRIBE t") {
+      return describeReply("u8").replace(bulk("version") + integer(1), bulk("version") + integer(++describes === 1 ? 1 : 101));
+    }
+    if (line === "WATCH t") return watchPosition(EPOCH, 1) + updates.join("") + change(102, 101) + change(103, 2);
+    throw new Error(line);
+  });
+  const client = new ChunkClient({ port: server.port });
+  try {
+    const watch = await client.watch("t");
+    try {
+      for (let i = 0; i < updates.length; i++) assert.equal((await watch.next()).value.kind, "schema");
+      assert.equal((await watch.next()).value.kind, "change");
+      assert.ok(watch["schemas"].size <= 8);
+      await assert.rejects(watch.next(), /schema version 2 is unavailable/);
+      assert.equal(describes, 2);
+    } finally { await watch.close(); }
+  } finally { await client.close(); await server.close(); }
+});
+
+for (const resumable of [true, false]) test("BUSY admission rejects only the outstanding ACK on " + (resumable ? "a resumable" : "a plain") + " watch", async () => {
+  const server = await startFakeServer(({ line }) => {
+    if (line === "HELLO 3") return FAKE_HELLO;
+    if (line === "DESCRIBE t") return describeReply("u8");
+    if (line === "WATCH t SLOT 'consumer'") return watchPosition(EPOCH, 1) + change(2);
+    if (line === "ACK 2") return busyAck + change(3);
+    if (line === "UNWATCH") return "+OK\r\n";
+    throw new Error(line);
+  });
+  const client = new ChunkClient({ port: server.port });
+  try {
+    const watch = resumable ? await client.watchResumable("t", { slot: "consumer" }) : await client.watch("t", { slot: "consumer" });
+    try {
+      const first = (await watch.next()).value;
+      if ("assignment" in watch) await watch.ack(first.position.revision);
+      else await watch.ack(first.position);
+      await assert.rejects(watch.next(), { command: "ACK", serverCode: "BUSY", reason: "user_admission_memory" });
+      assert.equal((await watch.next()).value.position.revision, 3n);
+      assert.equal(server.requests.filter(({ line }) => line.startsWith("WATCH ")).length, 1);
+    } finally { await watch.close(); }
   } finally { await client.close(); await server.close(); }
 });

@@ -48,7 +48,9 @@ chunks://bot@db-a.example:4242,[2001:db8::2]:4242/world
 
 Call `await client.connect()` to open the configured target.
 
-`addresses` replaces URI addresses and cannot be combined with the `host` or `port` options. With one address, the client uses its usual single-server connection behavior. With several addresses, set the table in the URI path or `table` option. A client or pool resolves this one table. Use a separate target for another independently promoted table. Table and replication watch methods resolve the table passed to the watch. Catalog watches resolve the connection's table to choose a source directory.
+`addresses` replaces URI addresses and cannot be combined with the `host` or `port` options. With one address, the client uses its usual single-server connection behavior. With several addresses, set the table in the URI path or `table` option. Data operations, including transaction calls and raw reads and writes, must target that table. Use a separate client or pool for each table. Table and replication watch methods resolve the table passed to the watch. Catalog watches resolve the connection's table to choose a source directory.
+
+Use a single address for `IF VERSION` (including `ifVersion` and `ifVersionParameter`), `cancel` and `killConnection`. A version belongs to one table epoch and a connection ID belongs to one running server. After a failover, read the current version or list the target server's connections again before using these operations.
 
 Discovery visits the addresses in order, with a separate authenticated HELLO and TLS identity check for each. TLS uses the hostname or IP of each address unless `tlsServerName` supplies a shared override. HELLO must advertise `failover` and report a writable access mode. The client skips follower-only servers. It uses `SHOW STATUS` to confirm that the named table is an unfenced primary with a reported epoch. Discovery requires MONITOR or ADMIN on `*` in addition to the grants needed by the application's statements. `serverInfo().replication` reports the HELLO directory role and `readOnly`. `showStatus().tables` entries expose the reported table `role` and `epoch`.
 
@@ -75,15 +77,23 @@ The client probes the seeds and learned voters, incoming voters and learners. It
 | `"prefer_follower"` | Follower or learner, falling back to the serving leader |
 | `"any"` | First eligible member, including a bootstrapped reader without election metadata |
 
-Follower and learner reads can lag. Writes, mixed transactions and unrecognized statements require a leader with both group fences clear. A server can still refuse a specific operation with `INVALID_ARGUMENT reason=replication_fenced`. For example, a leader accepting membership changes can still fence table writes. Groups without elections support reads with `"any"`. Use a direct connection to inspect a standalone server or an incomplete bootstrap.
+Follower and learner reads can lag. Writes, mixed transactions, `SHOW COMMIT` and unrecognized statements go to a leader with both group fences clear. A leader can still refuse a specific operation with `INVALID_ARGUMENT reason=replication_fenced`, for example a table write on a server that replicates membership changes only. The client returns that error without a retry. Groups without elections support reads with `"any"`. Use a direct connection to inspect a standalone server or an incomplete bootstrap.
 
-The client drains a pipeline before changing routes and refreshes cached schemas on the destination. A transaction stays on its original connection. `pool.withClient` pins the callback to one leader session, including its reads. If the session fails, end the callback and acquire another lease. Connection IDs belong to one member. Use a direct connection to that member for `cancel` and `killConnection`.
+One client can use every table of the group, and `ifVersion` works because the members share table epochs and chunk versions. The client drains a pipeline before changing routes and refreshes cached schemas on the destination. A transaction stays on its original connection. `pool.withClient` pins the callback to one leader session, including its reads. If the session fails, end the callback and acquire another lease. Connection IDs belong to one member. Use a direct connection to that member for `cancel`, `killConnection`, `promoteTable` and `REPLICATION` peer statements.
 
 Dedicated watches use the leader. A resumable watch stops with `ChunkProtocolError` if the replacement leader is a different member. Check the new source and open a new watch before continuing.
 
-After a disconnect, the next operation rediscovers the group. For an isolated statement refused before admission with `INVALID_ARGUMENT` and `reason=not_leader`, `stale_term` or `no_quorum`, the client reconnects and tries the operation once. This retry excludes transactions, session commands, explicit leases, concurrent requests and writes with unknown outcomes. An unanswered write can have applied. Check its outcome before issuing another write.
+After a disconnect, the next operation rediscovers the group. The client handles a managed write's error by its meaning:
 
-Discovery makes one pass plus up to `managedGroup.maxReconnectAttempts` additional passes (default 3). Set it to 0 to disable additional passes and automatic statement retry. The wait before reconnecting starts at `initialReconnectDelayMs` (50 ms) and doubles up to `maxReconnectDelayMs` (2000 ms), both inside `managedGroup`. A rate-limit hint above that ceiling surfaces the server error. `connectTimeoutMs` bounds each dial, login and probe together. `client.close()` cancels discovery and backoff.
+| Server error | Meaning | Client behavior |
+| --- | --- | --- |
+| `INVALID_ARGUMENT` with `reason=not_leader`, `stale_term` or `no_quorum` | Not applied | Rediscovers the group and sends an isolated statement once more. A second refusal is returned. |
+| `OUTCOME_UNKNOWN`, for example after a quorum timeout | May have been or still become applied | Never sends it again. The next operation rediscovers the group. |
+| Connection lost or `ChunkTimeoutError` after sending, with `retryClass` `"unknown_outcome"` | May have been applied | Never sends it again. |
+
+The retry excludes transactions, session commands, explicit leases and requests that overlapped in a pipeline. Each overlapped request keeps its own reply, and calls waiting behind it go to the next leader. A refusal can name the leader in `error.keys.leader_id` and `error.keys.leader_endpoint`. Treat them as hints: the client connects only to seeds and verified roster members. After an unknown outcome, read the affected state from the leader before you decide to write again. A read can still show the old state while the write is pending.
+
+Discovery makes one pass plus up to `managedGroup.maxReconnectAttempts` additional passes (default 6, which covers a usual election). Set it to 0 to disable additional passes and automatic statement retry. The wait before reconnecting starts at `initialReconnectDelayMs` (50 ms) and doubles up to `maxReconnectDelayMs` (2000 ms), both inside `managedGroup`. A rate-limit hint above that ceiling surfaces the server error. `connectTimeoutMs` bounds each dial, login and probe together. `client.close()` cancels discovery and backoff.
 
 ## Pipelining
 
@@ -136,13 +146,20 @@ try {
 ```
 
 `pool.withClient(fn)` lends one connection for several operations. Await the leased client's operations before returning from the callback.
+The pool discards the connection if the callback returns or throws with an open transaction, an active raw WATCH or unfinished requests. To reuse the connection, wait for a successful `COMMIT`, `ROLLBACK` or `UNWATCH` as appropriate.
 `pipelineDepth` and `pipelineBytes` apply to each leased connection.
 `pool.transaction(fn)` keeps one connection throughout the callback.
 `pool.execute()` accepts standalone statements. Use `pool.transaction()` and `pool.watch()` for those sessions, or open a dedicated client for raw session control.
 Pool schema methods and schema changes through `pool.execute()` wait for earlier leases to finish and hold later leases until the caches are invalidated.
 Use `pool.withClient(fn, { schemaChanges: true })` when a callback needs to change schemas or run migrations. It holds the pool exclusively until the callback finishes. Use the supplied client for all calls within that callback.
 Both `client.execute()` and `pool.execute()` refuse `BACKUP STREAM`. Use `backup(destination)` for server-side backup.
-Closing a client or pool is final; create a new instance afterward.
+Closing a client or pool is final. Create a new instance afterward.
+
+## Managed replication
+
+On a managed server, `client.serverInfo()?.replication?.group` reports the group state, write and election fences and available identity fields. Call `showReplicationGroup()` on a client or pool with MONITOR or ADMIN on `*`. A `standalone` server returns only its state. A group in `bootstrap_required` has an empty voter list. A `bootstrapped` group includes `groupId`, `memberId`, `genesis`, `rosterDigest` and `voters`. When log fetch or elections are available, `commitTerm` and `commitIndex` are exact bigint values. With elections, both views add `term`, `role`, `leaderId` and `leaderEndpoint`, and `showReplicationGroup()` adds `votedFor`, `lastTerm`, `lastIndex` and `appliedIndex`. It lists `learners` and `incomingVoters` once the group has learners or elections. A group without elections can report `term` alone. To route by this state, use [group discovery](#managed-replication-groups).
+
+Peer commands require a dedicated, single-address client with verified TLS and `channelBinding: "require"`. Pools and leased clients reject them. Use raw `execute` for `REPLICATION HELLO`, verify the receiving member and group identity, and check `log_fetch` before sending `REPLICATION FETCH`. Read all fragments on that connection and close it when done. After a disconnect, repeat admission and restart an incomplete entry at offset zero. See the [replication group protocol](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/replication-group.md).
 
 ## HELLO parameters
 
@@ -208,6 +225,7 @@ On TLS 1.2 a server certificate signed with Ed25519 or Ed448 defines no binding,
 | `ChunkSchemaMismatchError` | Re-read the schema; `currentSchemaVersion` identifies its current layout. |
 | `ChunkConflictError` | The transaction helper reruns its callback; inspect `reason`. |
 | `ChunkConditionFailedError` | Re-read state before deciding on another conditional write. |
+| `ChunkReturningDecodeError` | Inspect `applied`, `version` and `rawRows` before deciding what to do. Repeating an applied write can duplicate its effect. |
 | `ChunkBusyError`, `ChunkDiskFullError`, `ChunkRateLimitedError` | Back off before retrying; inspect `retryAfterMs` when present. |
 | `ChunkOutcomeUnknownError` | Reconcile the write's outcome before deciding whether to retry; a transport error with `retryClass` `"unknown_outcome"` asks the same. |
 | `ChunkMigrationMismatchError` | Keep the recorded migration name and statement unchanged. |

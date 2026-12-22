@@ -28,6 +28,7 @@ type Group = {
   fenced?: boolean;
   modify?: (member: Member, hello: boolean, entries: Record<string, string>) => void;
   respond?: (member: Member, line: string, socket: Socket) => string | null | undefined;
+  greet?: (member: Member) => string | undefined;
 };
 
 async function group(t: TestContext, leader: Member | "" = "b") {
@@ -60,6 +61,8 @@ async function group(t: TestContext, leader: Member | "" = "b") {
     const logins = new WeakMap<Socket, ReturnType<typeof scramResponder>>();
     servers[member] = await startFakeServer((request, socket) => {
       const { line } = request;
+      const greeting = line.startsWith("HELLO") ? state.greet?.(member) : undefined;
+      if (greeting !== undefined) return greeting;
       if (line.startsWith("HELLO")) logins.set(socket, scramResponder("bot", "secret"));
       const login = logins.get(socket)!(request);
       if (login !== null) {
@@ -148,7 +151,8 @@ test("a membership-only server can serve any reads, never leader statements", as
   assert.deepEqual(lines("b"), []);
 });
 
-for (const reason of ["stale_term", "not_leader", "no_quorum"]) {
+for (const reason of ["stale_term", "no_quorum", "not_leader", "not_leader leader_id= leader_endpoint=",
+  "not_leader leader_id=b leader_endpoint=chunks://untrusted.invalid:4242/"]) {
   test(`a confirmed ${reason} refusal gets a fresh leader session and one new write`, async (t) => {
     const { state, options, lines } = await group(t, "a");
     state.respond = (member, line) => {
@@ -383,14 +387,53 @@ test("transport loss and OUTCOME_UNKNOWN never replay a write, and learned membe
   assert.deepEqual(lines("b"), ["SET BLOCK 1 0 IN t h = 2"]);
 });
 
-test("a refused pipeline preserves the unknown outcome of later writes and never replays them", { timeout: 5000 }, async (t) => {
+test("a refused pipeline drains with a definite reply for each request before the next leader gets work", { timeout: 5000 }, async (t) => {
   const { state, options, lines } = await group(t, "a");
   state.respond = (member, line) => {
+    if (member !== "a" || !line.startsWith("SET BLOCK")) return;
+    if (state.leader === "a") {
+      state.leader = "b";
+      state.term++;
+    }
+    return refused("stale_term");
+  };
+  const client = new ChunkClient({ ...options, pipelineDepth: 2 });
+  t.after(() => client.close());
+  const write = (x: number) => client.execute(`SET BLOCK ${x} 0 IN t h = 1`);
+  const [first, second, third] = await Promise.allSettled([write(1), write(2), write(3)]);
+  for (const result of [first, second]) {
+    assert.ok(result.status === "rejected" && result.reason instanceof ChunkInvalidArgumentError);
+    assert.equal(result.reason.reason, "stale_term");
+  }
+  assert.equal(third.status, "fulfilled");
+  assert.deepEqual(lines("a"), ["SET BLOCK 1 0 IN t h = 1", "SET BLOCK 2 0 IN t h = 1"]);
+  assert.deepEqual(lines("b"), ["SET BLOCK 3 0 IN t h = 1"]);
+});
+
+test("calls waiting behind a retried write run after it on the new leader", { timeout: 5000 }, async (t) => {
+  const { state, options, lines } = await group(t, "a");
+  state.respond = (member, line) => {
+    if (member !== "a" || !line.startsWith("SET BLOCK")) return;
+    state.leader = "b";
+    state.term++;
+    return refused("not_leader");
+  };
+  const client = new ChunkClient({ ...options, pipelineDepth: 1 });
+  t.after(() => client.close());
+  await Promise.all([1, 2, 3].map((x) => client.execute(`SET BLOCK ${x} 0 IN t h = 1`)));
+  assert.deepEqual(lines("a"), ["SET BLOCK 1 0 IN t h = 1"]);
+  assert.deepEqual(lines("b"), [1, 2, 3].map((x) => `SET BLOCK ${x} 0 IN t h = 1`));
+});
+
+test("a connection lost behind a refusal leaves later writes unknown and never replays them", { timeout: 5000 }, async (t) => {
+  const { state, options, lines } = await group(t, "a");
+  state.respond = (member, line, socket) => {
     if (member === "a" && line.startsWith("SET BLOCK 1")) return null;
     if (member === "a" && line.startsWith("SET BLOCK 2")) {
       state.leader = "b";
       state.term++;
-      return refused("not_leader");
+      socket.end(refused("not_leader"));
+      return null;
     }
   };
   const client = new ChunkClient(options);
@@ -403,6 +446,151 @@ test("a refused pipeline preserves the unknown outcome of later writes and never
   assert.deepEqual(lines("b"), []);
   assert.equal(await client.ping(), "PONG");
   assert.deepEqual(lines("b"), ["PING"]);
+});
+
+for (const reason of ["quorum_timeout", "leader_changed", "storage", "not_leader"]) {
+  test(`an unknown quorum outcome with reason ${reason} is sent once by clients, pools and transactions`, async (t) => {
+    const { state, options, lines } = await group(t, "a");
+    const unknown = `-ERR OUTCOME_UNKNOWN stage=replication_quorum reason=${reason} the write may still commit\r\n`;
+    state.respond = (_, line) => {
+      if (line.startsWith("SET BLOCK 9")) return "_\r\n";
+      if (!line.startsWith("SET BLOCK") && line !== "COMMIT") return;
+      state.leader = state.leader === "a" ? "b" : "a";
+      state.term++;
+      return unknown;
+    };
+    const expected = (error: unknown) => error instanceof ChunkOutcomeUnknownError &&
+      error.stage === "replication_quorum" && error.reason === reason;
+    const client = new ChunkClient(options), pool = new ChunkPool({ ...options, maxConnections: 1 });
+    t.after(() => client.close());
+    t.after(() => pool.close());
+    const writes = () => lines("a").concat(lines("b")).filter((line) => /^SET BLOCK [12]|^COMMIT/.test(line));
+    await assert.rejects(client.setBlock(1, 0, { h: 1 }), expected);
+    assert.equal(writes().length, 1);
+    await assert.rejects(pool.setBlock(2, 0, { h: 1 }), expected);
+    assert.equal(writes().length, 2);
+    let attempts = 0;
+    await assert.rejects(client.transaction(async (tx) => {
+      attempts++;
+      await tx.setBlock(9, 0, { h: 1 });
+    }), expected);
+    assert.equal(attempts, 1);
+    assert.equal(writes().length, 3);
+    assert.equal(await client.ping(), "PONG");
+    assert.equal(lines(state.leader as Member).at(-1), "PING");
+  });
+}
+
+test("a follower that refuses a statement for its leader sends it there once unless reads must stay on followers", async (t) => {
+  const { state, options, lines } = await group(t);
+  state.respond = (member, line) => {
+    if (line === "SHOW SLOTS") return member === "a" ? refused("not_leader leader_id=b") : "*0\r\n";
+    if (line.startsWith("SHOW COMMIT")) return "_\r\n";
+    return undefined;
+  };
+  const strict = new ChunkClient({ ...options, managedGroup: { ...fast, readPreference: "follower" } });
+  t.after(() => strict.close());
+  await assert.rejects(strict.execute("SHOW SLOTS"), (error) =>
+    error instanceof ChunkInvalidArgumentError && error.keys.leader_id === "b");
+  assert.deepEqual([lines("a"), lines("b")], [["SHOW SLOTS"], []]);
+  // A lagging member may not know a recent commit.
+  await strict.execute("SHOW COMMIT $1", [Buffer.alloc(16)]);
+  assert.deepEqual([lines("a"), lines("b")], [["SHOW SLOTS"], ["SHOW COMMIT $1"]]);
+  const flexible = new ChunkClient({ ...options, managedGroup: { ...fast, readPreference: "prefer_follower" } });
+  t.after(() => flexible.close());
+  assert.deepEqual(await flexible.execute("SHOW SLOTS"), { type: "array", items: [] });
+  assert.equal(await flexible.ping(), "PONG");
+  assert.deepEqual([lines("a"), lines("b")], [["SHOW SLOTS", "SHOW SLOTS", "PING"], ["SHOW COMMIT $1", "SHOW SLOTS"]]);
+});
+
+for (const refusal of ["INVALID_ARGUMENT reason=replication_fenced restart required", "BUSY reason=handshake_limit too many handshakes",
+  "INTERNAL reason=internal damaged log"]) {
+  test(`a member that answers HELLO with ${refusal.split(" ")[0]} does not hide the leader`, async (t) => {
+    const { state, options, lines, address } = await group(t);
+    state.greet = (member) => member === "a" ? `-ERR ${refusal}\r\n` : undefined;
+    const client = new ChunkClient({ ...options, addresses: [address("a"), address("b")] });
+    t.after(() => client.close());
+    assert.equal(await client.setBlock(1, 0, { h: 1 }), 7n);
+    assert.deepEqual([lines("a"), lines("b")], [[], ["DESCRIBE t", "SET BLOCK 1 0 IN t h = $1"]]);
+  });
+}
+
+test("a fenced former voter outside the roster does not hide the leader", async (t) => {
+  const { state, options, lines, roster } = await group(t);
+  state.modify = (member, hello, entries) => {
+    if (member === "a") Object.assign(entries, { role: bulk("fenced"), elections_fenced: flag(true) });
+    if (!hello && member === "a") Object.assign(entries, { voters: roster(["b"]) });
+  };
+  const client = new ChunkClient(options);
+  t.after(() => client.close());
+  assert.equal(await client.ping(), "PONG");
+  assert.deepEqual([lines("a"), lines("b")], [[], ["PING"]]);
+});
+
+test("a statement fenced on a serving leader is not retried and keeps the leased session", async (t) => {
+  const { state, options, lines, servers } = await group(t);
+  state.respond = (_, line) => line.startsWith("CREATE USER") ? refused("replication_fenced") : undefined;
+  const pool = new ChunkPool({ ...options, maxConnections: 1 });
+  t.after(() => pool.close());
+  await pool.withClient(async (client) => {
+    const opened = servers.b.connections;
+    await assert.rejects(client.execute("CREATE USER x VERIFIER 'v'"), { reason: "replication_fenced" });
+    assert.equal(await client.ping(), "PONG");
+    assert.equal(servers.b.connections, opened);
+  });
+  assert.deepEqual(lines("b"), ["CREATE USER x VERIFIER 'v'", "PING"]);
+});
+
+test("a group routes every table and its versions, but no statement bound to one server", async (t) => {
+  const { state, options, lines } = await group(t);
+  state.respond = (_, line) => line === "DESCRIBE u" ? describeReply("u16") : undefined;
+  const client = new ChunkClient(options);
+  t.after(() => client.close());
+  assert.equal(await client.setBlock(1, 0, { h: 1 }, { table: "u", ifVersion: 6n }), 7n);
+  assert.deepEqual(lines("b"), ["DESCRIBE u", "SET BLOCK 1 0 IN u h = $1 IF VERSION 6"]);
+  await assert.rejects(client.cancel(1n), /direct, single-address/);
+  await assert.rejects(client.killConnection(1n), /direct, single-address/);
+  for (const statement of ["REPLICATION HELLO 'g' 'm' 'a' 'b'", "REPLICATION FETCH 0 0", "REPLICATION VOTE 'i' 1 0 0 'p'", "REPLICATION APPEND 'i' 1 0 0 'p' 0"]) {
+    await assert.rejects(client.execute(statement), /direct, single-address/);
+  }
+  assert.equal(lines("b").length, 2);
+});
+
+test("watch setup verifies its projection on the member that serves the stream", { timeout: 5000 }, async (t) => {
+  const { state, options, lines } = await group(t);
+  const described = describeReply("u16").replace(/^%6/, "%7") + bulk("epoch") + bulk(epoch);
+  state.respond = (_, line) => {
+    if (line.startsWith("WATCH")) {
+      state.leader = "a"; // A new discovery would now verify against another member.
+      state.term++;
+      return watchPosition(epoch, 4);
+    }
+    return line === "DESCRIBE t" ? described : undefined;
+  };
+  const client = new ChunkClient(options);
+  t.after(() => client.close());
+  const watch = await client.watch("t", { columns: ["h"] });
+  await watch.close();
+  assert.deepEqual(lines("a"), []);
+  assert.deepEqual(lines("b").filter((line) => line !== "UNWATCH"), ["DESCRIBE t", "WATCH t COLUMNS h", "DESCRIBE t"]);
+});
+
+test("contradictory election fields are malformed", async (t) => {
+  const { state, options } = await group(t);
+  const client = new ChunkClient({ ...options, managedGroup: { maxReconnectAttempts: 0 } });
+  t.after(() => client.close());
+  for (const [name, value, message] of [
+    ["role", bulk("witness"), /role/], ["leader_id", bulk("a"), /election fields/], ["term", ":0\r\n", /election fields/],
+    ["elections_fenced", flag(true), /fences/], ["last_term", undefined, /last_term/], ["learners", bulk("a"), /learners/],
+    ["applied_index", bulk("6"), /applied_index/],
+  ] as const) {
+    state.modify = (member, _, entries) => {
+      if (member !== "b") return;
+      if (value === undefined) delete entries[name];
+      else if (name in entries) entries[name] = value;
+    };
+    await assert.rejects(client.ping(), (error) => error instanceof ChunkProtocolError && message.test(error.message), name);
+  }
 });
 
 test("a pool refreshes idle sessions while an explicit lease never follows a redirect", async (t) => {

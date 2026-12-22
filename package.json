@@ -1,6 +1,6 @@
 {
   "name": "@chunkdb/client",
-  "version": "1.2.0",
+  "version": "2.0.0-dev.0",
   "description": "Official Node.js and TypeScript client for chunkdb.",
   "keywords": [
     "chunkdb",
@@ -49,6 +49,7 @@
     "build": "npm run clean && tsc -p tsconfig.build.json && tsup --config tsup.config.ts",
     "test": "npm run test:unit && npm run test:integration",
     "test:types": "tsc -p test/nodenext/tsconfig.json",
+    "test:packed": "tsx test/packed.ts",
     "test:check-tests": "tsc -p tsconfig.test.json",
     "test:unit": "npm run test:check-tests && tsx --test test/uri.test.ts test/primary-discovery.test.ts test/managed-group.test.ts test/scram.test.ts test/channel-binding.test.ts test/protocol.test.ts test/values.test.ts test/chunk-form.test.ts test/chunk-sections.test.ts test/chunk-model-network.test.ts test/area-page.test.ts test/client.test.ts test/pipeline.test.ts test/transaction.test.ts test/pool.test.ts test/server-harness.test.ts test/watch.test.ts test/resumable-watch.test.ts test/row-mapper.test.ts test/slots.test.ts test/migrations.test.ts test/connection-errors.test.ts test/protocol-contract.test.ts test/connection-controls.test.ts test/error-classes.test.ts test/statements.test.ts test/secondary-indexes.test.ts test/block-lookup.test.ts test/slot-members.test.ts test/write-tags.test.ts test/promotion.test.ts test/archive-status.test.ts",
     "test:server": "node scripts/build-test-server.mjs",

@@ -1,4 +1,5 @@
 import type { ChunkErrorPhase, ChunkMigration, ChunkMigrationResult, ChunkPosition } from "./types.js";
+import type { ChunkReply } from "./protocol.js";
 
 export type ChunkRetryClass = "reread" | "rerun" | "backoff" | "unknown_outcome" | "fatal";
 
@@ -123,6 +124,14 @@ export class ChunkSlotAckUnconfirmedError extends ChunkConnectionError {
 export class ChunkTimeoutError extends ChunkError {}
 
 export class ChunkProtocolError extends ChunkError {}
+
+/** The server confirmed the statement outcome, but its RETURNING rows could not be decoded. */
+export class ChunkReturningDecodeError extends ChunkProtocolError {
+  constructor(command: string, readonly applied: boolean, readonly version: bigint | null,
+    readonly rawRows: readonly ChunkReply[], cause: unknown) {
+    super("could not decode " + command + " RETURNING rows after a confirmed reply", { phase: "protocol", command, cause });
+  }
+}
 
 export function isTransportError(error: unknown): error is ChunkConnectionError | ChunkTimeoutError | ChunkTlsError {
   return error instanceof ChunkConnectionError || error instanceof ChunkTimeoutError || error instanceof ChunkTlsError;

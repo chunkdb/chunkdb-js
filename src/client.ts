@@ -35,6 +35,7 @@ import {
   ChunkMigrationError,
   ChunkPermissionError,
   ChunkProtocolError,
+  ChunkReturningDecodeError,
   ChunkSchemaMismatchError,
   ChunkServerError,
   ChunkTimeoutError,
@@ -48,13 +49,13 @@ import { connectionId, controlAcknowledgment, parseConnections } from "./connect
 import { ChunkDecodeLimitError, checkDecodedChunkCells, checkScale, decodeSectionedChunk, encodeSectionedChunk } from "./sectioned-chunk.js";
 import { captureAreaPage, decodeAreaPage, rawAreaReplyOptions, type AreaPageRequest } from "./area-page.js";
 import { parseSectionedForm } from "./chunk-sections.js";
-import { statusShowsPrimary, unavailableEndpoint } from "./primary-discovery.js";
+import { checkRoutedStatement, statusShowsPrimary, unavailableEndpoint } from "./primary-discovery.js";
 import { LEADER_REFUSALS, managedGroup, SHOW_GROUP, type ManagedGroup } from "./managed-group.js";
 import { decodeChunkScanPage, scanAllChunks, scanAllChunks3D } from "./chunk-scan.js";
 import { BLOCK_LOOKUP, blockLookupOptions, blockRangeRequest, blockBounds, blockPointClause, blockPointsClause, decodeBlockLookup, decodeBlockPoints, decodeBlockRead } from "./block-lookup.js";
 import { ChunkExpr, encodeArgs, whereClause } from "./conditions.js";
 import { countParameters, encodeStatement, isWatchPushKind, MAX_WATCH_MESSAGE_BYTES, ReplyReader, type ChunkParameter, type ChunkReply, type ErrorReply, type PushReply, type ReplyLimits } from "./protocol.js";
-import { filterClause, ChunkWatch, kWatchAck, kWatchArea, kWatchPause, kWatchStream } from "./watch.js";
+import { filterClause, ChunkWatch, kWatchAck, kWatchArea, kWatchPause, kWatchSibling, kWatchStream } from "./watch.js";
 import { replicationFrame } from "./replication.js";
 import { ChunkResumableWatch } from "./resumable-watch.js";
 import { ChunkRowMapper, kRowLayout, type ChunkRowDescription } from "./row-mapper.js";
@@ -75,6 +76,7 @@ import {
   RIGHTS,
   SERVER_RIGHTS,
   RAW_BACKUP_STREAM,
+  RAW_PEER_STATEMENT,
   RAW_SESSION_STATEMENT,
   revisionOf,
   schemaChanges,
@@ -143,6 +145,7 @@ import type {
   ChunkBlockMetadata,
   ChunkAreaMetadata,
   ChunkStatus,
+  ChunkReplicationGroup,
   ChunkArea,
   ChunkAreaEntry,
   ChunkAreaRawEntry,
@@ -156,7 +159,6 @@ import type {
   ChunkMigrationResult,
   ChunkReadOptions,
   ChunkReadPreference,
-  ChunkReplicationGroup,
   ChunkRight,
   ChunkRow,
   ChunkScanOptions,
@@ -306,8 +308,11 @@ const DEFAULT_PIPELINE_BYTES = 256 * 1024 * 1024;
 
 const RAW_TRANSACTION_END = /^[ \t]*(?:COMMIT|ROLLBACK)[ \t]*$/i;
 const RAW_KILL = /^[ \t]*KILL\b/i;
+// SHOW COMMIT resolves a write's outcome, which a lagging member may not know yet.
+const RAW_GROUP_READ = /^[ \t]*(?:GET|SHOW(?![ \t]+COMMIT\b)|SCAN|AGGREGATE|DESCRIBE|PING|BEGIN[ \t]+READ[ \t]+ONLY)\b/i;
 export const kPoolSchemaChanges = Symbol("poolSchemaChanges");
 export const kGroupLease = Symbol("groupLease");
+export const kPoolReusable = Symbol("poolReusable");
 const CHANNEL_BINDINGS: readonly ChunkChannelBinding[] = ["auto", "off", "require"];
 // The statements of the login, sent while connecting.
 const HANDSHAKE = new Set(["HELLO", "AUTH"]);
@@ -339,7 +344,7 @@ export function trimSpacesAndTabs(text: string): string {
 function commandOf(statement: string): string {
   const words = statement.trim().split(/\s+/, 2).map((word) => word.toUpperCase());
   if (words[0] === "APPLY" && (words[1] === "CATALOG" || words[1] === "GROUP")) return words.join(" ");
-  return ["GET", "SET", "DELETE", "CREATE", "ALTER", "DROP", "SHOW", "SCAN", "FLUSH", "KILL", "CHECK", "PROMOTE"].includes(words[0])
+  return ["GET", "SET", "DELETE", "CREATE", "ALTER", "DROP", "SHOW", "SCAN", "FLUSH", "KILL", "CHECK", "PROMOTE", "REPLICATION"].includes(words[0])
     ? words.join(" ")
     : words[0];
 }
@@ -544,6 +549,7 @@ function writeClause(options: ChunkWriteOptions, command: string, chunk = false)
 }
 
 type GridPoint = readonly [number, number] | readonly [ChunkAxis, ChunkAxis, ChunkAxis];
+interface ReturningRequest { suffix: string; layout?: TableLayout }
 
 function pointClause(point: GridPoint): string {
   return point.length === 2 ? `${checkCoordinate(point[0], "x")} ${checkCoordinate(point[1], "y")}` :
@@ -654,10 +660,10 @@ function optionAssignment(option: keyof ChunkTableOptions, value: string | numbe
   if (name === undefined) {
     throw requestError(`unknown table option ${String(option)}`);
   }
-  if (option === "maxDiskBytes") {
+  if (option === "maxDiskBytes" || option === "slotMaxBytes") {
     const bytes = typeof value === "number" && Number.isSafeInteger(value) ? BigInt(value) : value;
     if (typeof bytes !== "bigint" || bytes < 0n || bytes > (1n << 64n) - 1n) {
-      throw requestError("maxDiskBytes takes a non-negative uint64");
+      throw requestError(option + " takes a non-negative uint64");
     }
     return `${name} = ${bytes}`;
   }
@@ -773,10 +779,13 @@ export class ChunkClient {
   private groupLease = false;
   private watchMember?: { id?: string };
   private groupReady?: Promise<void>;
+  // Whether operations have overlapped since the pipeline was last empty.
+  private pipelined = false;
   private activeRoute?: ChunkReadPreference;
   private candidateSocket: TransportSocket | null = null;
+  private connectedHost?: string;
   private readonly reader = new ReplyReader();
-  private schemaChangesAllowed = true;
+  private poolLease: "shared" | "exclusive" | null = null;
   private connected = false;
   private disposed = false;
   private info: ChunkServerInfo | null = null;
@@ -897,32 +906,35 @@ export class ChunkClient {
    */
   execute(statement: string, parameters: readonly ChunkParameter[] = []): Promise<ChunkReply> {
     if (RAW_BACKUP_STREAM.test(statement)) return Promise.reject(unsupportedBackupStream());
+    const peer = RAW_PEER_STATEMENT.test(statement);
+    if (peer && this.poolLease !== null) return Promise.reject(requestError("replication peers require a dedicated client", commandOf(statement)));
     const changed = schemaChanges(statement);
-    if (changed !== null && !this.schemaChangesAllowed) return Promise.reject(this.schemaLeaseError(commandOf(statement)));
+    if (changed !== null && this.poolLease === "shared") return Promise.reject(this.schemaLeaseError(commandOf(statement)));
     return this.enqueue(async () => {
       try {
         const command = commandOf(statement);
-        if (command === "PROMOTE TABLE" && this.options.addresses !== undefined) {
-          throw requestError("PROMOTE TABLE requires a direct, single-address connection", command);
-        }
         return await this.run(statement, parameters, command);
       } finally {
         if (changed !== null) this.clearSchemaCache(changed === "*" ? undefined : changed);
       }
-    }, changed !== null || RAW_SESSION_STATEMENT.test(statement) || RAW_KILL.test(statement),
-      /^[ \t]*(?:GET|SHOW|SCAN|AGGREGATE|DESCRIBE|PING|BEGIN[ \t]+READ[ \t]+ONLY)\b/i.test(statement));
+    }, changed !== null || peer || RAW_SESSION_STATEMENT.test(statement) || RAW_KILL.test(statement), RAW_GROUP_READ.test(statement));
   }
 
   /** @internal The pool reserves schema mutations for its exclusive lease. */
   [kPoolSchemaChanges](allowed: boolean): void {
-    this.schemaChangesAllowed = allowed;
+    this.poolLease = allowed ? "exclusive" : "shared";
+  }
+
+  /** @internal A callback may return before a session transition has even reached the socket. */
+  [kPoolReusable](): boolean {
+    return !this.disposed && this.rawTransaction === null && !this.watchStarted && this.holder === null &&
+      this.activeOps === 0 && this.opWaiters.length === 0 && this.pendingQueue.length === 0;
   }
 
   /** @internal An explicit pool lease owns one authenticated leader session. */
-  async [kGroupLease](active: boolean): Promise<boolean> {
+  async [kGroupLease](active: boolean): Promise<void> {
     if (active) await this.selectGroup("leader");
     this.groupLease = active;
-    return this.disposed || this.rawTransaction !== null || this.watchStarted;
   }
 
   private schemaLeaseError(command: string): ChunkProtocolError {
@@ -930,7 +942,7 @@ export class ChunkClient {
   }
 
   private enqueueSchema<T>(command: string, operation: () => Promise<T>): Promise<T> {
-    if (!this.schemaChangesAllowed) return Promise.reject(this.schemaLeaseError(command));
+    if (this.poolLease === "shared") return Promise.reject(this.schemaLeaseError(command));
     return this.enqueue(operation, true);
   }
 
@@ -980,7 +992,7 @@ export class ChunkClient {
 
   /** @internal */
   [kRowLayout](table: string): Promise<TableLayout> {
-    return this.enqueueRead(() => this.refreshLayout(table));
+    return this.enqueueRead(async () => this.refreshLayout(this.tableOf({ table })));
   }
 
   /** Changes on a dedicated connection with the same transport and login options. */
@@ -1038,6 +1050,15 @@ export class ChunkClient {
       client.groupRoute = "leader";
       return client;
     };
+  }
+
+  /** @internal Verify watch metadata on the selected server, preserving its TLS identity. */
+  [kWatchSibling](): ChunkClient {
+    const { addresses: _addresses, managedGroup: _group, ...options } = this.options;
+    const host = this.socket?.remoteAddress, port = this.socket?.remotePort;
+    if (!host || !port || !this.connectedHost) throw new ChunkConnectionError("watch connection closed", { phase: "connect", command: "WATCH" });
+    return new ChunkClient({ ...options, host, port, uri: undefined, tls: options.secure,
+      tlsServerName: resolveTlsServerName(this.options, this.connectedHost) });
   }
 
   /** @internal */
@@ -1697,28 +1718,9 @@ export class ChunkClient {
   }
 
   /** One page of the chunks that have a present block (`SCAN CHUNKS`). */
-  scanChunks(options: ChunkScanOptions = {}): Promise<ChunkScanPage> {
-    return this.enqueueRead(async () => {
-      const table = this.tableOf(options);
-      let statement = `SCAN CHUNKS FROM ${table}${options.area === undefined ? "" : ` ${aggregateSelector(options.area, "SCAN CHUNKS")}`}`;
-      if (options.after !== undefined) {
-        statement += ` AFTER ${checkCoordinate(options.after.cx, "after.cx")} ${checkCoordinate(options.after.cy, "after.cy")}`;
-      }
-      if (options.limit !== undefined) {
-        if (!Number.isSafeInteger(options.limit) || options.limit < 1) {
-          throw requestError("limit must be a positive integer", "SCAN CHUNKS");
-        }
-        statement += ` LIMIT ${options.limit}`;
-      }
-      const command = "SCAN CHUNKS";
-      const entries = mapOf(await this.run(statement, [], command), command);
-      const chunks = entries.get("chunks");
-      const more = entries.get("more");
-      if (chunks?.type !== "array" || more?.type !== "boolean") {
-        throw new ChunkProtocolError("malformed SCAN CHUNKS reply", { phase: "protocol", command });
-      }
-      return { chunks: chunks.items.map((item) => coordOf(item, command)), more: more.value };
-    });
+  async scanChunks({ table, area, after, limit, epoch }: ChunkScanOptions = {}): Promise<ChunkScanPage> {
+    const page = await this.scanChunksWithOptions({ table, area, after, limit, epoch });
+    return { chunks: page.chunks.map(({ cx, cy }) => ({ cx, cy })), more: page.more };
   }
 
   /** Scan retained two-dimensional versions and optional complete forms. */
@@ -2194,9 +2196,9 @@ export class ChunkClient {
     point: GridPoint,
     values: Readonly<Record<string, ChunkValue | ChunkExpr>>,
     options: ChunkWriteOptions,
-    suffix = "",
+    returning?: ReturningRequest,
   ): Promise<ChunkReply> {
-    const table = this.tableOf(options);
+    const table = this.writeTableOf(options);
     const at = pointClause(point);
     const condition = writeClause(options, "SET BLOCK");
     const names = Object.keys(values);
@@ -2213,6 +2215,8 @@ export class ChunkClient {
         return `${name} = $${parameters.length}`;
       }).join(", ");
       const guard = bindVersion(condition, options, parameters);
+      if (returning) returning.layout = layout;
+      const suffix = returning?.suffix ?? "";
       const statement = statementWithWriteOptions(`SET BLOCK ${at} IN ${table} ${assignments}${guard}${suffix}`, options, parameters, "SET BLOCK");
       return await this.run(statement, parameters, "SET BLOCK");
     });
@@ -2227,24 +2231,34 @@ export class ChunkClient {
     const names = returning.columns === undefined || returning.columns.length === 0 ? undefined : returning.columns.map((name) => checkName(name, "a column name"));
     const direction = returning.old === true ? "OLD " : names?.[0] === "old" || names?.[0] === "new" ? "NEW " : "";
     const suffix = ` RETURNING ${direction}${names === undefined ? "*" : names.join(", ")}`;
-    const reply = values === null ? await this.deleteBlockOp(point, options, suffix) : await this.setBlockOp(point, values, options, suffix);
-    return await this.withLayout(this.tableOf(options), async (layout) => parseWriteResult(layout, names, reply, command));
+    const request: ReturningRequest = { suffix };
+    const reply = values === null ? await this.deleteBlockOp(point, options, request) : await this.setBlockOp(point, values, options, request);
+    // Decode outside the schema retry loop. A later DESCRIBE cannot identify
+    // the layout that produced these rows, and the write must never be replayed.
+    const layout = request.layout!;
+    try {
+      return parseWriteResult(layout, names, reply, command);
+    } catch (error) {
+      if (this.schemas.get(layout.schema.table) === layout) this.forget(layout.schema.table);
+      throw error;
+    }
   }
 
-  private async deleteBlockOp(point: GridPoint, options: ChunkWriteOptions, suffix = ""): Promise<ChunkReply> {
-    const table = this.tableOf(options);
+  private async deleteBlockOp(point: GridPoint, options: ChunkWriteOptions, returning?: ReturningRequest): Promise<ChunkReply> {
+    const table = this.writeTableOf(options);
     const command = "DELETE BLOCK";
     const statement = `DELETE BLOCK ${pointClause(point)} FROM ${table}`;
     const condition = writeClause(options, command);
-    if (options.args === undefined) {
+    if (options.args === undefined && returning === undefined) {
       const parameters: ChunkParameter[] = [];
       const guard = bindVersion(condition, options, parameters);
-      return await this.run(statementWithWriteOptions(statement + guard + suffix, options, parameters, command), parameters, command);
+      return await this.run(statementWithWriteOptions(statement + guard, options, parameters, command), parameters, command);
     }
     return await this.withLayout(table, async (layout) => {
       const parameters = encodeArgs(layout, options.args, command);
       const guard = bindVersion(condition, options, parameters);
-      return await this.run(statementWithWriteOptions(statement + guard + suffix, options, parameters, command), parameters, command);
+      if (returning) returning.layout = layout;
+      return await this.run(statementWithWriteOptions(statement + guard + (returning?.suffix ?? ""), options, parameters, command), parameters, command);
     });
   }
 
@@ -2268,7 +2282,7 @@ export class ChunkClient {
   }
 
   private async setChunkOp(point: GridPoint, state: ChunkStateInput, options: ChunkWriteOptions): Promise<ChunkReply> {
-    const table = this.tableOf(options);
+    const table = this.writeTableOf(options);
     const statement =
       `SET CHUNK ${pointClause(point)} IN ${table} $1` + writeClause(options, "SET CHUNK", true);
     return await this.withLayout(table, async (layout) => {
@@ -2280,7 +2294,7 @@ export class ChunkClient {
   }
 
   private async setChunkRawOp(point: GridPoint, form: Uint8Array, options: ChunkWriteOptions): Promise<ChunkReply> {
-    const table = this.tableOf(options);
+    const table = this.writeTableOf(options);
     const statement =
       `SET CHUNK ${pointClause(point)} IN ${table} $1` + writeClause(options, "SET CHUNK", true);
     if (!(form instanceof Uint8Array)) {
@@ -2302,7 +2316,7 @@ export class ChunkClient {
   }
 
   private async setChunkColumnsOp(point: GridPoint, columns: readonly string[], state: ChunkStateInput, options: ChunkWriteOptions): Promise<ChunkReply> {
-    const table = this.tableOf(options), at = pointClause(point), condition = writeClause(options, "SET CHUNK", true);
+    const table = this.writeTableOf(options), at = pointClause(point), condition = writeClause(options, "SET CHUNK", true);
     if (columns.length === 0) throw requestError("a block-column mutation needs columns", "SET CHUNK");
     return this.withLayout(table, async (layout) => {
       const indexes = columnIndexes(layout, columns);
@@ -2317,7 +2331,7 @@ export class ChunkClient {
 
   private async setChunkBlocksOp(chunk: ChunkBlockPoint, edits: readonly ChunkBlockEdit[], options: ChunkBatchWriteOptions): Promise<ChunkReply> {
     const command = "SET CHUNK";
-    const table = this.tableOf(options), condition = writeClause(options, command, true);
+    const table = this.writeTableOf(options), condition = writeClause(options, command, true);
     if (edits.length < 1 || edits.length > 1024) throw requestError("SET CHUNK BLOCKS takes 1 through 1024 edits", command);
     return this.withLayout(table, async (layout) => {
       const dims = layout.schema.dims ?? 2;
@@ -2345,7 +2359,7 @@ export class ChunkClient {
   }
 
   private async setChunkMetadataOp(point: GridPoint, values: Readonly<ChunkRow>, options: ChunkWriteOptions): Promise<ChunkReply> {
-    const table = this.tableOf(options), at = pointClause(point), condition = writeClause(options, "SET CHUNK", true);
+    const table = this.writeTableOf(options), at = pointClause(point), condition = writeClause(options, "SET CHUNK", true);
     const names = Object.keys(values);
     if (names.length === 0) throw requestError("META needs at least one chunk column", "SET CHUNK");
     names.forEach((name) => checkName(name, "a chunk column name"));
@@ -2738,9 +2752,25 @@ export class ChunkClient {
     return scope !== undefined && scope.owner === this && scope.open;
   }
 
+  // The one table primary discovery routes by. A managed group elects its
+  // leader for the whole directory and keeps table epochs and versions.
+  private get singleTable(): string | undefined {
+    return this.options.addresses !== undefined && !this.options.managedGroup ? this.options.table : undefined;
+  }
+
+  private writeTableOf(options: ChunkWriteOptions): string {
+    if (this.singleTable !== undefined && (options.ifVersion !== undefined || options.ifVersionParameter !== undefined)) {
+      throw requestError("IF VERSION requires a direct, single-address connection");
+    }
+    return this.tableOf(options);
+  }
+
   private tableOf(options: ChunkTableOption | undefined): string {
     const table = options?.table ?? this.options.table;
     if (table === "") throw requestError("name a table through the URI path, table option or method");
+    if (this.singleTable !== undefined && table !== this.singleTable) {
+      throw requestError("multi-address operations must use the configured table " + this.singleTable);
+    }
     return checkName(table, "a table name");
   }
 
@@ -2871,6 +2901,11 @@ export class ChunkClient {
       return await operation();
     } catch (error) {
       if (!(error instanceof Error) || !retryableRefusals.has(error) || this.activeOps !== 1) throw error;
+      // A read refused this way needs the leader. "follower" rules that out.
+      if (error instanceof ChunkInvalidArgumentError && error.reason === "not_leader" && route !== "leader") {
+        if (route === "follower") throw error;
+        route = "leader";
+      }
       // Only a single, explicitly refused operation can run again. Rebuild
       // its parameters against the newly authenticated member's schema.
       this.exclusiveOperation = true;
@@ -2896,6 +2931,7 @@ export class ChunkClient {
           this.groupReady = this.selectGroup(route);
         }
         this.activeOps += 1;
+        if (this.activeOps > 1) this.pipelined = true;
         this.exclusiveOperation = exclusive;
         let release!: () => void;
         const done = new Promise<void>((resolveTurn) => {
@@ -2907,7 +2943,7 @@ export class ChunkClient {
           // A local validation failure may finish before the preceding turn.
           if (turn.release !== undefined) void turn.previous.then(release);
           this.activeOps -= 1;
-          if (this.activeOps === 0) this.exclusiveOperation = false;
+          if (this.activeOps === 0) this.exclusiveOperation = this.pipelined = false;
           this.releaseEnqueueSlot();
         };
         this.sendTurns.run(turn, route ? () => this.groupOperation(turn, operation, route) : operation).then(
@@ -2931,7 +2967,10 @@ export class ChunkClient {
   }
 
   private operationLimit(exclusive?: boolean, route?: ChunkReadPreference): number {
-    return exclusive || this.rawTransaction !== null || route !== this.activeRoute ? 1 : this.options.pipelineDepth;
+    const group = this.options.managedGroup;
+    // Drain a session that lost its leader before starting more work on it.
+    const stale = group && this.connected && !this.groupLease && !this.watchMember && this.groupGeneration !== group.generation;
+    return exclusive || stale || this.rawTransaction !== null || route !== this.activeRoute ? 1 : this.options.pipelineDepth;
   }
 
   // Starts waiting operations in order while there is room: a transaction
@@ -3116,6 +3155,7 @@ export class ChunkClient {
       const info = await this.login(socket, address, this.options.connectTimeoutMs - (performance.now() - started), probe);
       if (this.socket !== socket) throw new ChunkConnectionError("connection closed during login", { phase: "connect" });
       if (info === null) this.discardCandidate(socket);
+      else this.connectedHost = address.host;
       return info;
     } catch (error) {
       // A login that timed out or was closed may still wait for a reply.
@@ -3366,6 +3406,7 @@ export class ChunkClient {
   ): Promise<ChunkReply> {
     // Checked before connecting: nothing is sent for a statement that
     // cannot be framed.
+    if (this.options.addresses !== undefined) checkRoutedStatement(statement, command, this.singleTable);
     let wire: Buffer;
     try {
       wire = encodeStatement(statement, parameters);
@@ -3518,7 +3559,7 @@ export class ChunkClient {
       const reason = reply.type === "error" ? parseErrorFields(reply.message).keys.reason : undefined;
       const terminal = reply.type === "error" && closesConnection(reply.code, reason);
       if (reply.type === "error" && !terminal && this.unconfirmedWatchAcks > 0 && this.watchAckError !== null &&
-          (reply.code === "INVALID_ARGUMENT" || (reply.code === "RATE_LIMITED" &&
+          (reply.code === "INVALID_ARGUMENT" || (reply.code === "BUSY" && reason === "user_admission_memory") || (reply.code === "RATE_LIMITED" &&
           (reason === undefined || reason === "rate_limited" || reason === "statements_per_sec")))) {
         // ACK success is silent. UNWATCH +OK delimits the outstanding ACKs.
         this.unconfirmedWatchAcks -= 1;
@@ -3562,30 +3603,31 @@ export class ChunkClient {
         !(pending.command === "COMMIT" && (reply.code === "CONFLICT" || reply.code === "OUTCOME_UNKNOWN"));
       if (pending.endsRawTransaction) this.rawTransaction = null;
       const group = this.options.managedGroup;
-      if (group && this.connected && reply.type === "error" && reply.code === "OUTCOME_UNKNOWN") {
+      const leaderRefusal = reply.type === "error" && reply.code === "INVALID_ARGUMENT" && reason !== undefined && LEADER_REFUSALS.has(reason);
+      if (group && this.connected && reply.type === "error" && (leaderRefusal || reply.code === "OUTCOME_UNKNOWN" ||
+          (reply.code === "INVALID_ARGUMENT" && reason === "replication_fenced"))) {
+        // Check the leader before the next operation. A pipeline drains first:
+        // the server still answers every request it has already received.
         group.invalidate(this.groupGeneration);
       }
-      const leaderRefusal = group && reason !== undefined && LEADER_REFUSALS.has(reason);
-      if ((group ? leaderRefusal || reason === "replication_fenced" : reason === "follower") &&
+      if ((group ? leaderRefusal && this.pendingQueue.length === 0 : reason === "follower") &&
           reply.type === "error" && reply.code === "INVALID_ARGUMENT" && this.connected && this.options.addresses !== undefined) {
         const refused = this.serverError(reply, pending.command);
         const socket = this.socket!;
-        if (group) {
-          group.invalidate(this.groupGeneration);
-          if (leaderRefusal && refused instanceof ChunkInvalidArgumentError &&
-              (refused.keys.applied === undefined || refused.keys.applied === "false") &&
-              group.maxReconnectAttempts > 0 && this.activeOps === 1 && this.pendingQueue.length === 0 &&
-              !this.groupLease && !this.watchMember && !this.watchStarted && !this.holder && !this.rawTransaction &&
-              !pending.endsRawTransaction && !RAW_SESSION_STATEMENT.test(pending.command) &&
-              pending.command !== "CANCEL" && pending.command !== "KILL CONNECTION") {
-            retryableRefusals.add(refused);
-          }
+        if (group && refused instanceof ChunkInvalidArgumentError &&
+            (refused.keys.applied === undefined || refused.keys.applied === "false") &&
+            group.maxReconnectAttempts > 0 && !this.pipelined &&
+            !this.groupLease && !this.watchMember && !this.watchStarted && !this.holder && !this.rawTransaction &&
+            !pending.endsRawTransaction && !RAW_SESSION_STATEMENT.test(pending.command)) {
+          retryableRefusals.add(refused);
         }
         // The refusal proves only this request was refused. Later requests
-        // already on the wire still have to be treated as uncertain.
-        this.failSocket(socket, new ChunkConnectionError(`connection retired after a ${reason} refusal`, {
+        // already on the wire still have to be treated as uncertain. Calls
+        // that have not started can wait for the next leader of a group.
+        this.clearConnectionState(new ChunkConnectionError(`connection retired after a ${reason} refusal`, {
           phase: "response", command: pending.command, cause: refused,
-        }));
+        }), group !== undefined);
+        socket.destroy();
         pending.reject(refused);
         return;
       }
@@ -3795,20 +3837,24 @@ function parseWriteResult(layout: TableLayout, names: readonly string[] | undefi
   const entries = mapOf(reply, command);
   const applied = entries.get("applied"), version = entries.get("version"), rows = entries.get("rows");
   if (applied?.type !== "boolean" || version === undefined || rows?.type !== "array") return bad("expected applied, version and rows");
-  if (!applied.value && rows.items.length !== 0) return bad("a refused write returned rows");
-  const columns = names === undefined ? layout.schema.columns : names.map((name) => layout.schema.columns.find((column) => column.name === name) ?? bad(`unknown column ${name}`));
-  const dims = layout.schema.dims ?? 2;
-  return {
-    applied: applied.value,
-    version: version.type === "null" ? null : uint64Of(version, "version", command),
-    rows: rows.items.map((row) => {
+  const confirmedVersion = version.type === "null" ? null : uint64Of(version, "version", command);
+  try {
+    if (!applied.value && rows.items.length !== 0) return bad("a refused write returned rows");
+    const columns = names === undefined ? layout.schema.columns : names.map((name) => layout.schema.columns.find((column) => column.name === name) ?? bad(`unknown column ${name}`));
+    const dims = layout.schema.dims ?? 2;
+    const decoded = rows.items.map((row) => {
       const items = itemsOf(row, command);
-      if (items.length < dims + columns.length) return bad("a row does not match the columns");
+      if (items.length < dims + columns.length || (names === undefined && items.length !== dims + columns.length)) {
+        return bad("a row does not match the columns");
+      }
       const axis = (i: number) => int64Of(items[i], ["x", "y", "z"][i], command);
       return {
         x: axis(0), y: axis(1), ...(dims === 3 ? { z: axis(2) } : {}),
         values: Object.fromEntries(columns.map((column, i) => [column.name, valueFromReply(column, items[dims + i])])),
       };
-    }),
-  };
+    });
+    return { applied: applied.value, version: confirmedVersion, rows: decoded };
+  } catch (cause) {
+    throw new ChunkReturningDecodeError(command, applied.value, confirmedVersion, rows.items, cause);
+  }
 }

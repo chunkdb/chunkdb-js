@@ -53,7 +53,7 @@ On a second run, the server skips the recorded migration and the example prints 
 ## Blocks, chunks and tables
 
 A block is one grid cell with named, typed columns. A chunk groups a fixed box of blocks. An area selects chunks.
-A URI path such as `/world_js` supplies the default table. Set `table` in the connection options to choose a different default, or in a method's options to override it for that call.
+A URI path such as `/world_js` supplies the default table. Set `table` in the connection options to choose another default. With a single address, you can also override it per call. With [primary discovery](https://github.com/chunkdb/chunkdb-js/blob/main/docs/CONNECTIONS.md#find-a-primary), use a separate client or pool for each table. A [managed group](#managed-replication-groups) serves every table through one client.
 
 ## Find blocks by value
 
@@ -67,7 +67,7 @@ For `getBlocksInRange` and `getBlocksInRangeUnpaged` with a `where` filter, scan
 
 Pass `managedGroup: {}` to `connect`, `connectUri` or `connectPool` to use one to eight addresses as seeds for a whole group. Use a `chunks://` URI with a SCRAM login, trusted TLS certificates and MONITOR or ADMIN on `*`. The client discovers members with `SHOW REPLICATION GROUP` and routes writes to the serving leader.
 
-Reads default to the leader. Use `managedGroup: { readPreference: "any" }` to read from a bootstrapped group without elections. Reads from another member can lag. A group can still fence table writes even when it has a leader. The client never repeats a write whose outcome is unknown.
+Reads default to the leader. Use `managedGroup: { readPreference: "any" }` to read from a bootstrapped group without elections. Reads from another member can lag. A group can still fence table writes even when it has a leader. If a member refuses a single write because it does not lead, the client finds the leader and tries once more. It never repeats a write whose outcome is unknown.
 
 [Read preferences and reconnect behavior](https://github.com/chunkdb/chunkdb-js/blob/main/docs/CONNECTIONS.md#managed-replication-groups) · [Group example](https://github.com/chunkdb/chunkdb-js/blob/main/examples/managed-group.ts)
 

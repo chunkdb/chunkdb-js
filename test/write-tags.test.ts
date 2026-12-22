@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ChunkClient, ChunkProtocolError, emptyChunk } from "../src/index";
+import { ChunkClient, ChunkProtocolError, ChunkReturningDecodeError, emptyChunk, expr } from "../src/index";
 import { describeReply, startFakeServer, watchPosition } from "./fake-server";
 import { array, bulk, EPOCH, extendMap, helloWith, integer, map, NULL, push, unsignedFrame } from "./wire-fixtures";
 
@@ -220,5 +220,36 @@ test("RETURNING treats a leading old or new projection as a column name", async 
     const columns = ["new"];
     assert.deepEqual((await client.setBlockReturning(0, 0, { new: 1 }, { returning: { columns } })).rows[0].values, { new: 1 });
     assert.deepEqual((await client.deleteBlockReturning(0, 0, { returning: { old: true, columns } })).rows[0].values, { new: 1 });
+  } finally { await client.close(); await server.close(); }
+});
+
+for (const deleting of [false, true]) test("RETURNING preserves a confirmed " + (deleting ? "delete" : "increment") + " when the row layout changed", async () => {
+  const version = (1n << 64n) - 1n;
+  const values = deleting ? [1] : [1, 8, 5];
+  const row = [0, 0, ...values];
+  const server = await startFakeServer(({ line }) => {
+    if (line === "HELLO 3") return helloWith("returning");
+    if (line === "DESCRIBE t") return describeReply("u8");
+    if (line === "SET BLOCK 0 0 IN t h = h + 1 RETURNING *" || line === "DELETE BLOCK 0 0 FROM t RETURNING OLD *") {
+      return map({ applied: "#t\r\n", version: integer(version), rows: array(array(...row.map(integer))) });
+    }
+    throw new Error(line);
+  });
+  const client = new ChunkClient({ port: server.port, table: "t" });
+  try {
+    await client.describe();
+    const result = deleting ? client.deleteBlockReturning(0, 0, { returning: { old: true } }) :
+      client.setBlockReturning(0, 0, { h: expr("h + 1") });
+    await assert.rejects(result, (error: unknown) => {
+      assert.ok(error instanceof ChunkReturningDecodeError);
+      assert.equal(error.applied, true);
+      assert.equal(error.version, version);
+      assert.equal(error.retryClass, undefined);
+      assert.ok(error.cause instanceof ChunkProtocolError);
+      assert.deepEqual(error.rawRows, [{ type: "array", items: row.map((n) => ({ type: "integer", value: BigInt(n) })) }]);
+      return true;
+    });
+    assert.equal(server.requests.length, 3);
+    assert.equal(server.requests.filter(({ line }) => line.includes("RETURNING")).length, 1);
   } finally { await client.close(); await server.close(); }
 });

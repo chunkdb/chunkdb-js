@@ -33,7 +33,7 @@ A chunk version identifies committed state and orders writes within the same tab
 | `getAreaPage3D(area, pageOptions?)`, `getAreaRawPage3D(area, pageOptions?)` | The same page with a three-axis cursor |
 | `aggregate(selector, functions, { table?, where? }?)` | results keyed by function name; see [aggregates](AGGREGATES.md) |
 | `aggregateByChunk(selector, functions, { table?, where? }?)` | `ChunkAggregateRow[]`: `{ cx, cy, cz?, values }` per chunk |
-| `scanChunks({ table?, area?, after?, limit? }?)` | `ChunkScanPage`: `{ chunks, more }` |
+| `scanChunks({ table?, area?, after?, limit?, epoch? }?)` | `ChunkScanPage`: `{ chunks: [{ cx, cy }], more }` |
 | `scanAllChunks({ table?, limit? }?)` | async generator of `{ cx, cy }` |
 | `scanChunksWithOptions(scanOptions?)` | retained versions, optional data and snapshot frontier |
 | `scanChunks2D(scanOptions?)` | same scan page with exact bigint coordinates and continuation |
@@ -66,20 +66,20 @@ A chunk version identifies committed state and orders writes within the same tab
 | `watchCatalogResumable({ after?, maxReconnectAttempts?, initialReconnectDelayMs?, maxReconnectDelayMs? }?)` | `ChunkResumableWatch` async iterator that rebuilds the [catalog view](CHANGE_FEED.md#watch-the-catalog) on reconnect |
 | `createSlot(table, name, slotOptions?)`, `dropSlot(table, name, { ifExists?, ifEpoch? }?)`, `listSlots(table?, prefix?)` | slot administration / `ChunkSlot[]` |
 | `enableFeature(name)`, `showStatus()` | feature activation with ADMIN on `*` / [server status](PROTOCOL.md#explicit-features) with MONITOR or ADMIN on `*` |
-| `showReplicationGroup()` | `ChunkReplicationGroup` with local membership and election state when available. Requires MONITOR or ADMIN on `*`. [Managed groups](CONNECTIONS.md#managed-replication-groups) |
+| `showReplicationGroup()` | `ChunkReplicationGroup` with local membership and election state when available. Requires MONITOR or ADMIN on `*`. [Fields](CONNECTIONS.md#managed-replication) and [group discovery](CONNECTIONS.md#managed-replication-groups) |
 | `execute(statement, parameters?)` | `ChunkReply` |
 | `ping()`, `flushWal()`, `metrics()` | `"PONG"` / durable prior WAL writes / Prometheus text |
 | `backup(destination, { skipDamaged? }?)`, `restoreTable(table, backup, { as? }?)` | [Backup summary or restored table identity](BACKUP.md) |
 | `reloadTls()` | new connections use the reloaded certificate and key |
 | `showConnections()` | `ChunkConnectionInfo[]` with exact bigint IDs |
-| `cancel(id)`, `killConnection(id)` | boolean cancellation / termination acknowledgment |
+| `cancel(id)`, `killConnection(id)` | boolean cancellation / termination acknowledgment on a single-address connection |
 | `connect()`, `close()` | establish / permanently close client |
 | `serverInfo()`, `defaultTable()`, `uri()` | synchronous connection information |
 
 `readOptions` is `{ table?, columns? }`. Area reads also accept `where`, `scale` and `reduction`.
 `writeOptions` is `{ table?, ifVersion?: bigint, ifVersionParameter?: bigint, ifAbsent?: boolean, condition?: string, args?: ChunkArg[] }`. `ifVersion`, `ifVersionParameter`, `ifAbsent` and `condition` exclude each other. `ifAbsent` applies only to chunk writes. `condition`, `ifVersionParameter` and `args` apply only to block writes.
 A block value may be `expr(text)`, a value the server computes from the block; see [conditional writes](VALUES.md#conditions-and-computed-values).
-Batch writes take `table`, `ifVersion`, `ifAbsent`, `publish` and `tag`.
+Batch writes take `table`, `ifVersion`, `ifAbsent`, `publish` and `tag`. Use a single address for version checks. [Primary discovery](CONNECTIONS.md#find-a-primary) limits reads and writes to the configured table.
 Block and chunk writes accept a binary [commit tag](VALUES.md#tag-a-write) through `tag`.
 Block and chunk writes accept `publish: { channel, payload }` to attach an application message to the commit. See [change feed](CHANGE_FEED.md).
 `watchOptions` accepts `slot`, `partitions`, `area`, `area3D`, `areas`, `areas3D`, `after`, `columns`, `noBefore`, `chunks`, `channels`, `ackTimeoutMs` and `takeover`.

@@ -4,6 +4,7 @@ import test from "node:test";
 import timers from "node:timers/promises";
 import { ChunkClient, ChunkConnectionError, ChunkPool, ChunkProtocolError, ChunkRateLimitedError, ChunkSlotBusyError, ChunkSlotLostError, type ChunkResumableWatch, type ChunkWatchEvent } from "../src/index";
 import { describeReply, FAKE_HELLO, scramResponder, startFakeServer } from "./fake-server";
+import { array, helloWith, integer, map, NULL } from "./wire-fixtures";
 
 const epoch = "a".repeat(32), nextEpoch = "b".repeat(32);
 const fast = { initialReconnectDelayMs: 1, maxReconnectDelayMs: 2 };
@@ -275,7 +276,7 @@ test("a reconnect keeps the plain column projection through a rename", { timeout
     if (line === "HELLO 3") return FAKE_HELLO;
     if (line === "DESCRIBE t") {
       const description = describeReply("u8").replace("%6\r\n", "%7\r\n") + bulk("epoch") + bulk(epoch);
-      return ++described === 1 ? description : description.replace(bulk("h"), bulk("renamed")).replace(`${bulk("version")}:1`, `${bulk("version")}:2`);
+      return ++described <= 2 ? description : description.replace(bulk("h"), bulk("renamed")).replace(`${bulk("version")}:1`, `${bulk("version")}:2`);
     }
     if (line === "WATCH t COLUMNS h, id") { watchSocket = socket; return replyPosition(1) + change(2); }
     if (line === `WATCH t COLUMNS renamed, id AFTER ${epoch} 2`) return replyPosition(2) + change(3, epoch, 2);
@@ -365,6 +366,13 @@ test("slot reconnect refuses a same-named slot on a replacement table", { timeou
   } finally { await watch.close(); await client.close(); await server.close(); }
 });
 
+function partitionListing(acks: number[]): string {
+  return array(map({ table: bulk("t"), name: bulk("s"), epoch: bulk(epoch), acked: integer(Math.min(...acks)),
+    retained_bytes: integer(0), lost: "#f\r\n", partitions: array(...acks.map((acked, partition) => map({
+      partition: integer(partition), acked: integer(acked), attached: "#t\r\n", peer: NULL, last_ack_ms: NULL,
+    }))) }));
+}
+
 test("slot reconnect holds only the original requested partitions", { timeout: 5000 }, async () => {
   let original: Socket | undefined;
   const partitions = [0, 255];
@@ -375,7 +383,8 @@ test("slot reconnect holds only the original requested partitions", { timeout: 5
       original = socket;
       return replyPosition(1) + change(2);
     }
-    if (line === "WATCH t SLOT 's' PARTITION 0, 255") return replyPosition(2) + change(3);
+    if (line === "WATCH t SLOT 's' PARTITION 0, 255") return replyPosition(1) + change(3);
+    if (line === "SHOW SLOTS ON t PREFIX 's'") return partitionListing(Array.from({ length: 256 }, (_, i) => i === 1 ? 9 : 1));
     if (line === "UNWATCH") return "+OK\r\n";
     throw new Error(line);
   });
@@ -585,5 +594,47 @@ test("closing a resumable watch cancels an in-flight reconnect", { timeout: 5000
     await watch.close();
     assert.deepEqual(await pending, { done: true, value: undefined });
     assert.equal(server.requests.filter(({ line }) => line.startsWith("WATCH ")).length, 1);
+  } finally { await watch.close(); await client.close(); await server.close(); }
+});
+
+for (const split of [false, true]) test("manual slot rejects an initial AFTER behind " + (split ? "one partition" : "the slot"), async () => {
+  const server = await startFakeServer(({ line }) => {
+    if (line === "HELLO 3") return split ? helloWith("slot_partitions") : FAKE_HELLO;
+    if (line === "DESCRIBE t") return describeReply("u8");
+    if (line.startsWith("WATCH t SLOT")) return replyPosition(split ? 10 : 20) + change(21);
+    if (line === "SHOW SLOTS ON t PREFIX 's'") return partitionListing([10, 20]);
+    throw new Error(line);
+  });
+  const client = new ChunkClient({ port: server.port });
+  try {
+    const options = { slot: "s", after: position(10) };
+    await assert.rejects(client.watch("t", options), /advanced beyond the saved revision/);
+    await assert.rejects(client.watchResumable("t", options), /advanced beyond the saved revision/);
+    assert.ok(server.requests.every(({ line }) => !line.startsWith("ACK ")));
+  } finally { await client.close(); await server.close(); }
+});
+
+for (const split of [false, true]) test("reconnect detects a same-epoch gap on " + (split ? "a faster selected partition" : "a recreated slot"), { timeout: 5000 }, async () => {
+  let first: Socket | undefined;
+  let attaches = 0;
+  const server = await startFakeServer(({ line }, socket) => {
+    if (line === "HELLO 3") return split ? helloWith("slot_partitions") : FAKE_HELLO;
+    if (line === "DESCRIBE t") return describeReply("u8");
+    if (line.startsWith("WATCH t SLOT")) {
+      if (++attaches === 1) { first = socket; return replyPosition(10) + change(11); }
+      return replyPosition(split ? 10 : 20) + change(21);
+    }
+    if (line === "SHOW SLOTS ON t PREFIX 's'") return partitionListing([10, 50, attaches === 1 ? 13 : 20]);
+    throw new Error(line);
+  });
+  const client = new ChunkClient({ port: server.port });
+  const watch = await client.watchResumable("t", { ...fast, slot: "s", partitions: split ? [0, 2] : undefined });
+  try {
+    assert.deepEqual((await next(watch)).position, position(11));
+    first!.end();
+    await assert.rejects(watch.next(), /advanced beyond the saved revision/);
+    await assert.rejects(watch.ack(position(21)), { command: "ACK" });
+    assert.equal(attaches, 2);
+    assert.ok(server.requests.every(({ line }) => !line.startsWith("ACK ")));
   } finally { await watch.close(); await client.close(); await server.close(); }
 });

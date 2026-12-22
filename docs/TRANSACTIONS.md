@@ -29,9 +29,9 @@ The transaction handle exposes `describe(table?)` at the snapshot revision. In a
 
 - The first executable statement captures a snapshot of the tables you can read. Reads use that snapshot and see the transaction's own writes.
 - The first staged write selects the write table. A write to another table returns `INVALID_ARGUMENT` and leaves earlier writes staged.
-- Methods accept `table`, but never `ifVersion`.
+- Methods accept `table`. With multiple addresses, use the configured table throughout the transaction. Transaction writes exclude `ifVersion`.
 - You can use block, chunk and area methods, including raw forms.
-- Scans and schema changes run outside transactions.
+- Use a read-only transaction for snapshot scans. Run schema changes outside transactions.
 - A commit with writes checks block and whole-chunk dependencies across participating tables. A concurrent change to a dependency can cause a conflict.
 
 The connection stays reserved until the transaction ends.
@@ -46,11 +46,12 @@ Inside the callback, use `tx`; calls on the originating client are refused.
 | `CONFLICT` | The attempt rolls back and the callback reruns. | Keep external side effects outside the callback. |
 | Retry limit | The helper raises `ChunkConflictError`. | Inspect `reason` and retry when appropriate. |
 | Callback throws | The attempt rolls back without retrying. | Handle the original error. |
-| Disconnect | The attempt rolls back unless commit already reached the server. | Check application state before repeating a possibly committed write. |
+| `COMMIT` refused before execution, e.g. `RATE_LIMITED` | The helper rolls back the open transaction. The error has `retryClass === "backoff"`. | Wait for `retryAfterMs` when provided, then retry the transaction if appropriate. |
+| Reply lost after sending `COMMIT` | The transport error has `retryClass === "unknown_outcome"`. The write may have committed. | Read back the operation's saved ID or expected state before considering a retry. |
+| Server replies `OUTCOME_UNKNOWN` | `ChunkOutcomeUnknownError` identifies a commit whose durability or quorum is unconfirmed. | Inspect `table` and `stage`, wait for recovery and reconcile the stored result before retrying. |
 
 `retries` allows 5 additional attempts by default.
 `{ readOnly: true }` sends `BEGIN READ ONLY`. The transaction reads one snapshot without a read set, and the server refuses writes. Duration, history pressure or table changes can still cause `CONFLICT`. The helper reruns the callback within the configured retry limit.
-A failure after sending `COMMIT` reports an unknown outcome: the error's `retryClass` is `"unknown_outcome"`.
 See [server transaction limits](https://github.com/chunkdb/chunkdb/blob/main/docs/TRANSACTIONS.md#limits) and [transaction errors](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/transactions/errors.md).
 
 ## Tag a transaction
