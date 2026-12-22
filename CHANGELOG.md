@@ -4,7 +4,9 @@ All notable changes to this project will be documented in this file.
 
 This client uses CQL protocol 3 with chunkdb 2.x; see the server's [compatibility policy](https://github.com/chunkdb/chunkdb/blob/main/docs/COMPATIBILITY.md).
 
-## Unreleased
+## 2.0.0 - 2026-12-23
+
+Version 2 works with chunkdb 2.x servers only. The "Breaking" section lists what to change in an application that used 1.x, and [Upgrade to chunkdb 2.0](https://github.com/chunkdb/chunkdb/blob/main/docs/UPGRADING.md) describes the server side.
 
 ### Changed
 - Multi-address clients and pools restrict data operations to the configured table. Use a single address for `IF VERSION`, `CANCEL` and `KILL CONNECTION`. Replication peers need a dedicated client.
