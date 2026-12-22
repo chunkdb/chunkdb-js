@@ -106,6 +106,28 @@ export interface ChunkConnectionInfo {
   progress?: ChunkConnectionProgress | null;
 }
 
+/** Group identity and write/election fences reported at login. */
+export type ChunkReplicationGroupInfo =
+  | { state: "standalone" }
+  | { state: "bootstrap_required"; writesFenced: boolean; electionsFenced: boolean }
+  | { state: "bootstrapped"; writesFenced: boolean; electionsFenced: boolean;
+      groupId: string; memberId: string; genesis: string; rosterDigest: string };
+
+export interface ChunkReplicationVoter {
+  memberId: string;
+  endpoint: string;
+  peerUser: string;
+}
+
+/** SHOW REPLICATION GROUP includes the committed position only when log fetch is available. */
+export type ChunkReplicationGroup =
+  | { state: "standalone" }
+  | (Exclude<ChunkReplicationGroupInfo, { state: "standalone" }> & {
+      voters: ChunkReplicationVoter[];
+      commitTerm?: bigint;
+      commitIndex?: bigint;
+    });
+
 /** The server's `HELLO 3` reply. */
 export interface ChunkServerInfo {
   protocol: number;
@@ -131,7 +153,7 @@ export interface ChunkServerInfo {
   notApplied?: Record<string, { reason: string }>;
   idleTimeoutMs?: number;
   limits?: Record<string, number>;
-  replication?: { role: "primary" | "follower" | "mixed" | "unknown"; readOnly: boolean };
+  replication?: { role: "primary" | "follower" | "mixed" | "unknown"; readOnly: boolean; group?: ChunkReplicationGroupInfo };
 }
 
 /** A right on a table: `ADMIN` includes `WRITE`, which includes `READ`. */
@@ -579,7 +601,7 @@ export interface ChunkTableOptions {
   /** In-memory change-feed byte budget for this table. */
   feedBufferBytes?: number;
   /** Durable-slot retained byte budget for this table. */
-  slotMaxBytes?: number;
+  slotMaxBytes?: number | bigint;
   /** Table file byte limit. Zero removes the limit. */
   maxDiskBytes?: number | bigint;
   /** Name of the u64 block column with expiry times. Null or an empty string disables expiry. */
@@ -595,7 +617,10 @@ export interface ChunkTableOptionValues {
   checkpointCompression: string;
   varMaxChunkBytes: number;
   feedBufferBytes: number;
+  /** Reading it throws above Number.MAX_SAFE_INTEGER; read slotMaxBytesExact then. */
   slotMaxBytes: number;
+  /** The exact budget, present only above Number.MAX_SAFE_INTEGER. */
+  slotMaxBytesExact?: bigint;
   maxDiskBytes?: bigint;
   expireColumn?: string;
   follower?: true;
@@ -928,6 +953,8 @@ export interface ChunkWriteResult {
 }
 
 export interface ChunkScanOptions extends ChunkTableOption {
+  /** Refuse the page if the table has another epoch, such as one from a previous scanChunksWithOptions page. */
+  epoch?: string;
   /** Restrict the scan to this box or radius in chunk coordinates. */
   area?: ChunkArea2D;
   /** Start after this chunk: the last one of the previous page. */
@@ -947,8 +974,6 @@ export interface ChunkScanDataOptions extends ChunkScanOptions {
    * matching block is reported as deleted.
    */
   where?: ChunkCondition;
-  /** Bind a resumed scan to the table lifetime returned by its previous page. */
-  epoch?: string;
   withData?: boolean;
   columns?: readonly string[];
 }

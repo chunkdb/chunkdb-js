@@ -7,10 +7,14 @@ This client uses CQL protocol 3 with chunkdb 2.x; see the server's [compatibilit
 ## Unreleased
 
 ### Changed
+- Multi-address clients and pools restrict data operations to the configured table. Use a single address for `IF VERSION`, `CANCEL` and `KILL CONNECTION`. Replication peers need a dedicated client.
+- `scanChunks` and `scanAllChunks` refuse three-axis tables. `scanAllChunks` checks the first page's epoch on subsequent pages.
 - Ordinary calls pipeline by default, with up to eight requests and 256 MiB of framed requests awaiting replies per connection. Set `pipelineDepth: 1` for sequential operation or use `pipelineBytes` to change the wire-size limit. Transactions and WATCH transitions remain sequential. ([chunkdb#151](https://github.com/chunkdb/chunkdb/issues/151))
 - Document the fixed-width index key limit, the prefix required for text and bytes indexes, when to restart a table-wide lookup, and when to pass `allowScan` for table-wide and rectangular queries. ([chunkdb#147](https://github.com/chunkdb/chunkdb/issues/147), [chunkdb#151](https://github.com/chunkdb/chunkdb/issues/151))
 
 ### Added
+- Inspect managed replication with `serverInfo()?.replication?.group` and `showReplicationGroup()`. Set slot byte budgets above the safe integer limit with a bigint and read them from `slotMaxBytesExact`.
+- `ChunkReturningDecodeError` preserves the applied flag, version and raw rows when a confirmed write's returned rows cannot be decoded.
 - Add exact point and point-list reads with independent metadata, filtered area and block-range reads, block-box scans and aggregates, and transaction RETURNING and snapshot scans. `scanChunks2D` returns exact bigint coordinates and continuation cursors for two-axis scans. ([chunkdb#151](https://github.com/chunkdb/chunkdb/issues/151))
 - Replay exact catalog push bytes and inspect saved catalog positions. Expose catalog markers and records, DESCRIBE fence reasons and index-build progress, slot epoch guards and channel filters, conditional DDL, index prefixes, atomic grant lists and framed HELLO and version options. ([chunkdb#151](https://github.com/chunkdb/chunkdb/issues/151))
 - Add typed secondary-index management and paged block lookups with schema-safe projections. Rectangular block reads follow the server's scan admission rules. DESCRIBE and catalog events expose index definitions, and SHOW CONNECTIONS reports index build progress. ([chunkdb#151](https://github.com/chunkdb/chunkdb/issues/151))
@@ -48,6 +52,8 @@ This client uses CQL protocol 3 with chunkdb 2.x; see the server's [compatibilit
 - Generic `BACKUP TO` integration coverage checks summaries and copied data over plain TCP and TLS
 
 ### Fixed
+- Discard pool connections returned with open transactions, active raw watches or pending calls.
+- Verify projected columns before watch delivery, stop on slot gaps across partitions, bound cached schema history and keep streams readable after an ACK admission refusal. Reject inconsistent catalog markers.
 - Bound typed scan decoding by the whole page and charge scaled reads for their decoded sample counts. Unpaged block ranges reject pagination options before sending. Queued area queries and aggregate decoders retain the inputs from submission. ([chunkdb#151](https://github.com/chunkdb/chunkdb/issues/151))
 - Require explicit `returning.old` for typed deletes and preserve projections beginning with `old` or `new`. Decode replication collection rows using the table dimensions and tolerate trailing fields. Replication watches accept an explicit `dims` for a collection-first stream. ([chunkdb#151](https://github.com/chunkdb/chunkdb/issues/151))
 - Resumable watches honor `retry_after_ms` within their reconnect delay ceiling. A table watch keeps its saved cursor until a push confirms a new position, so a disconnect before a resync cannot skip the gap. ([chunkdb#151](https://github.com/chunkdb/chunkdb/issues/151))

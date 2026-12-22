@@ -1,24 +1,15 @@
-import test, { type TestContext } from "node:test";
+import test from "node:test";
 import assert from "node:assert/strict";
-import net from "node:net";
 import {
   ChunkCancelledError, ChunkClient, ChunkConnectionError, ChunkInvalidArgumentError, ChunkPool, ChunkProtocolError, ChunkServerError, encodeStatement,
 } from "../src/index";
 import { FAKE_HELLO, describeReply, startFakeServer } from "./fake-server";
-import { observeRequestSockets } from "./wire-fixtures";
+import { observeRequestSockets, observeWrites } from "./wire-fixtures";
 
 function gate() {
   let open!: () => void;
   const wait = new Promise<void>((resolve) => { open = resolve; });
   return { wait, open };
-}
-
-// Inspect the writes synchronously, even if TCP has yet to deliver some of them.
-function observeWrites(t: TestContext, port: number) {
-  const write = t.mock.method(net.Socket.prototype, "write");
-  return () => write.mock.calls.flatMap(({ this: socket, arguments: args }) =>
-    socket instanceof net.Socket && socket.remotePort === port && Buffer.isBuffer(args[0])
-      ? [args[0].toString("utf8").split("\r\n", 1)[0]] : []);
 }
 
 test("the default sends eight requests before their replies and matches a semantic error in order", { timeout: 5000 }, async (t) => {

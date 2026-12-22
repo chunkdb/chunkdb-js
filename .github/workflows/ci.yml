@@ -109,3 +109,10 @@ jobs:
             echo "integration tests were skipped"
             exit 1
           fi
+
+      - name: Check installed package declarations and both module formats
+        env:
+          CHUNKDB_SERVER_BIN: ${{ github.workspace }}/chunkdb/build-js-tests/chunkdb_server
+        run: |
+          TARFILE=$(npm pack --silent)
+          npm run test:packed -- "$TARFILE"

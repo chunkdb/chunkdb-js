@@ -93,6 +93,36 @@ test("CREATE INDEX emits a byte prefix and DESCRIBE preserves online progress an
   } finally { await pool.close(); await server.close(); }
 });
 
+test("a second connection reads index progress while CREATE INDEX is still running", async () => {
+  let started!: () => void, finish!: () => void;
+  const running = new Promise<void>((resolve) => { started = resolve; });
+  const built = new Promise<void>((resolve) => { finish = resolve; });
+  let done = 0, state = "building";
+  const server = await startFakeServer(async ({ line }) => {
+    switch (line) {
+      case "HELLO 3": return helloWith("secondary_indexes");
+      case "CREATE INDEX by_h ON t (h)": started(); await built; state = "ready"; return "+OK\r\n";
+      case "DESCRIBE t": return extendMap(describeReply("u8"), { indexes: array(map({ name: bulk("by_h"), column: bulk("h"), prefix: NULL,
+        state: bulk(state), ...(state === "ready" ? {} : { chunks_done: integer(done), chunks_total: integer(6) }) })) });
+      default: throw new Error(line);
+    }
+  });
+  const builder = new ChunkClient({ port: server.port }), observer = new ChunkClient({ port: server.port });
+  try {
+    let settled = false;
+    const create = builder.createIndex("t", "by_h", "h").finally(() => { settled = true; });
+    await running;
+    for (done of [2, 5]) {
+      assert.deepEqual((await observer.describe("t")).indexes,
+        [{ name: "by_h", column: "h", prefix: null, state: "building", chunksDone: BigInt(done), chunksTotal: 6n }]);
+    }
+    assert.equal(settled, false);
+    finish();
+    await create;
+    assert.deepEqual((await observer.describe("t")).indexes, [{ name: "by_h", column: "h", prefix: null, state: "ready" }]);
+  } finally { finish(); await builder.close(); await observer.close(); await server.close(); }
+});
+
 test("CREATE INDEX sends both prefix bounds and rejects invalid lengths before sending", async () => {
   const server = await startFakeServer(({ line }) => {
     switch (line) {
@@ -188,4 +218,71 @@ test("catalog replay forwards exact marker and progress pushes and invalidates p
       assert.deepEqual(await pool.showAppliedCatalog(), { epoch: EPOCH, revision: 3n });
     } finally { await watch.close(); }
   } finally { await pool.close(); await server.close(); }
+});
+
+test("catalog markers distinguish empty snapshots, partial inventories and deltas, with exact frames", async () => {
+  const markers = ["snapshot", "incomplete", "delta"];
+  const frames = markers.map((marker, index) => push(bulk("catalog"), bulk(EPOCH), integer(index + 1), integer(1),
+    NULL, array(), NULL, index === 0 ? "#t\r\n" : "#f\r\n", bulk(marker)));
+  const server = await startFakeServer(({ line }) => {
+    if (line === "HELLO 3") return helloWith("watch_catalog", "catalog_apply");
+    if (line === "WATCH CATALOG") return watchPosition(EPOCH, 1) + frames.join("");
+    return "+OK\r\n";
+  });
+  const client = new ChunkClient({ port: server.port });
+  try {
+    const watch = await client.watchCatalog();
+    try {
+      for (const [i, marker] of markers.entries()) {
+        const event = (await watch.next()).value;
+        assert.equal(event.kind, "catalog");
+        assert.equal(event.marker, marker);
+        assert.equal(event.whole, i === 0);
+        assert.deepEqual(event.events, []);
+        assert.deepEqual(event.wire, Buffer.from(frames[i]));
+      }
+    } finally { await watch.close(); }
+  } finally { await client.close(); await server.close(); }
+});
+
+test("catalog rejects malformed markers and conflicting snapshot flags", async () => {
+  const invalid = [bulk("delta"), bulk("incomplete"), bulk("unknown"), integer(1)];
+  const server = await startFakeServer(({ line }) => {
+    if (line === "HELLO 3") return helloWith("watch_catalog");
+    if (line === "WATCH CATALOG") return watchPosition(EPOCH, 1) +
+      push(bulk("catalog"), bulk(EPOCH), integer(1), integer(1), NULL, array(), NULL, "#t\r\n", invalid.shift()!);
+    throw new Error(line);
+  });
+  const client = new ChunkClient({ port: server.port });
+  try {
+    while (invalid.length) {
+      const watch = await client.watchCatalog();
+      try { await assert.rejects(watch.next(), ChunkProtocolError); } finally { await watch.close(); }
+    }
+  } finally { await client.close(); await server.close(); }
+});
+
+test("an unavailable frontier without a fence and an exact uint64 slot budget permit typed reads", async () => {
+  const budget = 9007199254740993n;
+  const server = await startFakeServer(({ line }) => {
+    if (line === "HELLO 3") return helloWith("slot_filters");
+    if (line === "DESCRIBE t") return extendMap(describeReply("u8").replace(integer(1073741824), integer(budget)), { revision: NULL });
+    if (line === "GET BLOCK 0 0 FROM t COLUMNS id, h") return array(integer(1), integer(2));
+    if (line === "ALTER TABLE t SET slot_max_bytes = " + budget) return "+OK\r\n";
+    throw new Error(line);
+  });
+  const client = new ChunkClient({ port: server.port, table: "t" });
+  try {
+    const schema = await client.describe();
+    assert.equal(schema.revision, null);
+    assert.equal(schema.fenced, undefined);
+    assert.equal(schema.options.slotMaxBytesExact, budget);
+    assert.throws(() => schema.options.slotMaxBytes, /read slotMaxBytesExact/);
+    assert.equal({ ...schema.options }.slotMaxBytesExact, budget);
+    for (const value of [Number(budget), -1n, 1n << 64n]) {
+      await assert.rejects(client.alterTable("t", { kind: "setOption", option: "slotMaxBytes", value }), /uint64/);
+    }
+    await client.alterTable("t", { kind: "setOption", option: "slotMaxBytes", value: budget });
+    assert.deepEqual(await client.getBlock(0, 0), { id: 1, h: 2 });
+  } finally { await client.close(); await server.close(); }
 });

@@ -47,7 +47,7 @@ Area coordinates and column IDs are bigint; a dropped column keeps its ID with a
 `ChunkWatch.ack(revision)` accepts a uint64 revision through the starting position or last application-delivered change, chunks or progress event. `ChunkResumableWatch.ack(position)` also checks the epoch.
 Fully parsed but queued events cannot advance this bound.
 Schema, resync, catalog and unknown pushes do not advance it.
-The promise resolves when the write to the socket completes. The server accepts and publishes ACKs asynchronously. A refused ACK, including `RATE_LIMITED`, rejects a subsequent `next()` with command `ACK`. You can continue reading afterward.
+The promise resolves when the write to the socket completes. The server accepts and publishes ACKs asynchronously. A refused ACK, including `RATE_LIMITED` or `BUSY reason=user_admission_memory`, rejects a subsequent `next()` with command `ACK`. You can continue reading afterward and retry the acknowledgment after backoff.
 
 Persist consumer output and its position atomically before acknowledging.
 After disconnects, resume from that stored position.
@@ -63,7 +63,9 @@ After a crash, skip changes you already applied using your stored position.
 
 `watchResumable(table, { slot })` inherits the slot's filters and uses its server position on every reattach. An explicit `after` or `takeover` applies to the first attach only. `ack(position)` marks the position as applied for that iterator and sends an ACK. If the server replays through that position before the ACK is saved, the iterator skips the covered mutations and resends the requested ACK once the replay makes it eligible. For a merged CHUNKS push it keeps the chunk versions above the applied position. Changes the application has yet to acknowledge can replay. Use the position saved with your output when starting a new iterator after a process restart.
 
-If reattachment finds a different table epoch, `next()` rejects with `ChunkProtocolError` before changes or ACKs can reach the replacement stream. Identify the intended table and slot, rebuild your state as needed, and open a new watch.
+On the first manual attachment, the client checks that the slot has not advanced beyond your explicit `after`. On reconnect, it checks the initial position and the last revision you marked as applied. A changed epoch or a jump past the known position raises `ChunkProtocolError` before delivery or ACK. Identify the intended table and slot, rebuild your state as needed, and open a new watch.
+
+With partition support, the client uses a second connection to the same endpoint for `SHOW SLOTS` during attachment. Each held partition is checked against its own starting acknowledgment and your applied position. An unexplained advance on even one partition requires a rebuild.
 
 ## Filters and deadlines
 

@@ -56,6 +56,14 @@ export function sparseU1Form(blocks: number, version: bigint, factor?: number): 
   return scaled;
 }
 
+/** Inspect writes synchronously, even if TCP has yet to deliver some of them. */
+export function observeWrites(t: TestContext, port: number) {
+  const write = t.mock.method(Socket.prototype, "write");
+  return () => write.mock.calls.flatMap(({ this: socket, arguments: args }) =>
+    socket instanceof Socket && socket.remotePort === port && Buffer.isBuffer(args[0])
+      ? [args[0].toString("utf8").split("\r\n", 1)[0]] : []);
+}
+
 /** Finds the client socket so a fixture can deliver exactly one data event. */
 export function observeRequestSockets(t: TestContext, port: number): (statement: string) => Socket {
   const write = t.mock.method(Socket.prototype, "write");

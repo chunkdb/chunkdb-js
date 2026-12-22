@@ -2,7 +2,7 @@ import { ChunkProtocolError } from "./errors.js";
 import type { ChunkReply } from "./protocol.js";
 import { epochOf, isInt64, mapOf, uint64Of } from "./schema.js";
 import type { TableLayout } from "./schema.js";
-import type { ChunkCoord, ChunkCoord3D, ChunkScanEntry3D, ChunkScanOptions, ChunkScanOptions3D, ChunkScanPage, ChunkScanPage3D } from "./types.js";
+import type { ChunkCoord, ChunkCoord3D, ChunkScanEntry3D, ChunkScanDataPage, ChunkScanOptions, ChunkScanOptions3D, ChunkScanPage3D } from "./types.js";
 import { checkDecodedChunkCells, decodeSectionedChunk } from "./sectioned-chunk.js";
 
 export interface ScanDecodeOptions {
@@ -88,11 +88,14 @@ export function decodeChunkScanPage(layout: TableLayout, reply: ChunkReply, opti
   return page;
 }
 
-export async function* scanAllChunks(source: { scanChunks(options: ChunkScanOptions): Promise<ChunkScanPage> },
+export async function* scanAllChunks(source: { scanChunksWithOptions(options: ChunkScanOptions): Promise<ChunkScanDataPage> },
   options: Omit<ChunkScanOptions, "after">): AsyncGenerator<ChunkCoord, void, undefined> {
   let after: ChunkCoord | undefined;
+  const { table, area, limit } = options;
+  let epoch = options.epoch;
   while (true) {
-    const page = await source.scanChunks({ ...options, after });
+    const page = await source.scanChunksWithOptions({ table, area, limit, epoch, after });
+    epoch ??= page.epoch;
     for (const { cx, cy } of page.chunks) { after = { cx, cy }; yield { cx, cy }; }
     if (!page.more || page.chunks.length === 0) return;
   }

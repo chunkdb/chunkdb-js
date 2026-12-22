@@ -53,7 +53,7 @@ On a second run, the server skips the recorded migration and the example prints 
 ## Blocks, chunks and tables
 
 A block is one grid cell with named, typed columns. A chunk groups a fixed box of blocks. An area selects chunks.
-A URI path such as `/world_js` supplies the default table. Set `table` in the connection options to choose a different default, or in a method's options to override it for that call.
+A URI path such as `/world_js` supplies the default table. Set `table` in the connection options to choose another default. With a single address, you can also override it per call. With [primary discovery](https://github.com/chunkdb/chunkdb-js/blob/main/docs/CONNECTIONS.md#find-a-primary), use a separate client or pool for each table.
 
 ## Find blocks by value
 

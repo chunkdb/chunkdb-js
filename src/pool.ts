@@ -3,7 +3,7 @@ import {
   ChunkTimeoutError,
   isTransportError,
 } from "./errors.js";
-import { ChunkClient, kPoolSchemaChanges } from "./client.js";
+import { ChunkClient, kPoolReusable, kPoolSchemaChanges } from "./client.js";
 import { copyAreaPageArguments } from "./area-page.js";
 import { scanAllChunks, scanAllChunks3D } from "./chunk-scan.js";
 import type { ChunkWatch } from "./watch.js";
@@ -12,7 +12,7 @@ import { ChunkRowMapper, kRowLayout, type ChunkRowDescription } from "./row-mapp
 import type { ChunkParameter, ChunkReply } from "./protocol.js";
 import type { TableLayout } from "./schema.js";
 import type { ChunkExpr } from "./conditions.js";
-import { RAW_BACKUP_STREAM, RAW_SESSION_STATEMENT, schemaChanges, unsupportedBackupStream } from "./statements.js";
+import { RAW_BACKUP_STREAM, RAW_PEER_STATEMENT, RAW_SESSION_STATEMENT, schemaChanges, unsupportedBackupStream } from "./statements.js";
 import { requestError } from "./values.js";
 import type {
   ChunkAggregateFunction,
@@ -67,6 +67,7 @@ import type {
   ChunkBlockMetadata,
   ChunkAreaMetadata,
   ChunkStatus,
+  ChunkReplicationGroup,
   ChunkArea,
   ChunkAreaEntry,
   ChunkAreaRawEntry,
@@ -269,7 +270,7 @@ export class ChunkPool {
   /** Executes one statement that can run on a shared connection. */
   async execute(statement: string, parameters: readonly ChunkParameter[] = []): Promise<ChunkReply> {
     if (RAW_BACKUP_STREAM.test(statement)) throw unsupportedBackupStream();
-    if (RAW_SESSION_STATEMENT.test(statement)) {
+    if (RAW_SESSION_STATEMENT.test(statement) || RAW_PEER_STATEMENT.test(statement)) {
       throw requestError("pool.execute requires a standalone statement; use a dedicated client for session statements", "EXECUTE");
     }
     const changed = schemaChanges(statement);
@@ -344,6 +345,8 @@ export class ChunkPool {
   enableFeature(name: string): Promise<void> { return this.withClient((client) => client.enableFeature(name)); }
 
   showStatus(): Promise<ChunkStatus> { return this.withClient((client) => client.showStatus()); }
+
+  showReplicationGroup(): Promise<ChunkReplicationGroup> { return this.withClient((client) => client.showReplicationGroup()); }
 
   getBlockWithMetadata(x: number, y: number, options: ChunkReadOptions = {}): Promise<ChunkBlockMetadata> {
     return this.withClient((client) => client.getBlockWithMetadata(x, y, options));
@@ -816,7 +819,7 @@ export class ChunkPool {
       return;
     }
 
-    if (discard || this.closing) {
+    if (discard || this.closing || !client[kPoolReusable]()) {
       this.clients.delete(client);
       const drained = this.drainClient(client);
       this.pumpWaiters();

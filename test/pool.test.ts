@@ -11,7 +11,8 @@ import {
   ChunkPool,
   connectPool,
 } from "../src/index";
-import { describeReply, FAKE_HELLO, startFakeServer } from "./fake-server";
+import { describeReply, FAKE_HELLO, startFakeServer, watchPosition } from "./fake-server";
+import { bulk, EPOCH, integer, push } from "./wire-fixtures";
 
 function gate() {
   let open!: () => void;
@@ -216,13 +217,88 @@ test("pool.execute rejects session and streaming statements before acquiring a c
   const pool = new ChunkPool({ port: server.port, maxConnections: 1 });
   try {
     for (const statement of ["BEGIN", " \tbegin read only", "COMMIT", "ROLLBACK", "WATCH t",
-      "WATCH CATALOG", "UNWATCH", "ACK 1", "HELLO 3", "AUTH $1"]) {
+      "WATCH CATALOG", "UNWATCH", "ACK 1", "HELLO 3", "AUTH $1", " replication\tHello 'g' 'm' 'a' 'b'", "REPLICATION FETCH 0 0"]) {
       await assert.rejects(pool.execute(statement), (error: unknown) => error instanceof ChunkProtocolError &&
         error.phase === "request");
     }
     assert.equal(server.connections, 0);
     assert.deepEqual(await pool.execute("PING"), { type: "simple", value: "PONG" });
     assert.deepEqual(server.requests.map(({ line }) => line), ["HELLO 3", "PING"]);
+  } finally { await pool.close(); await server.close(); }
+});
+
+test("a lease cannot reserve a peer connection, even with schema privileges", async () => {
+  const server = await startFakeServer(({ line }) => line === "HELLO 3" ? FAKE_HELLO : "+PONG\r\n");
+  const pool = new ChunkPool({ port: server.port, maxConnections: 1 });
+  try {
+    for (const schemaChanges of [false, true]) {
+      await pool.withClient(async (client) => {
+        await assert.rejects(client.execute("REPLICATION HELLO 'g' 'm' 'a' 'b'"), /dedicated client/);
+        await assert.rejects(client.execute("replication\tfetch 0 0 OFFSET 3"), /dedicated client/);
+      }, { schemaChanges });
+      assert.equal(await pool.ping(), "PONG");
+    }
+    assert.deepEqual(server.requests.map(({ line }) => line), ["HELLO 3", "PING", "PING"]);
+  } finally { await pool.close(); await server.close(); }
+});
+
+for (const fail of [false, true]) test("pool retires a raw BEGIN on callback " + (fail ? "failure" : "return"), async () => {
+  const open = new WeakSet<Socket>();
+  const server = await startFakeServer(({ line }, socket) => {
+    if (line === "HELLO 3") return FAKE_HELLO;
+    if (line === "BEGIN") { open.add(socket); return "+OK\r\n"; }
+    return open.has(socket) ? "_\r\n" : ":7\r\n";
+  });
+  const pool = new ChunkPool({ port: server.port, maxConnections: 1 });
+  try {
+    const leased = pool.withClient(async (client) => {
+      await client.execute("BEGIN");
+      if (fail) throw new Error("abort");
+    });
+    if (fail) await assert.rejects(leased, /abort/);
+    else await leased;
+    assert.deepEqual(await pool.execute("SET BLOCK 0 0 IN t id = 1"), { type: "integer", value: 7n });
+    assert.equal(server.connections, 2);
+  } finally { await pool.close(); await server.close(); }
+});
+
+test("pool retires a pending BEGIN before the next borrower runs", { timeout: 5000 }, async () => {
+  const entered = gate();
+  const server = await startFakeServer(({ line }) => {
+    if (line === "HELLO 3") return FAKE_HELLO;
+    if (line === "BEGIN") { entered.open(); return null; }
+    return "+PONG\r\n";
+  });
+  const pool = new ChunkPool({ port: server.port, maxConnections: 1 });
+  try {
+    let pending!: Promise<void>;
+    await pool.withClient(async (client) => {
+      pending = assert.rejects(client.execute("BEGIN"), ChunkConnectionError);
+      await entered.wait;
+    });
+    await pending;
+    assert.equal(await pool.ping(), "PONG");
+    assert.equal(server.connections, 2);
+  } finally { await pool.close(); await server.close(); }
+});
+
+for (const immediate of [false, true]) test("a raw WATCH lease is retired " + (immediate ? "with" : "without") + " an early push", async () => {
+  const server = await startFakeServer(({ line }) => {
+    if (line === "HELLO 3") return FAKE_HELLO;
+    if (line === "WATCH t") return watchPosition(EPOCH, 1) + (immediate ? push(bulk("progress"), bulk(EPOCH), integer(2)) : "");
+    if (line === "UNWATCH") return "+OK\r\n";
+    return "+PONG\r\n";
+  });
+  const pool = new ChunkPool({ port: server.port, maxConnections: 1 });
+  try {
+    await pool.withClient((client) => client.execute("WATCH t"));
+    assert.equal(await pool.ping(), "PONG");
+    await pool.withClient(async (client) => {
+      await client.execute("WATCH t");
+      await client.execute("UNWATCH");
+    });
+    assert.equal(await pool.ping(), "PONG");
+    assert.equal(server.connections, 2);
   } finally { await pool.close(); await server.close(); }
 });
 
@@ -250,6 +326,7 @@ for (const [statement, tables, changes, reply] of [
   ["SWAP TABLES t, other", ["t", "other"], ["t", "other"], "+OK\r\n"],
   [restoreAs, ["t"], ["t"], restored],
   ["RECOVER TABLE t", ["t", "other"], ["t"], "+OK\r\n"],
+  ["APPLY CATALOG $1", ["t", "other"], ["t", "other"], "-ERR OUTCOME_UNKNOWN reason=outcome_unknown stage=directory_sync\r\n"],
   ["MIGRATE 'both' ALTER TABLE t ADD COLUMN v u8; ALTER TABLE other ADD COLUMN v u8",
     ["t", "other"], ["t", "other"], "+applied\r\n"],
   ["RESTORE TABLE t FROM 'backup'", ["t"], ["t"], "-ERR OUTCOME_UNKNOWN reason=outcome_unknown stage=directory_sync\r\n"],
@@ -286,7 +363,7 @@ for (const [statement, tables, changes, reply] of [
       await readBoth();
       for (const table of tables) assert.equal(descriptions.get(table), 2);
       if (isRestore) destinationExists = false; // An external DROP leaves both cached layouts in place.
-      if (reply.startsWith("-ERR")) await assert.rejects(pool.execute(statement), { serverCode: "OUTCOME_UNKNOWN" });
+      if (reply.startsWith("-ERR")) await assert.rejects(pool.execute(statement, statement === "APPLY CATALOG $1" ? [Buffer.from("frame")] : []), { serverCode: "OUTCOME_UNKNOWN" });
       else {
         const result = await pool.execute(statement);
         if (statement === restoreAs) {
@@ -372,37 +449,30 @@ test("a shared lease refuses raw and typed schema changes", async () => {
   } finally { await pool.close(); await server.close(); }
 });
 
-test("ChunkPool caps concurrent sockets at maxConnections", async () => {
+test("ChunkPool caps concurrent sockets at maxConnections", { timeout: 10000 }, async (t) => {
   const server = await startPingServer();
+  const pool = new ChunkPool({ host: server.host, port: server.port, maxConnections: 2 });
   try {
-    const pool = new ChunkPool({
-      host: server.host,
-      port: server.port,
-      maxConnections: 2,
-      acquireTimeoutMs: 500,
-    });
-
-    const pending = [pool.ping(), pool.ping(), pool.ping()];
-    await server.waitForConnections(2);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const pending = Promise.allSettled([pool.ping(), pool.ping(), pool.ping()]);
     await server.waitForRequests(2);
+    assert.equal(pool["waiters"].length, 1);
     assert.equal(server.totalConnections, 2);
     assert.equal(server.peakConnections, 2);
-
-    await wait(25);
     assert.equal(server.requestCount, 2);
 
     server.respondNext();
     await server.waitForRequests(3);
+    assert.equal(pool["waiters"].length, 0);
     assert.equal(server.totalConnections, 2);
 
     server.respondNext();
     server.respondNext();
-    const replies = await Promise.all(pending);
-    assert.deepEqual(replies, ["PONG", "PONG", "PONG"]);
-
-    await pool.close();
+    assert.deepEqual(await pending, Array(3).fill({ status: "fulfilled", value: "PONG" }));
   } finally {
+    t.mock.timers.reset();
     await server.close();
+    await pool.close();
   }
 });
 
@@ -450,7 +520,7 @@ test("ChunkPool wakes queued waiters in FIFO order", async () => {
   }
 });
 
-test("ChunkPool times out queued acquires", async () => {
+test("ChunkPool times out queued acquires", { timeout: 10000 }, async (t) => {
   const server = await startPingServer();
   try {
     const pool = new ChunkPool({
@@ -461,10 +531,11 @@ test("ChunkPool times out queued acquires", async () => {
       acquireTimeoutMs: 50,
     });
 
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const first = pool.ping();
     await server.waitForRequests(1);
 
-    await assert.rejects(
+    const rejection = assert.rejects(
       () => pool.ping(),
       (error: unknown) => {
         assert.ok(error instanceof ChunkTimeoutError);
@@ -473,6 +544,10 @@ test("ChunkPool times out queued acquires", async () => {
       },
     );
 
+    t.mock.timers.tick(50);
+    await rejection;
+    assert.equal(pool["waiters"].length, 0);
+    t.mock.timers.reset();
     server.respondNext();
     assert.equal(await first, "PONG");
     await pool.close();
@@ -592,4 +667,41 @@ test("ChunkClient clears stale buffered data after forced disconnect and can rec
       });
     });
   }
+});
+
+test("raw peer admission and fragments stay on one dedicated connection and close releases it", async () => {
+  const hello = "REPLICATION HELLO 'g' 'm' 'genesis' 'digest'";
+  let peer: Socket | undefined;
+  let admitted = 0;
+  const server = await startFakeServer(({ line }, socket) => {
+    if (line === "HELLO 3") return FAKE_HELLO;
+    if (line === hello) {
+      if (peer) return "-ERR INVALID_ARGUMENT reason=duplicate_peer already admitted\r\n";
+      peer = socket;
+      admitted++;
+      socket.on("end", () => { peer = undefined; });
+      return "+OK\r\n";
+    }
+    if (line.startsWith("REPLICATION FETCH")) {
+      assert.equal(socket, peer);
+      return "+OK\r\n";
+    }
+    assert.notEqual(socket, peer);
+    return "+PONG\r\n";
+  });
+  const pool = new ChunkPool({ port: server.port, maxConnections: 1 });
+  try {
+    for (let i = 0; i < 2; i++) {
+      const client = new ChunkClient({ port: server.port });
+      try {
+        await client.execute(hello);
+        await client.execute("REPLICATION FETCH 0 0");
+        await client.execute("REPLICATION FETCH 0 0 OFFSET 32768");
+        await assert.rejects(pool.withClient((lease) => lease.execute(hello)), /dedicated client/);
+        assert.equal(await pool.ping(), "PONG");
+      } finally { await client.close(); }
+    }
+    assert.equal(admitted, 2);
+    assert.equal(server.connections, 3);
+  } finally { await pool.close(); await server.close(); }
 });
