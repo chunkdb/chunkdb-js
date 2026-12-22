@@ -60,6 +60,31 @@ A follower refusal (`INVALID_ARGUMENT reason=follower`) is returned to the calle
 
 Use `watchResumable` or `watchReplicationResumable` to rediscover while consuming events. The [watch reconnect policy](CHANGE_FEED.md#resume) bounds these attempts. Process each event before requesting the next. For watches without a slot, the iterator sends `AFTER` with the last delivered position and returns any server `resync` event with its lineage fields. Rebuild state when the server reports a gap. A slot from the former primary may be missing on the replacement. `watchCatalogResumable` requests a fresh catalog snapshot after a disconnect.
 
+## Managed replication groups
+
+Set `managedGroup` on a client or pool to discover a directory-wide group. Supply one to eight seeds in `addresses` or a TLS URI such as `chunks://bot:PASSWORD@a.example:4242,b.example:4242/world`. A table is optional for discovery. Set `CHUNKDB_URI` to your group's URI to run the [group example](../examples/managed-group.ts).
+
+Discovery requires a SCRAM login, verified TLS and MONITOR or ADMIN on `*` for `SHOW REPLICATION GROUP`. With address options TLS defaults to on. Use `ca` for a private certificate authority. Each authenticated HELLO must advertise `quorum_failover`. Discovery checks the group ID, genesis and roster digest across members and reconnects. Set `managedGroup.groupId` to the expected 32-digit lowercase hexadecimal ID or let the first verified member establish it.
+
+The client probes the seeds and learned voters, incoming voters and learners. It checks the highest term observed, rejects conflicting leaders in one term and verifies the selected member on a fresh connection. `client.serverInfo()?.replication?.group` describes that login. `await client.showReplicationGroup()` and the pool method report the current local view, including roster endpoints. The election `term` and the committed entry's `commitTerm` are distinct bigint values.
+
+| `managedGroup.readPreference` | Source for ordinary reads and read-only transactions |
+| --- | --- |
+| `"leader"` (default) | Serving leader |
+| `"follower"` | Follower or learner only |
+| `"prefer_follower"` | Follower or learner, falling back to the serving leader |
+| `"any"` | First eligible member, including a bootstrapped reader without election metadata |
+
+Follower and learner reads can lag. Writes, mixed transactions and unrecognized statements require a leader with both group fences clear. A server can still refuse a specific operation with `INVALID_ARGUMENT reason=replication_fenced`. For example, a leader accepting membership changes can still fence table writes. Groups without elections support reads with `"any"`. Use a direct connection to inspect a standalone server or an incomplete bootstrap.
+
+The client drains a pipeline before changing routes and refreshes cached schemas on the destination. A transaction stays on its original connection. `pool.withClient` pins the callback to one leader session, including its reads. If the session fails, end the callback and acquire another lease. Connection IDs belong to one member. Use a direct connection to that member for `cancel` and `killConnection`.
+
+Dedicated watches use the leader. A resumable watch stops with `ChunkProtocolError` if the replacement leader is a different member. Check the new source and open a new watch before continuing.
+
+After a disconnect, the next operation rediscovers the group. For an isolated statement refused before admission with `INVALID_ARGUMENT` and `reason=not_leader`, `stale_term` or `no_quorum`, the client reconnects and tries the operation once. This retry excludes transactions, session commands, explicit leases, concurrent requests and writes with unknown outcomes. An unanswered write can have applied. Check its outcome before issuing another write.
+
+Discovery makes one pass plus up to `managedGroup.maxReconnectAttempts` additional passes (default 3). Set it to 0 to disable additional passes and automatic statement retry. The wait before reconnecting starts at `initialReconnectDelayMs` (50 ms) and doubles up to `maxReconnectDelayMs` (2000 ms), both inside `managedGroup`. A rate-limit hint above that ceiling surfaces the server error. `connectTimeoutMs` bounds each dial, login and probe together. `client.close()` cancels discovery and backoff.
+
 ## Pipelining
 
 One client sends concurrent calls on the same connection without a round trip between ordinary requests. Replies match requests in wire order, even when a socket read contains several replies.

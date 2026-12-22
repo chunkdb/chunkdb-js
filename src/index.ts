@@ -67,6 +67,11 @@ export { formatChunkUri, parseChunkUri, tableFromUriPath } from "./uri.js";
 export { scramVerifier } from "./scram.js";
 export type {
   ChunkAddress,
+  ChunkManagedGroupOptions,
+  ChunkReadPreference,
+  ChunkGroupInfo,
+  ChunkGroupMember,
+  ChunkReplicationGroup,
   ChunkConnectionInfo,
   ChunkConnectionProgress,
   ChunkAxis,

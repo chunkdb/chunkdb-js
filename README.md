@@ -63,6 +63,14 @@ Use `createIndex(table, name, column)` for a fixed-width block column with a key
 
 For `getBlocksInRange` and `getBlocksInRangeUnpaged` with a `where` filter, scan permission is required when `client.serverInfo()?.options?.block_value_lookup === true`, the rectangle spans more than 16 chunk cells, and no usable index plan can serve the page. Set `helloOptions: { block_value_lookup: true }` to request this behavior. Smaller rectangles and default connections can scan without the flag. [Index and lookup guide](https://github.com/chunkdb/chunkdb-js/blob/main/docs/INDEXES.md)
 
+## Managed replication groups
+
+Pass `managedGroup: {}` to `connect`, `connectUri` or `connectPool` to use one to eight addresses as seeds for a whole group. Use a `chunks://` URI with a SCRAM login, trusted TLS certificates and MONITOR or ADMIN on `*`. The client discovers members with `SHOW REPLICATION GROUP` and routes writes to the serving leader.
+
+Reads default to the leader. Use `managedGroup: { readPreference: "any" }` to read from a bootstrapped group without elections. Reads from another member can lag. A group can still fence table writes even when it has a leader. The client never repeats a write whose outcome is unknown.
+
+[Read preferences and reconnect behavior](https://github.com/chunkdb/chunkdb-js/blob/main/docs/CONNECTIONS.md#managed-replication-groups) · [Group example](https://github.com/chunkdb/chunkdb-js/blob/main/examples/managed-group.ts)
+
 ## Guides and reference
 
 - [Connections and errors](https://github.com/chunkdb/chunkdb-js/blob/main/docs/CONNECTIONS.md) covers login, TLS, pools and [pipelining](https://github.com/chunkdb/chunkdb-js/blob/main/docs/CONNECTIONS.md#pipelining).

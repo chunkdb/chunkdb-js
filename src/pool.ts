@@ -3,7 +3,8 @@ import {
   ChunkTimeoutError,
   isTransportError,
 } from "./errors.js";
-import { ChunkClient, kPoolSchemaChanges } from "./client.js";
+import { ChunkClient, kGroupLease, kPoolSchemaChanges } from "./client.js";
+import { managedGroup } from "./managed-group.js";
 import { copyAreaPageArguments } from "./area-page.js";
 import { scanAllChunks, scanAllChunks3D } from "./chunk-scan.js";
 import type { ChunkWatch } from "./watch.js";
@@ -67,6 +68,7 @@ import type {
   ChunkBlockMetadata,
   ChunkAreaMetadata,
   ChunkStatus,
+  ChunkReplicationGroup,
   ChunkArea,
   ChunkAreaEntry,
   ChunkAreaRawEntry,
@@ -148,6 +150,7 @@ function toClientOptions(options: ChunkPoolOptions): ChunkClientOptions {
     host: options.host,
     port: options.port,
     addresses: options.addresses?.map((address) => ({ ...address })),
+    managedGroup: managedGroup(options.managedGroup),
     uri: options.uri,
     user: options.user,
     password: options.password,
@@ -248,19 +251,22 @@ export class ChunkPool {
   }
 
   withClient<T>(fn: (client: ChunkClient) => Promise<T>, options?: { schemaChanges?: boolean }): Promise<T> {
-    if (options?.schemaChanges) return this.tableStatement(undefined, fn);
-    return this.withLease(fn, false);
+    if (options?.schemaChanges) return this.tableStatement(undefined, fn, true);
+    return this.withLease(fn, false, true);
   }
 
-  private async withLease<T>(fn: (client: ChunkClient) => Promise<T>, exclusive: boolean): Promise<T> {
+  private async withLease<T>(fn: (client: ChunkClient) => Promise<T>, exclusive = false, explicit = false): Promise<T> {
     const client = await this.acquire(exclusive);
+    const pin = explicit && this.clientOptions.managedGroup !== undefined;
     let discard = false;
     try {
+      if (pin) await client[kGroupLease](true);
       return await fn(client);
     } catch (error) {
       discard = isTransportError(error);
       throw error;
     } finally {
+      if (pin && await client[kGroupLease](false)) discard = true;
       if (exclusive) client[kPoolSchemaChanges](false);
       await this.release(client, discard);
     }
@@ -274,12 +280,12 @@ export class ChunkPool {
     }
     const changed = schemaChanges(statement);
     const execute = (client: ChunkClient) => client.execute(statement, parameters);
-    if (changed === null) return this.withClient(execute);
+    if (changed === null) return this.withLease(execute);
     return this.tableStatement(changed === "*" ? undefined : [changed], execute);
   }
 
   describe(table?: string): Promise<ChunkTableSchema> {
-    return this.withClient(async (client) => await client.describe(table));
+    return this.withLease(async (client) => await client.describe(table));
   }
 
   rowMapper<const S extends ChunkRowDescription>(table: string, description: S): Promise<ChunkRowMapper<S>> {
@@ -288,7 +294,7 @@ export class ChunkPool {
 
   /** @internal */
   [kRowLayout](table: string): Promise<TableLayout> {
-    return this.withClient((client) => client[kRowLayout](table));
+    return this.withLease((client) => client[kRowLayout](table));
   }
 
   /** A dedicated watch, independent of pooled leases; close it separately. */
@@ -338,35 +344,37 @@ export class ChunkPool {
   }
 
   listTables(): Promise<string[]> {
-    return this.withClient(async (client) => await client.listTables());
+    return this.withLease(async (client) => await client.listTables());
   }
 
-  enableFeature(name: string): Promise<void> { return this.withClient((client) => client.enableFeature(name)); }
+  enableFeature(name: string): Promise<void> { return this.withLease((client) => client.enableFeature(name)); }
 
-  showStatus(): Promise<ChunkStatus> { return this.withClient((client) => client.showStatus()); }
+  showStatus(): Promise<ChunkStatus> { return this.withLease((client) => client.showStatus()); }
+
+  showReplicationGroup(): Promise<ChunkReplicationGroup> { return this.withLease((client) => client.showReplicationGroup()); }
 
   getBlockWithMetadata(x: number, y: number, options: ChunkReadOptions = {}): Promise<ChunkBlockMetadata> {
-    return this.withClient((client) => client.getBlockWithMetadata(x, y, options));
+    return this.withLease((client) => client.getBlockWithMetadata(x, y, options));
   }
 
   getAreaWithSchema(area: ChunkArea, options: ChunkAreaReadOptions = {}): Promise<ChunkAreaMetadata<ChunkAreaEntry>> {
-    return this.withClient((client) => client.getAreaWithSchema(area, options));
+    return this.withLease((client) => client.getAreaWithSchema(area, options));
   }
 
   getAreaRawWithSchema(area: ChunkArea, options: ChunkAreaReadOptions = {}): Promise<ChunkAreaMetadata<ChunkAreaRawEntry>> {
-    return this.withClient((client) => client.getAreaRawWithSchema(area, options));
+    return this.withLease((client) => client.getAreaRawWithSchema(area, options));
   }
 
   createSlot(table: string, name: string, options: ChunkSlotOptions = {}): Promise<void> {
-    return this.withClient((client) => client.createSlot(table, name, options));
+    return this.withLease((client) => client.createSlot(table, name, options));
   }
 
   dropSlot(table: string, name: string, options: ChunkDropSlotOptions = {}): Promise<void> {
-    return this.withClient((client) => client.dropSlot(table, name, options));
+    return this.withLease((client) => client.dropSlot(table, name, options));
   }
 
   listSlots(table?: string, prefix?: string): Promise<ChunkSlot[]> {
-    return this.withClient((client) => client.listSlots(table, prefix));
+    return this.withLease((client) => client.listSlots(table, prefix));
   }
 
   createTable(name: string, definition: ChunkTableDefinition | Omit<ChunkTableDefinition, "chunk">): Promise<void> {
@@ -403,159 +411,159 @@ export class ChunkPool {
   }
 
   tableStats(name: string): Promise<ChunkTableStats> {
-    return this.withClient(async (client) => await client.tableStats(name));
+    return this.withLease(async (client) => await client.tableStats(name));
   }
 
   checkTable(name: string, selector?: ChunkCheckTableSelector): Promise<ChunkCheckTableResult> {
-    return this.withClient((client) => client.checkTable(name, selector));
+    return this.withLease((client) => client.checkTable(name, selector));
   }
 
   compactTombstones(name: string, before: bigint): Promise<bigint> {
-    return this.withClient(async (client) => await client.compactTombstones(name, before));
+    return this.withLease(async (client) => await client.compactTombstones(name, before));
   }
 
   aggregate(selector: ChunkAggregateSelector, functions: readonly ChunkAggregateFunction[], options: ChunkAggregateOptions = {}): Promise<ChunkAggregateResult> {
-    return this.withClient(async (client) => await client.aggregate(selector, functions, options));
+    return this.withLease(async (client) => await client.aggregate(selector, functions, options));
   }
 
   aggregateByChunk(selector: ChunkAggregateSelector, functions: readonly ChunkAggregateFunction[], options: ChunkAggregateOptions = {}): Promise<ChunkAggregateRow[]> {
-    return this.withClient(async (client) => await client.aggregateByChunk(selector, functions, options));
+    return this.withLease(async (client) => await client.aggregateByChunk(selector, functions, options));
   }
 
   getBlock(x: number, y: number, options: ChunkReadOptions = {}): Promise<ChunkRow | null> {
-    return this.withClient(async (client) => await client.getBlock(x, y, options));
+    return this.withLease(async (client) => await client.getBlock(x, y, options));
   }
 
   setBlock(x: number, y: number, values: Readonly<Record<string, ChunkValue | ChunkExpr>>, options: ChunkWriteOptions = {}): Promise<bigint> {
-    return this.withClient(async (client) => await client.setBlock(x, y, values, options));
+    return this.withLease(async (client) => await client.setBlock(x, y, values, options));
   }
 
   deleteBlock(x: number, y: number, options: ChunkWriteOptions = {}): Promise<bigint> {
-    return this.withClient(async (client) => await client.deleteBlock(x, y, options));
+    return this.withLease(async (client) => await client.deleteBlock(x, y, options));
   }
 
   getChunk(cx: number, cy: number, options: ChunkReadOptions = {}): Promise<ChunkState | null> {
-    return this.withClient(async (client) => await client.getChunk(cx, cy, options));
+    return this.withLease(async (client) => await client.getChunk(cx, cy, options));
   }
 
   getChunkRaw(cx: number, cy: number, options: ChunkReadOptions = {}): Promise<Buffer | null> {
-    return this.withClient(async (client) => await client.getChunkRaw(cx, cy, options));
+    return this.withLease(async (client) => await client.getChunkRaw(cx, cy, options));
   }
 
   setChunk(cx: number, cy: number, state: ChunkStateInput, options: ChunkWriteOptions = {}): Promise<bigint> {
-    return this.withClient(async (client) => await client.setChunk(cx, cy, state, options));
+    return this.withLease(async (client) => await client.setChunk(cx, cy, state, options));
   }
 
   getBlock3D(x: ChunkAxis, y: ChunkAxis, z: ChunkAxis, options: ChunkReadOptions = {}): Promise<ChunkRow | null> {
-    return this.withClient(async (client) => client.getBlock3D(x, y, z, options));
+    return this.withLease(async (client) => client.getBlock3D(x, y, z, options));
   }
 
   getBlock3DWithMetadata(x: ChunkAxis, y: ChunkAxis, z: ChunkAxis, options: ChunkReadOptions = {}): Promise<ChunkBlockMetadata> {
-    return this.withClient(async (client) => client.getBlock3DWithMetadata(x, y, z, options));
+    return this.withLease(async (client) => client.getBlock3DWithMetadata(x, y, z, options));
   }
 
   setBlockReturning(x: number, y: number, values: Readonly<Record<string, ChunkValue | ChunkExpr>>, options: ChunkReturningOptions = {}): Promise<ChunkWriteResult> {
-    return this.withClient(async (client) => await client.setBlockReturning(x, y, values, options));
+    return this.withLease(async (client) => await client.setBlockReturning(x, y, values, options));
   }
 
   deleteBlockReturning(x: number, y: number, options: ChunkReturningOptions = {}): Promise<ChunkWriteResult> {
-    return this.withClient(async (client) => await client.deleteBlockReturning(x, y, options));
+    return this.withLease(async (client) => await client.deleteBlockReturning(x, y, options));
   }
 
   setBlock3DReturning(x: ChunkAxis, y: ChunkAxis, z: ChunkAxis, values: Readonly<Record<string, ChunkValue | ChunkExpr>>, options: ChunkReturningOptions = {}): Promise<ChunkWriteResult> {
-    return this.withClient((client) => client.setBlock3DReturning(x, y, z, values, options));
+    return this.withLease((client) => client.setBlock3DReturning(x, y, z, values, options));
   }
 
   deleteBlock3DReturning(x: ChunkAxis, y: ChunkAxis, z: ChunkAxis, options: ChunkReturningOptions = {}): Promise<ChunkWriteResult> {
-    return this.withClient((client) => client.deleteBlock3DReturning(x, y, z, options));
+    return this.withLease((client) => client.deleteBlock3DReturning(x, y, z, options));
   }
 
   setBlock3D(x: ChunkAxis, y: ChunkAxis, z: ChunkAxis, values: Readonly<Record<string, ChunkValue | ChunkExpr>>, options: ChunkWriteOptions = {}): Promise<bigint> {
-    return this.withClient(async (client) => client.setBlock3D(x, y, z, values, options));
+    return this.withLease(async (client) => client.setBlock3D(x, y, z, values, options));
   }
 
   deleteBlock3D(x: ChunkAxis, y: ChunkAxis, z: ChunkAxis, options: ChunkWriteOptions = {}): Promise<bigint> {
-    return this.withClient(async (client) => client.deleteBlock3D(x, y, z, options));
+    return this.withLease(async (client) => client.deleteBlock3D(x, y, z, options));
   }
 
   getChunk3D(x: ChunkAxis, y: ChunkAxis, z: ChunkAxis, options: ChunkReadOptions = {}): Promise<ChunkState | null> {
-    return this.withClient(async (client) => client.getChunk3D(x, y, z, options));
+    return this.withLease(async (client) => client.getChunk3D(x, y, z, options));
   }
 
   getChunkRaw3D(x: ChunkAxis, y: ChunkAxis, z: ChunkAxis, options: ChunkReadOptions = {}): Promise<Buffer | null> {
-    return this.withClient(async (client) => client.getChunkRaw3D(x, y, z, options));
+    return this.withLease(async (client) => client.getChunkRaw3D(x, y, z, options));
   }
 
   setChunk3D(x: ChunkAxis, y: ChunkAxis, z: ChunkAxis, state: ChunkStateInput, options: ChunkWriteOptions = {}): Promise<bigint> {
-    return this.withClient(async (client) => client.setChunk3D(x, y, z, state, options));
+    return this.withLease(async (client) => client.setChunk3D(x, y, z, state, options));
   }
 
   setChunkRaw3D(x: ChunkAxis, y: ChunkAxis, z: ChunkAxis, form: Uint8Array, options: ChunkWriteOptions = {}): Promise<bigint> {
-    return this.withClient(async (client) => client.setChunkRaw3D(x, y, z, form, options));
+    return this.withLease(async (client) => client.setChunkRaw3D(x, y, z, form, options));
   }
 
   setChunkColumns(x: number, y: number, columns: readonly string[], state: ChunkStateInput, options: ChunkWriteOptions = {}): Promise<bigint> {
-    return this.withClient(async (client) => client.setChunkColumns(x, y, columns, state, options));
+    return this.withLease(async (client) => client.setChunkColumns(x, y, columns, state, options));
   }
 
   setChunkColumns3D(x: ChunkAxis, y: ChunkAxis, z: ChunkAxis, columns: readonly string[], state: ChunkStateInput, options: ChunkWriteOptions = {}): Promise<bigint> {
-    return this.withClient(async (client) => client.setChunkColumns3D(x, y, z, columns, state, options));
+    return this.withLease(async (client) => client.setChunkColumns3D(x, y, z, columns, state, options));
   }
 
   setChunkMetadata(x: number, y: number, values: Readonly<ChunkRow>, options: ChunkWriteOptions = {}): Promise<bigint> {
-    return this.withClient(async (client) => client.setChunkMetadata(x, y, values, options));
+    return this.withLease(async (client) => client.setChunkMetadata(x, y, values, options));
   }
 
   setChunkMetadata3D(x: ChunkAxis, y: ChunkAxis, z: ChunkAxis, values: Readonly<ChunkRow>, options: ChunkWriteOptions = {}): Promise<bigint> {
-    return this.withClient(async (client) => client.setChunkMetadata3D(x, y, z, values, options));
+    return this.withLease(async (client) => client.setChunkMetadata3D(x, y, z, values, options));
   }
 
   getArea3D(area: ChunkArea3D, options: ChunkAreaReadOptions = {}): Promise<ChunkAreaEntry3D[]> {
-    return this.withClient(async (client) => client.getArea3D(area, options));
+    return this.withLease(async (client) => client.getArea3D(area, options));
   }
 
   async getAreaPage(area: ChunkArea2D, options: ChunkAreaPageOptions = {}): Promise<ChunkAreaPage> {
     const input = copyAreaPageArguments(area, options);
-    return this.withClient((client) => client.getAreaPage(input.area, input.options));
+    return this.withLease((client) => client.getAreaPage(input.area, input.options));
   }
 
   async getAreaRawPage(area: ChunkArea2D, options: ChunkAreaPageOptions = {}): Promise<ChunkAreaRawPage> {
     const input = copyAreaPageArguments(area, options);
-    return this.withClient((client) => client.getAreaRawPage(input.area, input.options));
+    return this.withLease((client) => client.getAreaRawPage(input.area, input.options));
   }
 
   async getAreaPage3D(area: ChunkArea3D, options: ChunkAreaPageOptions3D = {}): Promise<ChunkAreaPage3D> {
     const input = copyAreaPageArguments(area, options);
-    return this.withClient((client) => client.getAreaPage3D(input.area, input.options));
+    return this.withLease((client) => client.getAreaPage3D(input.area, input.options));
   }
 
   async getAreaRawPage3D(area: ChunkArea3D, options: ChunkAreaPageOptions3D = {}): Promise<ChunkAreaRawPage3D> {
     const input = copyAreaPageArguments(area, options);
-    return this.withClient((client) => client.getAreaRawPage3D(input.area, input.options));
+    return this.withLease((client) => client.getAreaRawPage3D(input.area, input.options));
   }
 
   getAreaRaw3D(area: ChunkArea3D, options: ChunkAreaReadOptions = {}): Promise<ChunkAreaRawEntry3D[]> {
-    return this.withClient(async (client) => client.getAreaRaw3D(area, options));
+    return this.withLease(async (client) => client.getAreaRaw3D(area, options));
   }
 
   getArea3DWithSchema(area: ChunkArea3D, options: ChunkAreaReadOptions = {}): Promise<ChunkAreaMetadata<ChunkAreaEntry3D>> {
-    return this.withClient(async (client) => client.getArea3DWithSchema(area, options));
+    return this.withLease(async (client) => client.getArea3DWithSchema(area, options));
   }
 
   getAreaRaw3DWithSchema(area: ChunkArea3D, options: ChunkAreaReadOptions = {}): Promise<ChunkAreaMetadata<ChunkAreaRawEntry3D>> {
-    return this.withClient(async (client) => client.getAreaRaw3DWithSchema(area, options));
+    return this.withLease(async (client) => client.getAreaRaw3DWithSchema(area, options));
   }
 
   setChunkRaw(cx: number, cy: number, form: Uint8Array, options: ChunkWriteOptions = {}): Promise<bigint> {
-    return this.withClient(async (client) => await client.setChunkRaw(cx, cy, form, options));
+    return this.withLease(async (client) => await client.setChunkRaw(cx, cy, form, options));
   }
 
   getArea(area: ChunkArea, options: ChunkAreaReadOptions = {}): Promise<ChunkAreaEntry[]> {
-    return this.withClient(async (client) => await client.getArea(area, options));
+    return this.withLease(async (client) => await client.getArea(area, options));
   }
 
   getAreaRaw(area: ChunkArea, options: ChunkAreaReadOptions = {}): Promise<ChunkAreaRawEntry[]> {
-    return this.withClient(async (client) => await client.getAreaRaw(area, options));
+    return this.withLease(async (client) => await client.getAreaRaw(area, options));
   }
 
   /**
@@ -563,48 +571,48 @@ export class ChunkPool {
    * transaction holds until it ends; other calls use other connections.
    */
   setChunkBlocks(chunk: ChunkBlockPoint, edits: readonly ChunkBlockEdit[], options: ChunkBatchWriteOptions = {}): Promise<bigint> {
-    return this.withClient((client) => client.setChunkBlocks(chunk, edits, options));
+    return this.withLease((client) => client.setChunkBlocks(chunk, edits, options));
   }
 
   getBlockAt(point: ChunkBlockPoint, options: ChunkBlockPointsOptions = {}): Promise<ChunkBlockReadResult> {
-    return this.withClient((client) => client.getBlockAt(point, options));
+    return this.withLease((client) => client.getBlockAt(point, options));
   }
 
   getBlocksAt(points: readonly ChunkBlockPoint[], options: ChunkBlockPointsOptions = {}): Promise<ChunkBlockPointsResult> {
-    return this.withClient((client) => client.getBlocksAt(points, options));
+    return this.withLease((client) => client.getBlocksAt(points, options));
   }
 
   getBlocksInRangeUnpaged(range: ChunkBlockRange, where?: ChunkCondition,
     options: Omit<ChunkBlockRangeOptions, "limit" | "after"> = {}): Promise<ChunkAreaMetadata<ChunkAreaPageEntry | ChunkAreaEntry3D>> {
-    return this.withClient((client) => client.getBlocksInRangeUnpaged(range, where, options));
+    return this.withLease((client) => client.getBlocksInRangeUnpaged(range, where, options));
   }
 
   getBlocksInRange(range: ChunkBlockRange, where?: ChunkCondition, options: ChunkBlockRangeOptions = {}): Promise<ChunkAreaPage | ChunkAreaPage3D> {
-    return this.withClient((client) => client.getBlocksInRange(range, where, options));
+    return this.withLease((client) => client.getBlocksInRange(range, where, options));
   }
 
   getBlocksByValue(where: ChunkCondition, options: ChunkBlockLookupOptions = {}): Promise<ChunkBlockLookupPage> {
-    return this.withClient((client) => client.getBlocksByValue(where, options));
+    return this.withLease((client) => client.getBlocksByValue(where, options));
   }
 
   transaction(fn: (tx: ChunkTransaction) => unknown, options: ChunkTransactionOptions = {}): Promise<bigint | null> {
-    return this.withClient(async (client) => await client.transaction(fn, options));
+    return this.withLease(async (client) => await client.transaction(fn, options));
   }
 
   scanChunks(options: ChunkScanOptions = {}): Promise<ChunkScanPage> {
-    return this.withClient(async (client) => await client.scanChunks(options));
+    return this.withLease(async (client) => await client.scanChunks(options));
   }
 
   scanChunksWithOptions(options: ChunkScanDataOptions = {}): Promise<ChunkScanDataPage> {
-    return this.withClient(async (client) => client.scanChunksWithOptions(options));
+    return this.withLease(async (client) => client.scanChunksWithOptions(options));
   }
 
   scanChunks2D(options: ChunkScanOptions2D = {}): Promise<ChunkScanPage2D> {
-    return this.withClient((client) => client.scanChunks2D(options));
+    return this.withLease((client) => client.scanChunks2D(options));
   }
 
   scanChunks3D(options: ChunkScanOptions3D = {}): Promise<ChunkScanPage3D> {
-    return this.withClient(async (client) => client.scanChunks3D(options));
+    return this.withLease(async (client) => client.scanChunks3D(options));
   }
 
   scanAllChunks3D(options: Omit<ChunkScanOptions3D, "after" | "since" | "withData" | "columns" | "where" | "blocks"> = {}): AsyncGenerator<ChunkCoord3D, void, undefined> {
@@ -617,35 +625,35 @@ export class ChunkPool {
   }
 
   ping(): Promise<"PONG"> {
-    return this.withClient(async (client) => await client.ping());
+    return this.withLease(async (client) => await client.ping());
   }
 
   showConnections(): Promise<ChunkConnectionInfo[]> {
-    return this.withClient(async (client) => await client.showConnections());
+    return this.withLease(async (client) => await client.showConnections());
   }
 
   cancel(id: bigint): Promise<boolean> {
-    return this.withClient(async (client) => await client.cancel(id));
+    return this.withLease(async (client) => await client.cancel(id));
   }
 
   killConnection(id: bigint): Promise<boolean> {
-    return this.withClient(async (client) => await client.killConnection(id));
+    return this.withLease(async (client) => await client.killConnection(id));
   }
 
   flushWal(): Promise<void> {
-    return this.withClient(async (client) => await client.flushWal());
+    return this.withLease(async (client) => await client.flushWal());
   }
 
   metrics(): Promise<string> {
-    return this.withClient(async (client) => await client.metrics());
+    return this.withLease(async (client) => await client.metrics());
   }
 
   backup(destination: string, options: ChunkBackupOptions = {}): Promise<ChunkBackupResult> {
-    return this.withClient((client) => client.backup(destination, options));
+    return this.withLease((client) => client.backup(destination, options));
   }
 
   applyReplication(wire: Uint8Array): Promise<"applied" | "skipped"> {
-    return this.withClient((client) => client.applyReplication(wire));
+    return this.withLease((client) => client.applyReplication(wire));
   }
 
   applyCatalog(wire: Uint8Array): Promise<ChunkPosition> {
@@ -653,7 +661,7 @@ export class ChunkPool {
   }
 
   showAppliedCatalog(): Promise<ChunkPosition | null> {
-    return this.withClient((client) => client.showAppliedCatalog());
+    return this.withLease((client) => client.showAppliedCatalog());
   }
 
   restoreTable(table: string, backup: string, options: { as?: string } = {}): Promise<ChunkRestoreResult> {
@@ -662,59 +670,59 @@ export class ChunkPool {
   }
 
   reloadTls(): Promise<void> {
-    return this.withClient(async (client) => await client.reloadTls());
+    return this.withLease(async (client) => await client.reloadTls());
   }
 
   setUserLimits(name: string, limits: ChunkUserLimits): Promise<void> {
-    return this.withClient(async (client) => await client.setUserLimits(name, limits));
+    return this.withLease(async (client) => await client.setUserLimits(name, limits));
   }
 
   listMigrations(): Promise<ChunkMigrationRecord[]> {
-    return this.withClient(async (client) => await client.listMigrations());
+    return this.withLease(async (client) => await client.listMigrations());
   }
 
   createUser(name: string, password: string, options: ChunkCreateUserOptions = {}): Promise<void> {
-    return this.withClient(async (client) => await client.createUser(name, password, options));
+    return this.withLease(async (client) => await client.createUser(name, password, options));
   }
 
   setPassword(name: string, password: string): Promise<void> {
-    return this.withClient(async (client) => await client.setPassword(name, password));
+    return this.withLease(async (client) => await client.setPassword(name, password));
   }
 
   setManagesUsers(name: string, managesUsers: boolean): Promise<void> {
-    return this.withClient(async (client) => await client.setManagesUsers(name, managesUsers));
+    return this.withLease(async (client) => await client.setManagesUsers(name, managesUsers));
   }
 
   setRequiresChannelBinding(name: string, requiresChannelBinding: boolean): Promise<void> {
-    return this.withClient(async (client) => await client.setRequiresChannelBinding(name, requiresChannelBinding));
+    return this.withLease(async (client) => await client.setRequiresChannelBinding(name, requiresChannelBinding));
   }
 
   dropUser(name: string, options: { ifExists?: boolean } = {}): Promise<void> {
-    return this.withClient(async (client) => await client.dropUser(name, options));
+    return this.withLease(async (client) => await client.dropUser(name, options));
   }
 
   addVerifier(name: string, verifier: string): Promise<void> {
-    return this.withClient(async (client) => await client.addVerifier(name, verifier));
+    return this.withLease(async (client) => await client.addVerifier(name, verifier));
   }
 
   dropOldVerifier(name: string): Promise<void> {
-    return this.withClient(async (client) => await client.dropOldVerifier(name));
+    return this.withLease(async (client) => await client.dropOldVerifier(name));
   }
 
   grant(right: ChunkRight | readonly ChunkRight[], table: string, user: string): Promise<void> {
-    return this.withClient(async (client) => await client.grant(right, table, user));
+    return this.withLease(async (client) => await client.grant(right, table, user));
   }
 
   revoke(right: ChunkRight | readonly ChunkRight[], table: string, user: string): Promise<void> {
-    return this.withClient(async (client) => await client.revoke(right, table, user));
+    return this.withLease(async (client) => await client.revoke(right, table, user));
   }
 
   listUsers(): Promise<ChunkUser[]> {
-    return this.withClient(async (client) => await client.listUsers());
+    return this.withLease(async (client) => await client.listUsers());
   }
 
   // Drain older leases before the mutation and invalidate before admitting later leases.
-  private tableStatement<T>(tables: readonly string[] | undefined, statement: (client: ChunkClient) => Promise<T>): Promise<T> {
+  private tableStatement<T>(tables: readonly string[] | undefined, statement: (client: ChunkClient) => Promise<T>, explicit = false): Promise<T> {
     return this.withLease(async (client) => {
       try {
         return await statement(client);
@@ -722,7 +730,7 @@ export class ChunkPool {
         if (tables === undefined) this.clearSchemaCache();
         else for (const table of tables) this.clearSchemaCache(table);
       }
-    }, true);
+    }, true, explicit);
   }
 
   private createClient(): ChunkClient {
@@ -754,7 +762,9 @@ export class ChunkPool {
     this.activeLeases += 1;
     this.exclusiveLease = exclusive;
     try {
-      await client.connect();
+      // Group methods choose a route at the start of the operation. An
+      // explicit withClient lease selects and pins its leader before entry.
+      if (!this.clientOptions.managedGroup) await client.connect();
       if (exclusive) client[kPoolSchemaChanges](true);
       return client;
     } catch (error) {

@@ -1,5 +1,6 @@
 import { createHash, createHmac, pbkdf2Sync, randomBytes } from "node:crypto";
 import net, { type Socket } from "node:net";
+import tls from "node:tls";
 import { countParameters } from "../src/protocol";
 
 // The HELLO 3 reply; `signature` is the SCRAM server-final message, null
@@ -103,11 +104,12 @@ export interface FakeServer {
  */
 export async function startFakeServer(
   answer: (request: FakeRequest, socket: Socket) => string | Buffer | null | Promise<string | Buffer | null>,
+  secure?: tls.TlsOptions,
 ): Promise<FakeServer> {
   const requests: FakeRequest[] = [];
   const sockets = new Set<Socket>();
   let connections = 0;
-  const server = net.createServer((socket) => {
+  const accept = (socket: Socket) => {
     connections += 1;
     sockets.add(socket);
     socket.on("close", () => sockets.delete(socket));
@@ -154,7 +156,8 @@ export async function startFakeServer(
         });
       }
     });
-  });
+  };
+  const server = secure ? tls.createServer(secure, accept) : net.createServer(accept);
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", () => resolve());

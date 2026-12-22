@@ -81,6 +81,8 @@ Close watches separately from their originating client or pool.
 
 ## Resume
 
+With [managed group discovery](CONNECTIONS.md#managed-replication-groups), a resumable watch reconnects only to its original member while that member serves as leader. A member change raises `ChunkProtocolError` before the client transfers a cursor or ACK. Check the new source and open a new watch.
+
 `start` reports the first attachment. Each connection checks event epochs against its own start and accepts an ordinary `resync` into the table's current epoch.
 
 Use `client.watchResumable(table, { after: savedPosition })` or `pool.watchResumable(...)` to reconnect a plain watch from the most recent delivered change, chunks, schema, progress or resync position. Process each event before asking for the next one, as in a `for await` loop. Start without `after` to watch from the current frontier. When you restart your application, pass the position you saved with its output.
@@ -123,7 +125,7 @@ Use a separate receiver data directory for each primary. Applying a complete sna
 
 `client.watchReplication(table, { after: savedPosition })` and `pool.watchReplication(...)` open a dedicated single-table replication stream. The server needs to advertise `replication_watch`, and the login needs REPLICATION on `*`. Omit `after` to start at the server's current position.
 
-With several addresses, both `watchReplication` and `watchReplicationResumable` also require MONITOR or ADMIN on `*` for the `SHOW STATUS` discovery probe. A single-address connection supports a login with REPLICATION alone.
+For manual primary discovery, both `watchReplication` and `watchReplicationResumable` also require MONITOR or ADMIN on `*` for the `SHOW STATUS` probe. A direct single-address connection supports a login with REPLICATION alone.
 
 Pass `dims: 2` or `dims: 3` with either watch method if the login has REPLICATION alone and the stream may begin with a `collect` event. Use the dimension count of the table at the saved epoch. The client otherwise learns the dimensions from a schema or commit event. If a nonempty `collect` arrives first, the client uses DESCRIBE on a separate connection, which requires READ on the table.
 

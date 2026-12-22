@@ -10,6 +10,58 @@ export interface ChunkAddress {
   port?: number;
 }
 
+export type ChunkReadPreference = "leader" | "follower" | "prefer_follower" | "any";
+
+/** Opt in to directory-wide discovery using the connection addresses as seeds. */
+export interface ChunkManagedGroupOptions {
+  /** Expected 32-digit lowercase hex group ID. Otherwise pinned on first discovery. */
+  groupId?: string;
+  /** Default "leader". Other members may lag behind the leader. */
+  readPreference?: ChunkReadPreference;
+  /** Additional discovery passes after the first, default 3. */
+  maxReconnectAttempts?: number;
+  /** First backoff, default 50 ms. */
+  initialReconnectDelayMs?: number;
+  /** Backoff ceiling, default 2000 ms. */
+  maxReconnectDelayMs?: number;
+}
+
+export interface ChunkGroupMember {
+  memberId: string;
+  endpoint: string;
+  peerUser: string;
+}
+
+export type ChunkGroupInfo = {
+  state: "bootstrap_required";
+  writesFenced: boolean;
+  electionsFenced: boolean;
+} | {
+  state: "bootstrapped";
+  writesFenced: boolean;
+  electionsFenced: boolean;
+  groupId: string;
+  memberId: string;
+  genesis: string;
+  rosterDigest: string;
+  term?: bigint;
+  role?: "leader" | "follower" | "candidate" | "learner" | "removed" | "fenced";
+  leaderId?: string;
+  leaderEndpoint?: string;
+};
+
+export type ChunkReplicationGroup = { state: "standalone" } | (ChunkGroupInfo & {
+  voters: ChunkGroupMember[];
+  incomingVoters?: ChunkGroupMember[];
+  learners?: ChunkGroupMember[];
+  commitTerm?: bigint;
+  commitIndex?: bigint;
+  lastTerm?: bigint;
+  lastIndex?: bigint;
+  appliedIndex?: bigint;
+  votedFor?: string;
+});
+
 export interface ParsedChunkUri {
   scheme: ChunkScheme;
   secure: boolean;
@@ -27,8 +79,10 @@ export interface ParsedChunkUri {
 export interface ChunkClientOptions {
   host?: string;
   port?: number;
-  /** Ordered addresses for one table. Overrides URI addresses and cannot be combined with host or port. */
+  /** Ordered addresses for one table or group seeds. Overrides URI addresses and cannot be combined with host or port. */
   addresses?: readonly ChunkAddress[];
+  /** Discover members over verified TLS using SHOW REPLICATION GROUP. */
+  managedGroup?: ChunkManagedGroupOptions;
   uri?: string;
   /**
    * The user to log in as (SCRAM-SHA-256); wins over the URI's. Without a
@@ -131,7 +185,7 @@ export interface ChunkServerInfo {
   notApplied?: Record<string, { reason: string }>;
   idleTimeoutMs?: number;
   limits?: Record<string, number>;
-  replication?: { role: "primary" | "follower" | "mixed" | "unknown"; readOnly: boolean };
+  replication?: { role: "primary" | "follower" | "mixed" | "unknown"; readOnly: boolean; group?: ChunkGroupInfo };
 }
 
 /** A right on a table: `ADMIN` includes `WRITE`, which includes `READ`. */

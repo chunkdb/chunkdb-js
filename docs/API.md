@@ -66,6 +66,7 @@ A chunk version identifies committed state and orders writes within the same tab
 | `watchCatalogResumable({ after?, maxReconnectAttempts?, initialReconnectDelayMs?, maxReconnectDelayMs? }?)` | `ChunkResumableWatch` async iterator that rebuilds the [catalog view](CHANGE_FEED.md#watch-the-catalog) on reconnect |
 | `createSlot(table, name, slotOptions?)`, `dropSlot(table, name, { ifExists?, ifEpoch? }?)`, `listSlots(table?, prefix?)` | slot administration / `ChunkSlot[]` |
 | `enableFeature(name)`, `showStatus()` | feature activation with ADMIN on `*` / [server status](PROTOCOL.md#explicit-features) with MONITOR or ADMIN on `*` |
+| `showReplicationGroup()` | `ChunkReplicationGroup` with local membership and election state when available. Requires MONITOR or ADMIN on `*`. [Managed groups](CONNECTIONS.md#managed-replication-groups) |
 | `execute(statement, parameters?)` | `ChunkReply` |
 | `ping()`, `flushWal()`, `metrics()` | `"PONG"` / durable prior WAL writes / Prometheus text |
 | `backup(destination, { skipDamaged? }?)`, `restoreTable(table, backup, { as? }?)` | [Backup summary or restored table identity](BACKUP.md) |
