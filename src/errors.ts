@@ -74,8 +74,8 @@ export class ChunkError extends Error {
   readonly command?: string;
   /**
    * `"unknown_outcome"` on a connection, TLS or timeout error of a request
-   * that was written before its reply was lost: it may have applied. Never
-   * retry it automatically. Undefined on other client errors.
+   * that was written before its reply was lost: it may have applied. Repeat
+   * only a request with an `id`. Undefined on other client errors.
    */
   readonly retryClass?: ChunkRetryClass;
 
@@ -292,10 +292,14 @@ export class ChunkPermissionError extends ChunkServerError {
 export class ChunkVersionMismatchError extends ChunkServerError {
   /** The chunk's version now. */
   readonly currentVersion: bigint;
+  /** The chunk that refused a `setChunks` batch: its two or three coordinates. */
+  readonly chunk?: readonly bigint[];
 
   constructor(serverMessage: string, currentVersion: bigint, options: Omit<ChunkErrorOptions, "code">) {
     super("VERSION_MISMATCH", serverMessage, options);
     this.currentVersion = currentVersion;
+    const chunk = this.keys.chunk ?? "";
+    if (/^-?[0-9]{1,19}(?:,-?[0-9]{1,19}){1,2}$/.test(chunk)) this.chunk = Object.freeze(chunk.split(",").map(BigInt));
   }
 }
 

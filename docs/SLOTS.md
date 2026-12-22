@@ -40,7 +40,7 @@ false
 `peer` is the active watch's address and port, or null when hidden or inactive. `lastAckMs` is the bigint number of milliseconds since that watch's last accepted ACK, or null before its first ACK or while inactive.
 `filters` contains `area`, `areas`, `columns`, aligned stable `columnIds`, `noBefore`, `chunks` and `channels`. `areas` lists every inclusive area and is null when the slot has no area filter. `area` contains the bounds only for a single-area slot. `channels` lists the persisted channel names and is null when the slot has no channel filter. Older servers can omit `areas`, `channels`, `peer` and `lastAckMs`.
 Area coordinates and column IDs are bigint; a dropped column keeps its ID with a null display name.
-`lostReason` is null for live slots; known loss reasons are `retention_limit` and `schema_filter`.
+`lostReason` is null for live slots; known loss reasons are `retention_limit` and `schema_filter`. A watch whose slot was dropped fails with `ChunkSlotLostError` and `slotReason` `slot_dropped`.
 `owner` is shown to that user, to users with MANAGES USERS and to everyone on a server started with `--auth none`, and is null otherwise.
 
 `acked` and `retainedBytes` are `bigint`.

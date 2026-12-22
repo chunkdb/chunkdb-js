@@ -62,6 +62,39 @@ A follower refusal (`INVALID_ARGUMENT reason=follower`) is returned to the calle
 
 Use `watchResumable` or `watchReplicationResumable` to rediscover while consuming events. The [watch reconnect policy](CHANGE_FEED.md#resume) bounds these attempts. Process each event before requesting the next. For watches without a slot, the iterator sends `AFTER` with the last delivered position and returns any server `resync` event with its lineage fields. Rebuild state when the server reports a gap. A slot from the former primary may be missing on the replacement. `watchCatalogResumable` requests a fresh catalog snapshot after a disconnect.
 
+## Managed replication groups
+
+Set `managedGroup` on a client or pool to discover a directory-wide group. Supply one to eight seeds in `addresses` or a TLS URI such as `chunks://bot:PASSWORD@a.example:4242,b.example:4242/world`. A table is optional for discovery. Set `CHUNKDB_URI` to your group's URI to run the [group example](../examples/managed-group.ts).
+
+Discovery requires a SCRAM login, verified TLS and MONITOR or ADMIN on `*` for `SHOW REPLICATION GROUP`. With address options TLS defaults to on. Use `ca` for a private certificate authority. Each authenticated HELLO must advertise `quorum_failover`. Discovery checks the group ID, genesis and roster digest across members and reconnects. Set `managedGroup.groupId` to the expected 32-digit lowercase hexadecimal ID or let the first verified member establish it.
+
+The client probes the seeds and learned voters, incoming voters and learners. It checks the highest term observed, rejects conflicting leaders in one term and verifies the selected member on a fresh connection. `client.serverInfo()?.replication?.group` describes that login. `await client.showReplicationGroup()` and the pool method report the current local view, including roster endpoints. The election `term` and the committed entry's `commitTerm` are distinct bigint values.
+
+| `managedGroup.readPreference` | Source for ordinary reads and read-only transactions |
+| --- | --- |
+| `"leader"` (default) | Serving leader |
+| `"follower"` | Follower or learner only |
+| `"prefer_follower"` | Follower or learner, falling back to the serving leader |
+| `"any"` | First eligible member, including a bootstrapped reader without election metadata |
+
+Follower and learner reads can lag. Writes, mixed transactions, `SHOW COMMIT` and unrecognized statements go to a leader with both group fences clear. A leader can still refuse a specific operation with `INVALID_ARGUMENT reason=replication_fenced`, for example a table write on a server that replicates membership changes only. The client returns that error without a retry. Groups without elections support reads with `"any"`. Use a direct connection to inspect a standalone server or an incomplete bootstrap.
+
+One client can use every table of the group, and `ifVersion` works because the members share table epochs and chunk versions. The client drains a pipeline before changing routes and refreshes cached schemas on the destination. A transaction stays on its original connection. `pool.withClient` pins the callback to one leader session, including its reads. If the session fails, end the callback and acquire another lease. Connection IDs belong to one member. Use a direct connection to that member for `cancel`, `killConnection`, `promoteTable` and `REPLICATION` peer statements.
+
+Dedicated watches use the leader. A resumable watch stops with `ChunkProtocolError` if the replacement leader is a different member. Check the new source and open a new watch before continuing.
+
+After a disconnect, the next operation rediscovers the group. The client handles a managed write's error by its meaning:
+
+| Server error | Meaning | Client behavior |
+| --- | --- | --- |
+| `INVALID_ARGUMENT` with `reason=not_leader`, `stale_term` or `no_quorum` | Not applied | Rediscovers the group and sends an isolated statement once more. A second refusal is returned. |
+| `OUTCOME_UNKNOWN`, for example after a quorum timeout | May have been or still become applied | Sends it again only with an [ID and `idRetries`](TRANSACTIONS.md#repeat-after-a-lost-reply). The next operation rediscovers the group. |
+| Connection lost or `ChunkTimeoutError` after sending, with `retryClass` `"unknown_outcome"` | May have been applied | Sends it again only with an ID and `idRetries`. |
+
+The retry excludes transactions, session commands, explicit leases and requests that overlapped in a pipeline. Each overlapped request keeps its own reply, and calls waiting behind it go to the next leader. A refusal can name the leader in `error.keys.leader_id` and `error.keys.leader_endpoint`. Treat them as hints: the client connects only to seeds and verified roster members. After an unknown outcome of a write without an ID, read the affected state from the leader before you decide to write again. A read can still show the old state while the write is pending. A write with an ID is safe to repeat on the current leader, because the members share the IDs.
+
+Discovery makes one pass plus up to `managedGroup.maxReconnectAttempts` additional passes (default 6, which covers a usual election). Set it to 0 to disable additional passes and automatic statement retry. The wait before reconnecting starts at `initialReconnectDelayMs` (50 ms) and doubles up to `maxReconnectDelayMs` (2000 ms), both inside `managedGroup`. A rate-limit hint above that ceiling surfaces the server error. `connectTimeoutMs` bounds each dial, login and probe together. `client.close()` cancels discovery and backoff.
+
 ## Pipelining
 
 One client sends concurrent calls on the same connection without a round trip between ordinary requests. Replies match requests in wire order, even when a socket read contains several replies.
@@ -124,7 +157,11 @@ Closing a client or pool is final. Create a new instance afterward.
 
 ## Managed replication
 
-On a managed server, `client.serverInfo()?.replication?.group` reports the group state, write and election fences and available identity fields. Call `showReplicationGroup()` on a client or pool with MONITOR or ADMIN on `*`. A `standalone` server returns only its state. A group in `bootstrap_required` has an empty voter list. A `bootstrapped` group includes `groupId`, `memberId`, `genesis`, `rosterDigest` and `voters`. When log fetch is available, `commitTerm` and `commitIndex` are exact bigint values.
+On a managed server, `client.serverInfo()?.replication?.group` reports the group state, write and election fences and available identity fields. Call `showReplicationGroup()` on a client or pool with MONITOR or ADMIN on `*`. A `standalone` server returns only its state. A group in `bootstrap_required` has an empty voter list. A `bootstrapped` group includes `groupId`, `memberId`, `genesis`, `rosterDigest` and `voters`. When log fetch or elections are available, `commitTerm` and `commitIndex` are exact bigint values. With elections, both views add `term`, `role`, `leaderId` and `leaderEndpoint`, and `showReplicationGroup()` adds `votedFor`, `lastTerm`, `lastIndex` and `appliedIndex`. It lists `learners` and `incomingVoters` once the group has learners or elections. A group without elections can report `term` alone. To route by this state, use [group discovery](#managed-replication-groups).
+
+A server that supports writes with a quorum reports `mode`: `"synchronous"` when the leader takes writes to tables, or `"membership"` when it takes only membership changes. In `"synchronous"` mode `showReplicationGroup()` adds `durableIndex` and `appliedDurableIndex`, and `progress` on the leader with the `memberId`, `matchedIndex` and `needsSnapshot` of each other member.
+
+`addReplicationMember(id)` makes a caught-up learner a voter and `removeReplicationMember(id)` removes a voter for good. Both need ADMIN on `*` and run on the leader. Errors are `ChunkInvalidArgumentError` with a `reason` such as `not_leader`, `membership_pending`, `unknown_member` or `learner_behind`. After `ChunkOutcomeUnknownError`, inspect `voters` before you make another change.
 
 Peer commands require a dedicated, single-address client with verified TLS and `channelBinding: "require"`. Pools and leased clients reject them. Use raw `execute` for `REPLICATION HELLO`, verify the receiving member and group identity, and check `log_fetch` before sending `REPLICATION FETCH`. Read all fragments on that connection and close it when done. After a disconnect, repeat admission and restart an incomplete entry at offset zero. See the [replication group protocol](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/replication-group.md).
 
@@ -139,8 +176,8 @@ Both default to 5000 milliseconds.
 A timeout closes the connection; a later ordinary call reconnects.
 Use a [resumable watch](CHANGE_FEED.md#resume) to reconnect a feed after transport loss.
 
-The client does not replay operations after connection loss.
-A request whose connection is lost or times out after it was written fails with `ChunkConnectionError`, `ChunkTlsError` or `ChunkTimeoutError` whose `retryClass` is `"unknown_outcome"`: it may have applied, so check before you repeat it.
+The client does not replay operations after connection loss, except for a write or transaction with an [ID and `idRetries`](TRANSACTIONS.md#repeat-after-a-lost-reply).
+A request whose connection is lost or times out after it was written fails with `ChunkConnectionError`, `ChunkTlsError` or `ChunkTimeoutError` whose `retryClass` is `"unknown_outcome"`: it may have applied, so check before you repeat it, or give it an ID.
 Inside a transaction only `COMMIT` fails that way; the server rolls back the statements before it when the connection closes.
 A request that was not written yet fails without a `retryClass`.
 When a reply identifies that the server closed the connection, the matching request receives its server error. Later requests in that pipeline fail as unexecuted, with no `retryClass`, even if their bytes were already written. Their errors carry the triggering server error as `cause`. A later call can open a new connection.
@@ -188,19 +225,19 @@ On TLS 1.2 a server certificate signed with Ed25519 or Ed448 defines no binding,
 |---|---|
 | `ChunkAuthError` | Check the user and password. Inspect `loginReason` for the login cause, including when `reason` is `auth_failure_limit`. See [channel binding](#channel-binding). |
 | `ChunkPermissionError` | Inspect `rights` and `rightsOn` for the required grants and their scope. |
-| `ChunkVersionMismatchError` | Re-read the chunk; `currentVersion` identifies its current state. |
+| `ChunkVersionMismatchError` | Re-read the chunk; `currentVersion` identifies its current state. After `setChunks`, `chunk` holds the coordinates of the chunk that refused. |
 | `ChunkSchemaMismatchError` | Re-read the schema; `currentSchemaVersion` identifies its current layout. |
 | `ChunkConflictError` | The transaction helper reruns its callback; inspect `reason`. |
 | `ChunkConditionFailedError` | Re-read state before deciding on another conditional write. |
 | `ChunkReturningDecodeError` | Inspect `applied`, `version` and `rawRows` before deciding what to do. Repeating an applied write can duplicate its effect. |
 | `ChunkBusyError`, `ChunkDiskFullError`, `ChunkRateLimitedError` | Back off before retrying; inspect `retryAfterMs` when present. |
-| `ChunkOutcomeUnknownError` | Reconcile the write's outcome before deciding whether to retry; a transport error with `retryClass` `"unknown_outcome"` asks the same. |
+| `ChunkOutcomeUnknownError` | Reconcile the write's outcome before deciding whether to retry; a transport error with `retryClass` `"unknown_outcome"` asks the same. A request with an [ID](TRANSACTIONS.md#repeat-after-a-lost-reply) can be repeated. |
 | `ChunkMigrationMismatchError` | Keep the recorded migration name and statement unchanged. |
 | `ChunkSlotBusyError` | Release the slot's owner or request an authorized takeover. |
 | `ChunkCheckFailedError`, `ChunkCancelledError`, `ChunkStatementTimeoutError`, `ChunkKilledError` | Handle the failure explicitly; these are fatal retry classes. |
 | `ChunkSyntaxError`, `ChunkInvalidArgumentError`, `ChunkOutOfRangeError` | Correct the statement, its values or its size; `reason` names the cause. |
 | `ChunkNoTableError`, `ChunkTableExistsError` | Check the table name and rights; a table without rights is reported as missing. |
-| `ChunkSlotLostError` | The slot's retained history or a projected column is gone. Inspect `slotReason` for the loss cause and rebuild state before recreating the slot. |
+| `ChunkSlotLostError` | The slot was dropped, or its retained history or a projected column is gone. Inspect `slotReason` for the loss cause and rebuild state before recreating the slot. |
 | `ChunkResyncRequiredError` | The `since` revision is below the retained deletion floor; rescan without `since`. `reason` and `floor` describe it. |
 | `ChunkBadRequestError`, `ChunkServerProtocolError`, `ChunkInternalError` | The server refused the framing, the protocol negotiation, or failed; fatal retry classes. |
 | `ChunkUnknownCommandError` | Check command spelling and server capabilities. |
@@ -216,7 +253,7 @@ Classification depends on the code alone; unknown codes are fatal.
 Unknown diagnostic keys remain available in `keys`; percent escapes decode whitespace, percent signs and equals signs.
 
 The client retries schema reads once after SCHEMA_MISMATCH, and transactions after CONFLICT within the configured retry limit.
-It does not automatically replay writes after OUTCOME_UNKNOWN or backoff errors.
+It does not replay writes after backoff errors, and after OUTCOME_UNKNOWN only with `idRetries`.
 
 A scalar parameter carries no schema version; a width error remains INVALID_ARGUMENT rather than proving a stale schema.
 After a known external schema change, call `clearSchemaCache(table)` before deciding whether to retry that operation.

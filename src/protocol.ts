@@ -49,11 +49,13 @@ export interface ArrayReply {
 export interface PushReply {
   type: "push";
   items: ChunkReply[];
-  /** Exact frame bytes on catalog, replication and progress pushes when requested by the reader. */
+  /** Exact frame bytes of the pushes that APPLY takes, when requested by the reader. */
   wire?: Buffer;
 }
 
 const WATCH_PUSH_KINDS = ["schema", "change", "progress", "resync", "chunks", "catalog", "replication", "collect", "compact", "rebalance"] as const;
+// The pushes that APPLY and APPLY CATALOG take.
+const FEED_WIRE_KINDS: ReadonlySet<string> = new Set(["replication", "schema", "collect", "compact", "catalog", "progress"]);
 const watchPushKinds: ReadonlySet<string> = new Set(WATCH_PUSH_KINDS);
 
 export function isWatchPushKind(kind: string): kind is (typeof WATCH_PUSH_KINDS)[number] {
@@ -499,7 +501,7 @@ export class ReplyReader {
     if (captureFeedWire && reply.type === "push") {
       const head = reply.items[0];
       const kind = head?.type === "bulk" ? head.value.toString("utf8") : undefined;
-      if (kind === "replication" || kind === "catalog" || kind === "progress") reply.wire = Buffer.from(view.subarray(0, scanned));
+      if (kind !== undefined && FEED_WIRE_KINDS.has(kind)) reply.wire = Buffer.from(view.subarray(0, scanned));
     }
     this.start += scanned;
     this.need = 1;

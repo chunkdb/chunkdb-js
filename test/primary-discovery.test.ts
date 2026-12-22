@@ -471,13 +471,14 @@ test("a slot watch surfaces a missing slot on the replacement primary", { timeou
 });
 
 test("a resumable replication watch carries the delivered replication position to the promoted source", { timeout: 5000 }, async (t) => {
+  const compact = `>4\r\n${bulk("compact")}${bulk(parent)}:5\r\n:2\r\n`;
   let promoted = false, oldStream!: Socket;
   const old = await fake(t, ({ line }, socket) => {
     if (line === "HELLO 3") return hello(promoted ? "follower" : "primary");
     if (line === "SHOW STATUS") return status();
     if (line === "DESCRIBE t") return describe();
     oldStream = socket;
-    return watchPosition(parent, 4) + `>4\r\n${bulk("compact")}${bulk(parent)}:5\r\n:2\r\n`;
+    return watchPosition(parent, 4) + compact;
   });
   const next = await fake(t, ({ line }) => {
     if (line === "HELLO 3") return hello(promoted ? "primary" : "follower");
@@ -491,7 +492,7 @@ test("a resumable replication watch carries the delivered replication position t
   try {
     const watch = await pool.watchReplicationResumable("t", resumeFast);
     try {
-      assert.deepEqual((await watch.next()).value, { kind: "compact", position: { epoch: parent, revision: 5n }, before: 2n });
+      assert.deepEqual((await watch.next()).value, { kind: "compact", position: { epoch: parent, revision: 5n }, before: 2n, wire: Buffer.from(compact) });
       promoted = true;
       oldStream.end();
       assert.equal((await watch.next()).value?.position.epoch, successor);

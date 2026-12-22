@@ -10,6 +10,22 @@ export interface ChunkAddress {
   port?: number;
 }
 
+export type ChunkReadPreference = "leader" | "follower" | "prefer_follower" | "any";
+
+/** Opt in to directory-wide discovery using the connection addresses as seeds. */
+export interface ChunkManagedGroupOptions {
+  /** Expected 32-digit lowercase hex group ID. Otherwise pinned on first discovery. */
+  groupId?: string;
+  /** Default "leader". Other members may lag behind the leader. */
+  readPreference?: ChunkReadPreference;
+  /** Additional discovery passes after the first, default 6. */
+  maxReconnectAttempts?: number;
+  /** First backoff, default 50 ms. */
+  initialReconnectDelayMs?: number;
+  /** Backoff ceiling, default 2000 ms. */
+  maxReconnectDelayMs?: number;
+}
+
 export interface ParsedChunkUri {
   scheme: ChunkScheme;
   secure: boolean;
@@ -27,8 +43,10 @@ export interface ParsedChunkUri {
 export interface ChunkClientOptions {
   host?: string;
   port?: number;
-  /** Ordered addresses for one table. Overrides URI addresses and cannot be combined with host or port. */
+  /** Ordered addresses for one table or group seeds. Overrides URI addresses and cannot be combined with host or port. */
   addresses?: readonly ChunkAddress[];
+  /** Discover members over verified TLS using SHOW REPLICATION GROUP. */
+  managedGroup?: ChunkManagedGroupOptions;
   uri?: string;
   /**
    * The user to log in as (SCRAM-SHA-256); wins over the URI's. Without a
@@ -111,7 +129,16 @@ export type ChunkReplicationGroupInfo =
   | { state: "standalone" }
   | { state: "bootstrap_required"; writesFenced: boolean; electionsFenced: boolean }
   | { state: "bootstrapped"; writesFenced: boolean; electionsFenced: boolean;
-      groupId: string; memberId: string; genesis: string; rosterDigest: string };
+      groupId: string; memberId: string; genesis: string; rosterDigest: string;
+      /** Local persisted term. Can be ahead of the committed entry's `commitTerm`. */
+      term?: bigint;
+      /** Present after the member enabled elections, with `leaderId` and `leaderEndpoint`. */
+      role?: "leader" | "follower" | "candidate" | "learner" | "removed" | "fenced";
+      /** Advisory leader, empty while unknown. */
+      leaderId?: string;
+      leaderEndpoint?: string;
+      /** `synchronous` when the leader also takes writes to tables, otherwise `membership`. */
+      mode?: "membership" | "synchronous" };
 
 export interface ChunkReplicationVoter {
   memberId: string;
@@ -119,13 +146,25 @@ export interface ChunkReplicationVoter {
   peerUser: string;
 }
 
-/** SHOW REPLICATION GROUP includes the committed position only when log fetch is available. */
+/** SHOW REPLICATION GROUP. Optional fields need log fetch, configured learners or elections on that server. */
 export type ChunkReplicationGroup =
   | { state: "standalone" }
   | (Exclude<ChunkReplicationGroupInfo, { state: "standalone" }> & {
       voters: ChunkReplicationVoter[];
+      /** The proposed voter set while a membership change is in progress. */
+      incomingVoters?: ChunkReplicationVoter[];
+      learners?: ChunkReplicationVoter[];
       commitTerm?: bigint;
       commitIndex?: bigint;
+      lastTerm?: bigint;
+      lastIndex?: bigint;
+      appliedIndex?: bigint;
+      /** With synchronous writes: the ends of the synced log and of the entries the tables hold durably. */
+      durableIndex?: bigint;
+      appliedDurableIndex?: bigint;
+      /** With synchronous writes, on the leader: how far each other member is. Empty elsewhere. */
+      progress?: Array<{ memberId: string; matchedIndex: bigint; needsSnapshot: boolean }>;
+      votedFor?: string;
     });
 
 /** The server's `HELLO 3` reply. */
@@ -152,6 +191,7 @@ export interface ChunkServerInfo {
   options?: Record<string, ChunkValue>;
   notApplied?: Record<string, { reason: string }>;
   idleTimeoutMs?: number;
+  /** Limits by their server names. A limit above the safe integer range reads as `Number.MAX_SAFE_INTEGER`. */
   limits?: Record<string, number>;
   replication?: { role: "primary" | "follower" | "mixed" | "unknown"; readOnly: boolean; group?: ChunkReplicationGroupInfo };
 }
@@ -419,6 +459,12 @@ export interface ChunkWatchMessage {
   payload: Buffer;
 }
 
+/** A table that a cross-table transaction changed, by its name at the commit. */
+export interface ChunkTransactionTable {
+  table: string;
+  epoch: string;
+}
+
 export interface ChunkChangeEvent {
   kind: "change";
   position: ChunkPosition;
@@ -433,7 +479,10 @@ export interface ChunkChangeEvent {
     after: ChunkRow | null;
   }>;
   tag?: Buffer | null;
+  /** The commit ID of a transaction over several tables, null for any other commit. */
   txn?: bigint | null;
+  /** Present with `txn`: every table the transaction changed. Each one sends its own event with the same `txn`. */
+  txnTables?: ChunkTransactionTable[];
   chunkChanges?: Array<{ cx: bigint; cy: bigint; cz?: bigint; before: ChunkRow | null; after: ChunkRow | null }>;
   messages?: ChunkWatchMessage[];
 }
@@ -454,6 +503,8 @@ export interface ChunkSchemaEvent {
   /** Column IDs in schema order, present on a replication watch. */
   columnIds?: number[];
   chunkColumnIds?: number[];
+  /** Present on a replication watch. Can be passed to applyReplication. */
+  wire?: Buffer;
 }
 
 export interface ChunkResyncEvent {
@@ -477,7 +528,10 @@ export interface ChunkChunksEvent {
   schemaVersion: ChunkSchemaVersion;
   chunks: Array<{ cx: bigint; cy: bigint; cz?: bigint; version: bigint; form: Buffer | null }>;
   tag: Buffer | null;
+  /** The commit ID of a transaction over several tables, null for any other commit. */
   txn: bigint | null;
+  /** Present with `txn`: every table the transaction changed. */
+  txnTables?: ChunkTransactionTable[];
   messages?: ChunkWatchMessage[];
 }
 export interface ChunkCatalogEvent {
@@ -530,7 +584,13 @@ export interface ChunkReplicationEvent {
   user: string | null;
   schemaVersion: ChunkSchemaVersion;
   chunks: ChunkReplicationChunk[];
-  /** Exact RESP3 frame bytes, ready to pass to applyReplication. */
+  /** The commit's write tag, null without one. */
+  tag?: Buffer | null;
+  /** The commit ID of a transaction over several tables, null for any other commit. */
+  txn?: bigint | null;
+  /** Present with `txn`: apply the events of all these tables together with applyReplicationGroup. */
+  txnTables?: ChunkTransactionTable[];
+  /** Exact RESP3 frame bytes, ready to pass to applyReplication or applyReplicationGroup. */
   wire: Buffer;
 }
 
@@ -538,12 +598,16 @@ export interface ChunkReplicationCollectEvent {
   kind: "collect";
   position: ChunkPosition;
   chunks: Array<{ cx: bigint; cy: bigint; cz?: bigint; version: bigint; commitTimeMs: bigint }>;
+  /** Can be passed to applyReplication. */
+  wire?: Buffer;
 }
 
 export interface ChunkReplicationCompactEvent {
   kind: "compact";
   position: ChunkPosition;
   before: bigint;
+  /** Can be passed to applyReplication. */
+  wire?: Buffer;
 }
 
 /** Terminal event for a slot member. Its position is the lowest saved position in the old assignment. */
@@ -922,6 +986,61 @@ export interface ChunkWriteOptions extends ChunkConditionOptions {
   ifVersionParameter?: bigint;
   /** Chunk writes only; tombstones count as absent and metadata-only chunks remain present. */
   ifAbsent?: boolean;
+  /**
+   * A request ID of 1 to 64 bytes, new and random for each write. The server
+   * applies the write once and answers every repeat with the first version.
+   */
+  id?: string | Uint8Array;
+  /**
+   * How often to send the same request again, with the same `id`, after its
+   * reply was lost or the server answered `OUTCOME_UNKNOWN`. 0 by default.
+   * Needs `id`, and one address or a managed group.
+   */
+  idRetries?: number;
+}
+
+/** Selects whole chunks by box or radius, or blocks by box. */
+export type ChunkAreaWriteSelector = ChunkArea2D | ChunkArea3D | { blocks: ChunkBlockRange };
+
+/** Options of `setArea` and `deleteArea`. */
+export interface ChunkAreaWriteOptions extends ChunkTableOption {
+  /**
+   * The blocks to write. Without it, a SET updates the present blocks. With
+   * it, a SET also creates a block where the condition is true at an absent
+   * position: use `EXISTS AND ...` to update only.
+   */
+  where?: ChunkCondition;
+  /** The `$n` parameters of `where.text` and of `expr` values. Excludes `where.args`. */
+  args?: readonly ChunkArg[];
+  /** Return the changed blocks: after the write, or before it with `old` (a delete requires it). */
+  returning?: { old?: boolean; columns?: readonly string[] };
+  /** Commit tag as up to 256 bytes. */
+  tag?: Uint8Array;
+}
+
+/** One whole chunk for `setChunks`: a state, or a full chunk form. */
+export type ChunkReplacement = { chunk: ChunkBlockPoint; ifVersion?: bigint; ifAbsent?: boolean } & (
+  | { state: ChunkStateInput; form?: undefined }
+  | { form: Uint8Array; state?: undefined }
+);
+
+export interface ChunkReplaceOptions extends ChunkTableOption {
+  /** Commit tag as up to 256 bytes. */
+  tag?: Uint8Array;
+}
+
+export interface ChunkReturnedRow { x: bigint; y: bigint; z?: bigint; values: ChunkRow }
+
+/** What an area write or `setChunks` changed. */
+export interface ChunkAreaWriteResult {
+  /** Chunks that took a new version. */
+  chunks: bigint;
+  /** Block positions created, changed or deleted. */
+  blocks: bigint;
+  /** The changed chunks in coordinate order, all at one version. Null inside a transaction: COMMIT gives the version. */
+  versions: Array<{ cx: bigint; cy: bigint; cz?: bigint; version: bigint }> | null;
+  /** Present with `returning`. */
+  rows?: ChunkReturnedRow[];
 }
 
 /** Options for SET CHUNK BLOCKS. Its guard applies to the whole chunk. */
@@ -949,7 +1068,9 @@ export interface ChunkReturningOptions extends ChunkWriteOptions {
 export interface ChunkWriteResult {
   applied: boolean;
   version: bigint | null;
-  rows: Array<{ x: bigint; y: bigint; z?: bigint; values: ChunkRow }>;
+  rows: ChunkReturnedRow[];
+  /** True when the server answered a repeated `id`: the first write applied, and its rows are not kept. */
+  repeated?: true;
 }
 
 export interface ChunkScanOptions extends ChunkTableOption {
@@ -1029,17 +1150,51 @@ export interface ChunkTransactionOptions {
   retries?: number;
   /** `BEGIN READ ONLY`: a snapshot without a read set. Writes are refused; duration, history pressure or table changes can still cause conflict. */
   readOnly?: boolean;
+  /**
+   * A request ID of 1 to 64 bytes, new and random for each transaction. The
+   * server commits the transaction once for this ID.
+   */
+  id?: string | Uint8Array;
+  /**
+   * How often to look up the result, and run `fn` again if there is none,
+   * after the reply of COMMIT was lost or the server answered
+   * `OUTCOME_UNKNOWN`. 0 by default. Needs `id`, and one address or a
+   * managed group.
+   */
+  idRetries?: number;
+}
+
+/** The reply of COMMIT for a transaction that wrote something. */
+export interface ChunkCommitResult {
+  /** The revision when one table was written. Null for several tables: see `versions`. */
+  version: bigint | null;
+  /** The commit ID in this data directory. Null for one table without an `id`. */
+  txn: bigint | null;
+  /** The revision of each written table, null for an unchanged one. Null for one table without an `id`. */
+  versions: Record<string, bigint | null> | null;
+}
+
+/** `SHOW COMMIT`: the known commit of a request ID. */
+export interface ChunkCommitRecord {
+  txn: bigint;
+  versions: Record<string, bigint | null>;
+  /** `synced`: the commit and its ID survive a crash. */
+  durability: string;
 }
 
 /**
  * The statements of one transaction (`transaction()`). Reads use one snapshot
  * of the tables the session can read and include the transaction's staged writes.
- * The first staged write selects the write table. Writes resolve with no value
- * and apply together at `COMMIT`, which checks block and whole-chunk dependencies
- * across participating tables when there are writes. Write options exclude `ifVersion`.
+ * Writes can go to several tables when the directory has the `commit_groups` feature.
+ * They resolve with no value and apply together at `COMMIT`, which checks block and
+ * whole-chunk dependencies across participating tables when there are writes. Write
+ * options exclude `ifVersion` and `id`.
  */
 export interface ChunkTransaction {
-  setChunkBlocks(chunk: ChunkBlockPoint, edits: readonly ChunkBlockEdit[], options?: Omit<ChunkBatchWriteOptions, "ifVersion" | "ifAbsent">): Promise<void>;
+  setArea(selector: ChunkAreaWriteSelector, values: Readonly<Record<string, ChunkValue | ChunkExpr>>, options?: ChunkAreaWriteOptions): Promise<ChunkAreaWriteResult>;
+  deleteArea(selector: ChunkAreaWriteSelector, options?: ChunkAreaWriteOptions): Promise<ChunkAreaWriteResult>;
+  setChunks(chunks: readonly ChunkReplacement[], options?: ChunkReplaceOptions): Promise<ChunkAreaWriteResult>;
+  setChunkBlocks(chunk: ChunkBlockPoint, edits: readonly ChunkBlockEdit[], options?: Omit<ChunkBatchWriteOptions, "ifVersion" | "ifAbsent" | "id" | "idRetries">): Promise<void>;
   getBlocksByValue(where: ChunkCondition, options?: ChunkBlockLookupOptions): Promise<ChunkBlockLookupPage>;
   getBlockAt(point: ChunkBlockPoint, options?: ChunkBlockPointsOptions): Promise<ChunkBlockReadResult>;
   getBlocksAt(points: readonly ChunkBlockPoint[], options?: ChunkBlockPointsOptions): Promise<ChunkBlockPointsResult>;
@@ -1067,10 +1222,10 @@ export interface ChunkTransaction {
   scanChunksWithOptions(options?: ChunkScanDataOptions): Promise<ChunkScanDataPage>;
   scanChunks2D(options?: ChunkScanOptions2D): Promise<ChunkScanPage2D>;
   scanChunks3D(options?: ChunkScanOptions3D): Promise<ChunkScanPage3D>;
-  setBlockReturning(x: number, y: number, values: Readonly<Record<string, ChunkValue | ChunkExpr>>, options?: Omit<ChunkReturningOptions, "ifVersion" | "ifVersionParameter" | "ifAbsent">): Promise<ChunkWriteResult>;
-  deleteBlockReturning(x: number, y: number, options?: Omit<ChunkReturningOptions, "ifVersion" | "ifVersionParameter" | "ifAbsent">): Promise<ChunkWriteResult>;
-  setBlock3DReturning(x: ChunkAxis, y: ChunkAxis, z: ChunkAxis, values: Readonly<Record<string, ChunkValue | ChunkExpr>>, options?: Omit<ChunkReturningOptions, "ifVersion" | "ifVersionParameter" | "ifAbsent">): Promise<ChunkWriteResult>;
-  deleteBlock3DReturning(x: ChunkAxis, y: ChunkAxis, z: ChunkAxis, options?: Omit<ChunkReturningOptions, "ifVersion" | "ifVersionParameter" | "ifAbsent">): Promise<ChunkWriteResult>;
+  setBlockReturning(x: number, y: number, values: Readonly<Record<string, ChunkValue | ChunkExpr>>, options?: Omit<ChunkReturningOptions, "ifVersion" | "ifVersionParameter" | "ifAbsent" | "id" | "idRetries">): Promise<ChunkWriteResult>;
+  deleteBlockReturning(x: number, y: number, options?: Omit<ChunkReturningOptions, "ifVersion" | "ifVersionParameter" | "ifAbsent" | "id" | "idRetries">): Promise<ChunkWriteResult>;
+  setBlock3DReturning(x: ChunkAxis, y: ChunkAxis, z: ChunkAxis, values: Readonly<Record<string, ChunkValue | ChunkExpr>>, options?: Omit<ChunkReturningOptions, "ifVersion" | "ifVersionParameter" | "ifAbsent" | "id" | "idRetries">): Promise<ChunkWriteResult>;
+  deleteBlock3DReturning(x: ChunkAxis, y: ChunkAxis, z: ChunkAxis, options?: Omit<ChunkReturningOptions, "ifVersion" | "ifVersionParameter" | "ifAbsent" | "id" | "idRetries">): Promise<ChunkWriteResult>;
   getBlock3D(x: ChunkAxis, y: ChunkAxis, z: ChunkAxis, options?: ChunkReadOptions): Promise<ChunkRow | null>;
   getBlock3DWithMetadata(x: ChunkAxis, y: ChunkAxis, z: ChunkAxis, options?: ChunkReadOptions): Promise<ChunkBlockMetadata>;
   setBlock3D(x: ChunkAxis, y: ChunkAxis, z: ChunkAxis, values: Readonly<Record<string, ChunkValue | ChunkExpr>>, options?: ChunkConditionOptions): Promise<void>;
@@ -1210,6 +1365,8 @@ export interface ChunkRestoreResult {
   forkRevision: bigint;
   files: bigint;
   bytes: bigint;
+  /** Present when `allowSplit` let the restore through: the transactions restored without their other tables. */
+  splitTransactions?: bigint[];
 }
 
 /** `ALTER USER ... LIMIT`: zero disables a limit; an omitted limit stays as it is. */

@@ -1,7 +1,7 @@
 import type { ChunkClient } from "./client.js";
 import { ChunkConnectionError, ChunkNoTableError, ChunkPermissionError, ChunkProtocolError, ChunkSlotAckUnconfirmedError, ChunkSlotRebalancedError } from "./errors.js";
 import { isWatchPushKind, watchMessageIndex, type ChunkReply, type PushReply } from "./protocol.js";
-import { decodeReplication, replicationSteps } from "./replication.js";
+import { decodeReplication, replicationSteps, transactionTables } from "./replication.js";
 import { checksOf, epochOf, indexesOf, int64Of, integerOf, isInt64, mapOf, parseColumns, parseDescribe, parsePosition, schemaVersionOf, textOf, uint64Of, type TableLayout } from "./schema.js";
 import { parseUser } from "./statements.js";
 import { parseSlotFilters, parseSlotOwner, parseSlotAssignment, slotMemberClause, slotName, watchPartitions } from "./slots.js";
@@ -609,7 +609,8 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
         this.bindReplicationDimensions(dims);
         return { kind, position, version, dims, columns, chunkColumns,
           columnIds: columnIdsOf(field("columns")), chunkColumnIds: columnIdsOf(field("chunk_columns")),
-          checks: checksOf(field("checks"), "WATCH"), step: replicationSteps(field("step")) };
+          checks: checksOf(field("checks"), "WATCH"), step: replicationSteps(field("step")),
+          ...(push.wire === undefined ? {} : { wire: push.wire }) };
       }
       this.bindProjectionSchema(position.epoch, field("columns"));
       this.rememberSchema(position.epoch, version, { columns: copyColumns(columns), chunkColumns: copyColumns(chunkColumns), dims });
@@ -709,6 +710,8 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
     const messageIndex = watchMessageIndex(kind)!;
     if (items.length < messageIndex || items[6].type !== "array") throw malformed("incorrect event length");
     const messages = this.receivesMessages && items[messageIndex] !== undefined ? messagesOf(items[messageIndex]) : undefined;
+    // A cross-table transaction appends its tables after the messages.
+    const txnTables = items[8].type === "null" || items[messageIndex + 1] === undefined ? undefined : transactionTables(items[messageIndex + 1]);
     const commitTimeMs = unsigned(items[3], "commit time");
     const user = nullableText(items[4], "user");
     const schemaVersion = schemaVersionOf(items[5], "WATCH");
@@ -747,6 +750,7 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
       });
       const event: ChunkChunksEvent = { kind, position, commitTimeMs, user, schemaVersion, chunks, tag: bytes(items[7]), txn: txn(items[8]) };
       if (messages !== undefined) event.messages = messages;
+      if (txnTables !== undefined) event.txnTables = txnTables;
       return event;
     }
     const blocks = items[6].items.map((block) => {
@@ -763,6 +767,7 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
     });
     const event: ChunkChangeEvent = { kind, position, commitTimeMs, user, schemaVersion, blocks, tag: bytes(items[7]), txn: txn(items[8]), chunkChanges };
     if (messages !== undefined) event.messages = messages;
+    if (txnTables !== undefined) event.txnTables = txnTables;
     return event;
   }
 

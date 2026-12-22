@@ -2,7 +2,7 @@
 // Run npm run build before npm run test:types; the package exports point at dist/.
 import {
   ChunkError, ChunkReturningDecodeError, connectUri,
-  type ChunkBits, type ChunkCatalogEvent, type ChunkClient, type ChunkReplicationGroup, type ChunkReply, type ChunkScanPage,
+  type ChunkBits, type ChunkCatalogEvent, type ChunkClient, type ChunkReplicationGroup, type ChunkReplicationVoter, type ChunkReply, type ChunkScanPage,
 } from "@chunkdb/client";
 
 // Source compatibility: these uses must keep compiling.
@@ -17,7 +17,9 @@ export async function groupPosition(client: ChunkClient): Promise<bigint | undef
   const group: ChunkReplicationGroup = await client.showReplicationGroup();
   const login = client.serverInfo()?.replication?.group;
   if (group.state === "bootstrapped" && login?.state === "bootstrapped" && group.groupId === login.groupId) {
-    return group.commitIndex;
+    const roles: ("leader" | "follower" | "candidate" | "learner" | "removed" | "fenced" | undefined)[] = [login.role, group.role];
+    const members: ChunkReplicationVoter[] = [...group.voters, ...(group.incomingVoters ?? []), ...(group.learners ?? [])];
+    return roles.length + members.length > 0 ? group.commitIndex : group.term;
   }
 }
 
