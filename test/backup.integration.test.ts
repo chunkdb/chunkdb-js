@@ -36,7 +36,8 @@ for (const tls of [false, true]) {
     let server: StartedServer | undefined;
     let client: ChunkClient | undefined;
     try {
-      server = await startServer({ tls, backupDir });
+      // The native log writes the image checked below at every update.
+      server = await startServer({ tls, backupDir, sharedDurabilityLog: false });
       client = await connectUri(server.uri, { tlsInsecure: tls });
       await client.createTable("world", {
         columns: [{ name: "value", type: "u16", required: true }],

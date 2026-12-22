@@ -181,7 +181,7 @@ function removeServerFiles(dataDir: string): void {
  * carries), or with `--auth none`.
  */
 export async function startServer(options: {
-  tls?: boolean; auth?: "users" | "none"; slotMaxBytes?: number; feedLingerMs?: number; backupDir?: string;
+  tls?: boolean; auth?: "users" | "none"; slotMaxBytes?: number; sharedDurabilityLog?: boolean; feedLingerMs?: number; backupDir?: string;
   maxAreaChunks?: number; maxAreaResponseBytes?: number; txnMaxWrittenChunks?: number; txnMaxReadChunks?: number;
   /** The key and signature algorithm of the TLS certificate; RSA with SHA-256 by default. */
   tlsCertificate?: TestCertificateKind;
@@ -212,6 +212,7 @@ export async function startServer(options: {
     "info",
   ];
   if (options.slotMaxBytes !== undefined) args.push("--slot-max-bytes", String(options.slotMaxBytes));
+  if (options.sharedDurabilityLog === false) args.push("--no-shared-durability-log");
   if (options.feedLingerMs !== undefined) args.push("--feed-linger-ms", String(options.feedLingerMs));
   if (options.backupDir !== undefined) args.push("--backup-dir", options.backupDir);
   for (const [flag, value] of [["--max-area-chunks", options.maxAreaChunks], ["--max-area-response-bytes", options.maxAreaResponseBytes], ["--txn-max-written-chunks", options.txnMaxWrittenChunks], ["--txn-max-read-chunks", options.txnMaxReadChunks]] as const) {
