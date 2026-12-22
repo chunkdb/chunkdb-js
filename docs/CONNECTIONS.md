@@ -48,7 +48,9 @@ chunks://bot@db-a.example:4242,[2001:db8::2]:4242/world
 
 Call `await client.connect()` to open the configured target.
 
-`addresses` replaces URI addresses and cannot be combined with the `host` or `port` options. With one address, the client uses its usual single-server connection behavior. With several addresses, set the table in the URI path or `table` option. A client or pool resolves this one table. Use a separate target for another independently promoted table. Table and replication watch methods resolve the table passed to the watch. Catalog watches resolve the connection's table to choose a source directory.
+`addresses` replaces URI addresses and cannot be combined with the `host` or `port` options. With one address, the client uses its usual single-server connection behavior. With several addresses, set the table in the URI path or `table` option. Data operations, including transaction calls and raw reads and writes, must target that table. Use a separate client or pool for each table. Table and replication watch methods resolve the table passed to the watch. Catalog watches resolve the connection's table to choose a source directory.
+
+Use a single address for `IF VERSION` (including `ifVersion` and `ifVersionParameter`), `cancel` and `killConnection`. A version belongs to one table epoch and a connection ID belongs to one running server. After a failover, read the current version or list the target server's connections again before using these operations.
 
 Discovery visits the addresses in order, with a separate authenticated HELLO and TLS identity check for each. TLS uses the hostname or IP of each address unless `tlsServerName` supplies a shared override. HELLO must advertise `failover` and report a writable access mode. The client skips follower-only servers. It uses `SHOW STATUS` to confirm that the named table is an unfenced primary with a reported epoch. Discovery requires MONITOR or ADMIN on `*` in addition to the grants needed by the application's statements. `serverInfo().replication` reports the HELLO directory role and `readOnly`. `showStatus().tables` entries expose the reported table `role` and `epoch`.
 
@@ -111,13 +113,20 @@ try {
 ```
 
 `pool.withClient(fn)` lends one connection for several operations. Await the leased client's operations before returning from the callback.
+The pool discards the connection if the callback returns or throws with an open transaction, an active raw WATCH or unfinished requests. To reuse the connection, wait for a successful `COMMIT`, `ROLLBACK` or `UNWATCH` as appropriate.
 `pipelineDepth` and `pipelineBytes` apply to each leased connection.
 `pool.transaction(fn)` keeps one connection throughout the callback.
 `pool.execute()` accepts standalone statements. Use `pool.transaction()` and `pool.watch()` for those sessions, or open a dedicated client for raw session control.
 Pool schema methods and schema changes through `pool.execute()` wait for earlier leases to finish and hold later leases until the caches are invalidated.
 Use `pool.withClient(fn, { schemaChanges: true })` when a callback needs to change schemas or run migrations. It holds the pool exclusively until the callback finishes. Use the supplied client for all calls within that callback.
 Both `client.execute()` and `pool.execute()` refuse `BACKUP STREAM`. Use `backup(destination)` for server-side backup.
-Closing a client or pool is final; create a new instance afterward.
+Closing a client or pool is final. Create a new instance afterward.
+
+## Managed replication
+
+On a managed server, `client.serverInfo()?.replication?.group` reports the group state, write and election fences and available identity fields. Call `showReplicationGroup()` on a client or pool with MONITOR or ADMIN on `*`. A `standalone` server returns only its state. A group in `bootstrap_required` has an empty voter list. A `bootstrapped` group includes `groupId`, `memberId`, `genesis`, `rosterDigest` and `voters`. When log fetch is available, `commitTerm` and `commitIndex` are exact bigint values.
+
+Peer commands require a dedicated, single-address client with verified TLS and `channelBinding: "require"`. Pools and leased clients reject them. Use raw `execute` for `REPLICATION HELLO`, verify the receiving member and group identity, and check `log_fetch` before sending `REPLICATION FETCH`. Read all fragments on that connection and close it when done. After a disconnect, repeat admission and restart an incomplete entry at offset zero. See the [replication group protocol](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/replication-group.md).
 
 ## HELLO parameters
 
@@ -183,6 +192,7 @@ On TLS 1.2 a server certificate signed with Ed25519 or Ed448 defines no binding,
 | `ChunkSchemaMismatchError` | Re-read the schema; `currentSchemaVersion` identifies its current layout. |
 | `ChunkConflictError` | The transaction helper reruns its callback; inspect `reason`. |
 | `ChunkConditionFailedError` | Re-read state before deciding on another conditional write. |
+| `ChunkReturningDecodeError` | Inspect `applied`, `version` and `rawRows` before deciding what to do. Repeating an applied write can duplicate its effect. |
 | `ChunkBusyError`, `ChunkDiskFullError`, `ChunkRateLimitedError` | Back off before retrying; inspect `retryAfterMs` when present. |
 | `ChunkOutcomeUnknownError` | Reconcile the write's outcome before deciding whether to retry; a transport error with `retryClass` `"unknown_outcome"` asks the same. |
 | `ChunkMigrationMismatchError` | Keep the recorded migration name and statement unchanged. |

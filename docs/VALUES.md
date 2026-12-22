@@ -59,7 +59,7 @@ Bind a new mapper after a schema or table-lifetime change. Raw forms carry their
 A chunk version identifies committed state and orders writes within the same table epoch.
 A schema version identifies the table's column layout.
 `describe` also reports the table epoch and completed revision; revisions can have gaps.
-The revision is null on read-only OPEN when the completed frontier is unavailable; read-write tables report a numeric frontier.
+The revision can be null when a read-only OPEN has no completed frontier or when the table is fenced. Check `schema.fenced` for the reported fence reason.
 
 `getChunk` and `getChunkRaw` return `null` for a never-written chunk.
 A written chunk with no blocks and baseline metadata retains its empty form and version as a tombstone.
@@ -79,7 +79,9 @@ const chunk = previous ?? emptyChunk(await client.describe());
 chunk.present[0] = true;
 chunk.columns.id[0] = 7;
 chunk.columns.light[0] = 15;
-await client.setChunk(0, 0, chunk, { ifVersion: previous?.version });
+await client.setChunk(0, 0, chunk, previous === null
+  ? { ifAbsent: true }
+  : { ifVersion: previous.version });
 console.log(await client.getBlock(0, 0));
 ```
 
@@ -87,9 +89,9 @@ console.log(await client.getBlock(0, 0));
 { id: 7, light: 15 }
 ```
 
-A missing chunk has no version, so its first write here is unconditional.
-`ifVersion` compares the whole chunk's version for equality.
-A mismatch raises `ChunkVersionMismatchError` without changing data.
+Use a single-address client for this read-modify-write loop. The first write uses `ifAbsent` to guard against concurrent creation.
+For an existing chunk, `ifVersion` compares the whole chunk's version for equality.
+On `ChunkVersionMismatchError`, read the chunk again, merge your edits into the new state and retry with the corresponding guard.
 Do not compare versions with time or assume they are consecutive.
 `ifAbsent: true` writes only when the chunk is unpopulated, including a tombstone, and cannot be combined with `ifVersion`.
 An occupied chunk raises `ChunkVersionMismatchError` with its current version and leaves the chunk unchanged.
@@ -147,6 +149,8 @@ light is already at the maximum
 - `deleteBlock`, the 3D block writes and transaction block writes take `condition` and `args` too.
 - `setBlockReturning` and `deleteBlockReturning` add RETURNING and resolve `{ applied, version, rows }`. A refused condition or version resolves with `applied: false`. `returning: { old: true }` returns the block before the write and is required by `deleteBlockReturning` and its 3D variant. `columns` picks the returned columns.
 
+If a schema change makes the returned rows undecodable, `ChunkReturningDecodeError` preserves `applied`, `version` and `rawRows` from the reply. Check the confirmed outcome before deciding what to do. Repeating an applied increment would apply it twice. Inside a transaction, `applied` describes the staged change and the transaction still needs to commit.
+
 ## Three dimensions
 
 Use the explicit `getBlock3D`, `getBlock3DWithMetadata`, `setBlock3D`, `deleteBlock3D`, `getChunk3D`, `setChunk3D`, `getChunkRaw3D` and `setChunkRaw3D` methods for three-axis tables.
@@ -196,8 +200,8 @@ for await (const { cx, cy } of client.scanAllChunks()) console.log(cx, cy);
 0 0
 ```
 
-`scanChunks({ area, after, limit })` returns `{ chunks, more }`. The optional `area` takes a box or radius in chunk coordinates. Keep passing the same area on subsequent pages. The `after` coordinate may be outside it.
-Pass the last returned coordinate as `after` for the next page.
+`scanChunks({ area, after, limit, epoch })` returns 2D coordinates in `chunks`, plus `more`. The optional `area` takes a box or radius in chunk coordinates. Keep passing the same area on subsequent pages. The `after` coordinate may be outside it.
+Pass the last returned coordinate as `after` on each later call. `scanAllChunks` does this automatically and stops with an error if the table is replaced between pages. To check this in manual paging, use `scanChunksWithOptions` and pass the first page's `epoch`. Use `scanChunks3D` or `scanAllChunks3D` for three-axis tables.
 `scanChunksWithOptions({ area, after, limit, since, withData, columns, epoch, where })` includes retained versions and optional decoded forms.
 `where: { text, args }` keeps only matching blocks; a page can hold fewer chunks than `limit`, or none, so continue from the page's `after` while `more` is true.
 With `since`, `where` needs `withData`, and a changed chunk without a matching block is reported as deleted.

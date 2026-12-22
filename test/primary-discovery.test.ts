@@ -532,3 +532,80 @@ test("a catalog watch starts a fresh view on the replacement directory", { timeo
     } finally { await watch.close(); }
   } finally { await client.close(); }
 });
+
+test("matching numeric tokens on another primary cannot authorize routed writes or connection controls", async (t) => {
+  let promoted = false;
+  const endpoint = (second: boolean) => fake(t, ({ line }) => {
+    if (line === "HELLO 3") return extendMap(hello(promoted === second ? "primary" : "follower"), { connection_id: ":42\r\n" });
+    if (line === "SHOW STATUS") return status(second ? successor : parent);
+    if (line === "DESCRIBE t") return describe(second ? successor : parent);
+    if (line.startsWith("GET BLOCK")) return "*3\r\n:7\r\n:1\r\n*2\r\n:3\r\n:4\r\n";
+    if (line === "PING") return "+PONG\r\n";
+    if (line === "SET BLOCK 0 0 IN t h = 1") { promoted = true; return refused; }
+    return ":8\r\n";
+  });
+  const first = await endpoint(false), second = await endpoint(true);
+  const options = { addresses: [address(first), address(second)], table: "t" };
+  const client = new ChunkClient(options), pool = new ChunkPool({ ...options, maxConnections: 1 });
+  try {
+    const version = (await client.getBlockWithMetadata(0, 0)).version!;
+    const id = client.serverInfo()!.connectionId!;
+    await assert.rejects(client.execute("SET BLOCK 0 0 IN t h = 1"), { reason: "follower" });
+    assert.equal(await client.ping(), "PONG");
+    assert.equal(client.serverInfo()?.connectionId, id);
+    assert.equal((await client.getBlockWithMetadata(0, 0)).version, version);
+    for (const api of [client, pool]) {
+      await assert.rejects(api.setBlock(0, 0, { h: 1 }, { ifVersion: version }), /single-address/);
+      await assert.rejects(api.deleteBlock(0, 0, { ifVersionParameter: version }), /single-address/);
+      await assert.rejects(api.setChunkMetadata(0, 0, { h: 1 }, { ifVersion: version }), /single-address/);
+      await assert.rejects(api.cancel(id), /single-address/);
+      await assert.rejects(api.killConnection(id), /single-address/);
+      for (const raw of ["SET BLOCK 0 0 IN t h=1 IF VERSION 7", "DELETE BLOCK 0 0 FROM t if\tVeRsIoN$1",
+        "SET CHUNK 0 0 IN t $1 IF VERSION 7", ...["1e2", "1.1e2", "1E+2", "-1e-2", "1.", "1.5"].flatMap((value) =>
+          ["7", "$1"].map((version) => "SET BLOCK 0 0 IN t h=" + value + "IF VERSION " + version)), " cancel 42", "KILL\tCONNECTION 42"]) {
+        await assert.rejects(api.execute(raw, raw.includes("$1") ? [Buffer.alloc(8)] : []), /single-address/);
+      }
+    }
+    await assert.rejects(client.execute("REPLICATION FETCH 0 0"), /single-address/);
+    assert.equal(lines(second).some((line) => /^(?:SET|DELETE|CANCEL|KILL|REPLICATION)/i.test(line.trim())), false);
+    await client.execute("SET BLOCK 0 0 IN t h = 'it''s IF VERSION 7' IF version = 7");
+    await client.execute("SET BLOCK 0 0 IN t h = 1 IF version - 1 = 7");
+    await client.execute("SET BLOCK 0 0 IN t h = 1e2IF version - 1 = 7");
+    assert.equal(writes(second).length, 3);
+  } finally { await client.close(); await pool.close(); }
+});
+
+test("mixed primary roles cannot route another table's reads, writes or raw data statements", async (t) => {
+  const endpoint = (other: boolean) => fake(t, ({ line }) => {
+    if (line === "HELLO 3") return hello("mixed");
+    if (line === "SHOW STATUS") return map({
+      read_only: "#f\r\n", directory: map(featureFlags), fenced: "*0\r\n", activation_pending: "#f\r\n",
+      tables: "*2\r\n" + ["t", "tasks"].map((name) => map({
+        name: bulk(name), state: bulk("ok"), reason: "_\r\n", ...featureFlags,
+        role: bulk((name === "tasks") === other ? "primary" : "follower"), epoch: bulk(parent),
+      })).join(""),
+    });
+    if (line.startsWith("DESCRIBE")) return describe().replace(bulk("t"), bulk(line.slice(9)));
+    if (line === "BEGIN" || line === "ROLLBACK") return "+OK\r\n";
+    if (line.startsWith("GET BLOCK")) return other ? "*2\r\n:9\r\n:0\r\n" : "*2\r\n:1\r\n:0\r\n";
+    throw new Error(line);
+  });
+  const first = await endpoint(false), second = await endpoint(true);
+  const addresses = [address(first), address(second)];
+  const client = new ChunkClient({ addresses, table: "t" }), tasks = new ChunkClient({ addresses, table: "tasks" });
+  const pool = new ChunkPool({ addresses, table: "t", maxConnections: 1 });
+  try {
+    assert.equal((await tasks.getBlock(0, 0))?.id, 9);
+    for (const api of [client, pool]) {
+      assert.equal((await api.getBlock(0, 0, { table: "t" }))?.id, 1);
+      await assert.rejects(api.getBlock(0, 0, { table: "tasks" }), /configured table/);
+      await assert.rejects(api.setBlock(0, 0, { id: 2 }, { table: "tasks" }), /configured table/);
+      await assert.rejects(api.transaction((tx) => tx.getBlock(0, 0, { table: "tasks" })), /configured table/);
+      for (const raw of ["GET BLOCKS(0 0)FROM tasks", "AGGREGATE AREA 0 0 TO 1 1 FROM tasks COUNT(*)",
+        "SCAN CHUNKS FROM tasks", "GET AREA 0 0 TO 1 1 FROM tasks", "SET BLOCK 0 0 IN tasks id = 2", "DESCRIBE tasks"]) {
+        await assert.rejects(api.execute(raw), /configured table/);
+      }
+    }
+    assert.ok(lines(first).every((line) => !line.includes("tasks")));
+  } finally { await client.close(); await pool.close(); await tasks.close(); }
+});

@@ -466,7 +466,7 @@ test("foundation: transaction metadata rejects a string and uint64 overflow", { 
 test("foundation: CREATE SLOT and WATCH keep filter clauses explicit, including timeout and takeover", { timeout: 5000 }, async () => {
   const server = await startFakeServer(({ line }) => {
     if (line === "HELLO 3") return FAKE_HELLO;
-    if (line === "DESCRIBE t") return describeReply("u8");
+    if (line === "DESCRIBE t") return encode(addFields(parsed(describeReply("u8")), { epoch: bulk(EPOCH) }));
     if (line.startsWith("WATCH ")) return encode(watchStart());
     return "+OK\r\n";
   });
@@ -799,7 +799,7 @@ for (const mode of ["start race", "resync", "schema then rename"]) {
     const server = await startFakeServer(({ line }) => {
       if (line === "HELLO 3") return FAKE_HELLO;
       if (line === "DESCRIBE t") {
-        const replaced = descriptions++ !== 0;
+        const replaced = ++descriptions > (mode === "start race" ? 1 : 2);
         const description = addFields(parsed(describeReply("u8")), {
           epoch: bulk(replaced ? NEXT_EPOCH : EPOCH), version: integer(replaced && announced ? 2n : 1n),
         });
@@ -813,8 +813,8 @@ for (const mode of ["start race", "resync", "schema then rename"]) {
         return encode(description);
       }
       if (line.startsWith("WATCH t COLUMNS id")) return [
-        positionReply(resync ? EPOCH : NEXT_EPOCH, resync ? 900n : 1n),
-        ...(resync ? [resyncPush(NEXT_EPOCH, 4n, bulk(EPOCH), integer(3n))] : []),
+        positionReply(mode === "start race" ? NEXT_EPOCH : EPOCH, resync ? 900n : 1n),
+        ...(resync || announced ? [resyncPush(NEXT_EPOCH, 4n, bulk(EPOCH), integer(3n))] : []),
         ...(announced ? [push(bulk("schema"), map({ epoch: bulk(NEXT_EPOCH), revision: integer(1n), schema_version: integer(1n),
           dims: integer(2n), columns: array(map({ id: integer(2n), name: bulk("id"), type: bulk("u8"),
             null: { type: "boolean", value: false }, required: { type: "boolean", value: false }, default: nullReply })), chunk_columns: array() }))] : []),
@@ -826,14 +826,18 @@ for (const mode of ["start race", "resync", "schema then rename"]) {
     });
     const client = new ChunkClient({ port: server.port });
     try {
+      if (mode === "start race") {
+        await assert.rejects(client.watch("t", { columns: ["id"] }), /projected schema changed/);
+        return;
+      }
       const watch = await client.watch("t", { columns: ["id"], ...(resync ? { after: { epoch: EPOCH, revision: 900n } } : {}) });
       try {
-        if (resync) assert.equal((await watch.next()).value.kind, "resync");
+        assert.equal((await watch.next()).value.kind, "resync");
         if (announced) assert.equal((await watch.next()).value.kind, "schema");
         const event = (await watch.next()).value;
         assert.equal(event.kind, "change");
         assert.deepEqual(event.blocks[0].after, announced ? { renamed: 7 } : { id: 7 });
-        assert.equal(descriptions, 2);
+        assert.equal(descriptions, 3);
       } finally { await watch.close(); }
     } finally { await client.close(); await server.close(); }
   });
@@ -1216,4 +1220,49 @@ test("resumable replication reuses learned dimensions only for the same epoch", 
     assert.deepEqual((await watch.next()).value.chunks, [{ cx: 4n, cy: 5n, version: 1n, commitTimeMs: 200n }]);
     assert.equal(server.requests.filter(({ line }) => line === "DESCRIBE t").length, 1);
   } finally { await watch.close(); await client.close(); await server.close(); }
+});
+
+test("managed HELLO and SHOW REPLICATION GROUP retain fences, identities, voters and exact optional positions", async () => {
+  const fences = { writes_fenced: { type: "boolean", value: true }, elections_fenced: { type: "boolean", value: true } } as const;
+  const pending = { state: bulk("bootstrap_required"), ...fences };
+  const identity = { groupId: EPOCH, memberId: "east", genesis: "a".repeat(64), rosterDigest: "b".repeat(64) };
+  const active = { state: bulk("bootstrapped"), ...fences, group_id: bulk(identity.groupId), member_id: bulk(identity.memberId),
+    genesis: bulk(identity.genesis), roster_digest: bulk(identity.rosterDigest) };
+  const voter = { memberId: "east", endpoint: "east.example:4242", peerUser: "reader" };
+  const voters = array(map({ member_id: bulk(voter.memberId), endpoint: bulk(voter.endpoint), peer_user: bulk(voter.peerUser) }));
+  const commitTerm = 9007199254740993n, commitIndex = (1n << 64n) - 1n;
+  const auto = { writesFenced: true, electionsFenced: true };
+  const group = { state: "bootstrapped", ...auto, ...identity };
+  for (const [login, shown, expectedLogin, expected] of [
+    [undefined, map({ state: bulk("standalone") }), undefined, { state: "standalone" }],
+    [map(pending), map({ ...pending, voters: array() }), { state: "bootstrap_required", ...auto }, { state: "bootstrap_required", ...auto, voters: [] }],
+    [map(active), map({ ...active, voters }), group, { ...group, voters: [voter] }],
+    [map(active), map({ ...active, voters, commit_term: integer(commitTerm), commit_index: integer(commitIndex) }), group,
+      { ...group, voters: [voter], commitTerm, commitIndex }],
+  ] as const) {
+    const server = await startFakeServer(({ line }) => {
+      if (line === "HELLO 3") return encode(addFields(parsed(FAKE_HELLO), { replication: map({
+        role: bulk(login ? "unknown" : "primary"), read_only: { type: "boolean", value: !!login }, ...(login ? { group: login } : {}),
+      }) }));
+      if (line === "SHOW REPLICATION GROUP") return encode(shown);
+      throw new Error(line);
+    });
+    const client = new ChunkClient({ port: server.port }), pool = new ChunkPool({ port: server.port, maxConnections: 1 });
+    try {
+      await client.connect();
+      assert.deepEqual(client.serverInfo()?.replication?.group, expectedLogin);
+      assert.deepEqual(await client.showReplicationGroup(), expected);
+      assert.deepEqual(await pool.showReplicationGroup(), expected);
+    } finally { await pool.close(); await client.close(); await server.close(); }
+  }
+  for (const invalid of [map({ state: bulk("unknown") }), map({ ...active, genesis: bulk("bad") }), map({ ...pending, writes_fenced: integer(1n) })]) {
+    assert.throws(() => parseServerInfo(addFields(parsed(FAKE_HELLO), { replication: map({
+      role: bulk("unknown"), read_only: { type: "boolean", value: true }, group: invalid,
+    }) })), ChunkProtocolError);
+  }
+  const truncated = map({ ...active, voters, commit_index: integer(1n) });
+  const server = await startFakeServer(({ line }) => line === "HELLO 3" ? FAKE_HELLO : encode(truncated));
+  const client = new ChunkClient({ port: server.port });
+  try { await assert.rejects(client.showReplicationGroup(), /commit_term/); }
+  finally { await client.close(); await server.close(); }
 });

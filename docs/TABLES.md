@@ -52,7 +52,7 @@ See [server tables reference](https://github.com/chunkdb/chunkdb/blob/main/docs/
 | `checkpointCompression` | `"none"`, `"zrle"` |
 | `varMaxChunkBytes` | combined encoded block and chunk-metadata variable-value byte budget per chunk |
 | `feedBufferBytes` | positive byte budget for the table's in-memory feed; server default 64 MiB |
-| `slotMaxBytes` | positive retained byte budget for the table's durable slots; server default 1 GiB |
+| `slotMaxBytes` | positive uint64 byte budget for durable slots, default 1 GiB. Use a bigint above `Number.MAX_SAFE_INTEGER`. Above that limit, `describe` returns the budget in `slotMaxBytesExact`, and reading `slotMaxBytes` throws. |
 | `maxDiskBytes` | file byte limit for the table, as a safe integer or bigint. Zero removes it. |
 | `expireColumn` | name of the u64 block column holding expiry times in Unix milliseconds. An empty string disables expiry. |
 

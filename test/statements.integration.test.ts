@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { ChunkCheckFailedError, ChunkConditionFailedError, ChunkInvalidArgumentError, ChunkNoTableError, ChunkOutOfRangeError, connectPool, connectUri, expr, type ChunkChangeEvent, type ChunkWatch } from "../src/index";
+import { ChunkCheckFailedError, ChunkConditionFailedError, ChunkInvalidArgumentError, ChunkNoTableError, ChunkOutOfRangeError, ChunkReturningDecodeError, connectPool, connectUri, expr, type ChunkChangeEvent, type ChunkWatch } from "../src/index";
 import { startServer } from "./server-harness";
 
 async function changed(watch: ChunkWatch): Promise<ChunkChangeEvent> {
@@ -204,6 +204,29 @@ test("statements: SHOW STATUS, TABLE STATS and SLOTS fields", { timeout: 15000 }
     assert.equal((await client.tableStats("fields")).slots, 3n);
     await assert.rejects(client.listSlots("fields", "bad'name"), /slot name/);
   } finally { await client.close(); await server.stop(); }
+});
+
+test("RETURNING * preserves the outcome of a single increment across a concurrent ADD COLUMN", async () => {
+  const server = await startServer();
+  const client = await connectUri(server.uri + "wallet");
+  const other = await connectUri(server.uri + "wallet");
+  try {
+    await client.createTable("wallet", { columns: [{ name: "coins", type: "u16" }], chunk: { width: 2, height: 2 } });
+    await client.setBlock(0, 0, { coins: 10 });
+    await other.alterTable("wallet", { kind: "addColumn", column: { name: "level", type: "u8", default: 3 } });
+    let confirmed: bigint | null = null;
+    await assert.rejects(client.setBlockReturning(0, 0, { coins: expr("coins + 1") }), (error: unknown) => {
+      assert.ok(error instanceof ChunkReturningDecodeError);
+      assert.equal(error.applied, true);
+      assert.equal(error.rawRows.length, 1);
+      confirmed = error.version;
+      return true;
+    });
+    const current = await client.getBlockWithMetadata(0, 0);
+    assert.equal(typeof confirmed, "bigint");
+    assert.equal(current.version, confirmed);
+    assert.deepEqual(current.row, { coins: 11, level: 3 });
+  } finally { await client.close(); await other.close(); await server.stop(); }
 });
 
 test("statements: RETURNING, read-only transactions, checks, column attributes and rename", { timeout: 20000 }, async () => {

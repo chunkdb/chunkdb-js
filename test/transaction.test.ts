@@ -12,6 +12,7 @@ import {
   connect,
 } from "../src/index";
 import { FAKE_HELLO, describeReply, startFakeServer, type FakeRequest } from "./fake-server";
+import { observeWrites } from "./wire-fixtures";
 
 interface Line {
   connection: number;
@@ -46,6 +47,8 @@ async function startTxServer(answer: (request: FakeRequest, inTx: boolean) => st
       return word === "ROLLBACK" ? "+OK\r\n" : conflict;
     }
     const custom = await answer(request, inTx.has(socket));
+    // Admission refusals precede statement execution, including COMMIT.
+    if (custom?.startsWith("-ERR RATE_LIMITED ") || custom?.startsWith("-ERR BUSY reason=user_admission_memory")) return custom;
     if (word === "COMMIT" || word === "ROLLBACK") {
       inTx.delete(socket);
     } else if (word === "BEGIN") {
@@ -349,28 +352,61 @@ test("a ROLLBACK that does not answer +OK closes the connection", async () => {
   }
 });
 
-test("statements inside a transaction run one at a time", async () => {
-  let inFlight = 0;
-  let most = 0;
+test("statements inside a transaction run one at a time", { timeout: 5000 }, async (t) => {
+  let enter!: () => void, release!: () => void;
+  const entered = new Promise<void>((resolve) => { enter = resolve; });
+  const held = new Promise<void>((resolve) => { release = resolve; });
   const { server } = await startTxServer(async (request) => {
-    if (request.line.startsWith("GET")) {
-      inFlight += 1;
-      most = Math.max(most, inFlight);
-      await new Promise((resolve) => setTimeout(resolve, 10));
-      inFlight -= 1;
-    }
+    if (request.line.startsWith("GET BLOCK 0 ")) { enter(); await held; }
     return null;
   });
+  const client = await connect({ port: server.port, table: "t", pipelineDepth: 8 });
   try {
-    const client = await connect({ port: server.port, table: "t", pipelineDepth: 8 });
+    await client.describe();
+    const writes = observeWrites(t, server.port);
     await client.transaction(async (tx) => {
-      await Promise.all([tx.getBlock(0, 0), tx.getBlock(1, 0), tx.getBlock(2, 0)]);
+      const reads = Promise.all([tx.getBlock(0, 0), tx.getBlock(1, 0), tx.getBlock(2, 0)]);
+      await entered;
+      try {
+        const expected = ["GET BLOCK 0 0 FROM t COLUMNS id, h"];
+        assert.deepEqual(server.requests.map(({ line }) => line).filter((line) => line.startsWith("GET")), expected);
+        assert.deepEqual(writes().filter((line) => line.startsWith("GET")), expected);
+      } finally { release(); await reads; }
     });
-    assert.equal(most, 1);
-    await client.close();
-  } finally {
-    await server.close();
-  }
+    assert.equal(writes().filter((line) => line.startsWith("GET")).length, 3);
+  } finally { release(); await client.close(); await server.close(); }
+});
+
+test("a refused COMMIT leaves the transaction open until rollback, then a new write commits", async () => {
+  let rolledBack = false;
+  const { server, statements } = await startTxServer(({ line }, inTx) => {
+    if (line === "COMMIT") return "-ERR RATE_LIMITED reason=statements_per_sec retry_after_ms=3 quota\r\n";
+    if (line === "ROLLBACK") rolledBack = inTx;
+    return null;
+  });
+  const client = await connect({ port: server.port, table: "t" });
+  try {
+    await assert.rejects(client.transaction((tx) => tx.setBlock(0, 0, { id: 1 })), {
+      command: "COMMIT", serverCode: "RATE_LIMITED", retryClass: "backoff",
+    });
+    assert.ok(rolledBack);
+    assert.equal(await client.setBlock(1, 0, { id: 2 }), 12n);
+    assert.deepEqual(statements().slice(-3), ["COMMIT", "ROLLBACK", "SET BLOCK 1 0 IN t id = $1"]);
+    assert.equal(server.connections, 1);
+  } finally { await client.close(); await server.close(); }
+});
+
+test("an explicit OUTCOME_UNKNOWN at COMMIT preserves the stage without replay or rollback", async () => {
+  const { server, statements } = await startTxServer(({ line }) => line === "COMMIT"
+    ? "-ERR OUTCOME_UNKNOWN stage=barrier_sync table=t disk sync failed\r\n" : null);
+  const client = await connect({ port: server.port, table: "t" });
+  try {
+    await assert.rejects(client.transaction((tx) => tx.setBlock(0, 0, { id: 1 })), {
+      command: "COMMIT", serverCode: "OUTCOME_UNKNOWN", retryClass: "unknown_outcome",
+      table: "t", stage: "barrier_sync",
+    });
+    assert.deepEqual(statements(), ["BEGIN", "DESCRIBE t", "SET BLOCK 0 0 IN t id = $1", "COMMIT"]);
+  } finally { await client.close(); await server.close(); }
 });
 
 test("plain calls wait for the transaction and never land inside it", async () => {

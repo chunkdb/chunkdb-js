@@ -1,9 +1,9 @@
 import timers from "node:timers/promises";
 import type { ChunkClient } from "./client.js";
-import { ChunkConnectionError, ChunkInternalError, ChunkInvalidArgumentError, ChunkRateLimitedError, ChunkServerError, ChunkSlotBusyError, ChunkStatementTimeoutError, ChunkTimeoutError, ChunkTlsError } from "./errors.js";
+import { ChunkConnectionError, ChunkInternalError, ChunkServerError, ChunkSlotBusyError, ChunkStatementTimeoutError, ChunkTimeoutError, ChunkTlsError } from "./errors.js";
 import type { ChunkPosition, ChunkReplicationWatchOptions, ChunkResumableWatchOptions, ChunkResumableWatchPositionOptions, ChunkWatchAreas, ChunkWatchEvent, ChunkWatchOptions } from "./types.js";
 import { requestError } from "./values.js";
-import { ChunkWatch, copyWatchAreas, kWatchAck, kWatchArea, kWatchCleanup, kWatchProjection, kWatchReplicationDimensions } from "./watch.js";
+import { ChunkWatch, copyWatchAreas, kWatchAck, kWatchArea, kWatchCleanup, kWatchProjection, kWatchReplicationDimensions, kWatchSlotFloors } from "./watch.js";
 
 interface ReconnectPolicy { attempts: number; initialMs: number; maxMs: number }
 type ResumableMode = "table" | "catalog" | "replication";
@@ -51,7 +51,7 @@ export class ChunkResumableWatch implements AsyncIterableIterator<ChunkWatchEven
   private pendingCut: ChunkPosition | null = null;
   private projection: ReturnType<ChunkWatch[typeof kWatchProjection]>;
   private replicationDimensions: ReturnType<ChunkWatch[typeof kWatchReplicationDimensions]>;
-  private readonly slotEpoch?: string;
+  private readonly slotStart?: { position: ChunkPosition; floors?: readonly bigint[] };
   private applied: ChunkPosition | null = null;
   private sentAck: bigint;
 
@@ -70,7 +70,7 @@ export class ChunkResumableWatch implements AsyncIterableIterator<ChunkWatchEven
     this.position = options.after ?? (mode !== "catalog" ? { ...initial.start } : undefined);
     this.current = initial;
     this.areas = copyWatchAreas(options);
-    this.slotEpoch = options.slot === undefined ? undefined : initial.start.epoch;
+    if (options.slot !== undefined) this.slotStart = { position: { ...initial.start }, floors: initial[kWatchSlotFloors] };
     this.sentAck = initial.start.revision;
   }
 
@@ -164,8 +164,10 @@ export class ChunkResumableWatch implements AsyncIterableIterator<ChunkWatchEven
           const options = this.mode === "catalog" ? {} : this.options.slot === undefined
             ? { ...this.options, ...this.areas, after: areaGap ?? this.position }
             : { slot: this.options.slot, partitions: this.options.partitions, ackTimeoutMs: this.options.ackTimeoutMs };
+          const slot = this.slotStart === undefined ? undefined :
+            { ...this.slotStart, position: this.applied ?? this.slotStart.position };
           const watch = await ChunkWatch.open(this.createClient, this.table, options,
-            { signal, projection: this.projection, slotEpoch: this.slotEpoch, replicationDimensions: this.replicationDimensions }, this.mode, this.describeOnStream);
+            { signal, projection: this.projection, slot, replicationDimensions: this.replicationDimensions }, this.mode, this.describeOnStream);
           if (signal.aborted) { await watch.close(); return done(); }
           this.current = watch;
           this.sentAck = watch.start.revision;
@@ -207,7 +209,8 @@ export class ChunkResumableWatch implements AsyncIterableIterator<ChunkWatchEven
       } catch (error) {
         if (signal.aborted) return done();
         const watch = this.current;
-        if ((error instanceof ChunkInvalidArgumentError || error instanceof ChunkRateLimitedError) && error.command === "ACK") throw error;
+        // Only rejections attributed to a written ACK enter the iterator's queue.
+        if (error instanceof ChunkServerError && error.command === "ACK") throw error;
         if (!shouldReconnect(error, watch !== null)) {
           this.failure = { error };
           throw error;

@@ -1,5 +1,6 @@
 import { ChunkProtocolError } from "./errors.js";
 import type { ChunkReply } from "./protocol.js";
+import type { ChunkReplicationGroup, ChunkReplicationGroupInfo, ChunkTableOptionValues } from "./types.js";
 import type { ChunkIndexDefinition, ChunkColumn, ChunkServerInfo, ChunkSize, ChunkTableSchema, ChunkValue, ChunkSchemaVersion, ChunkFeatureStatus, ChunkStatus, ChunkTableStatus, ChunkPosition } from "./types.js";
 import { formatColumnType, parseColumnType, valueFromReply } from "./values.js";
 
@@ -81,6 +82,42 @@ function sizeOf(reply: ChunkReply, what: string, command: string, dims: number, 
   return size;
 }
 
+function groupInfo(fields: Map<string, ChunkReply>, command: string): ChunkReplicationGroupInfo {
+  const text = (key: string) => textOf(field(fields, key, command), key, command);
+  const state = text("state");
+  if (state === "standalone") return { state };
+  if (state !== "bootstrap_required" && state !== "bootstrapped") throw malformed("invalid replication group state", command);
+  const fences = {
+    writesFenced: booleanOf(field(fields, "writes_fenced", command), "writes_fenced", command),
+    electionsFenced: booleanOf(field(fields, "elections_fenced", command), "elections_fenced", command),
+  };
+  if (state === "bootstrap_required") return { state, ...fences };
+  const groupId = text("group_id"), memberId = text("member_id"), genesis = text("genesis"), rosterDigest = text("roster_digest");
+  if (!/^[0-9a-f]{32}$/.test(groupId) || !memberId || !/^[0-9a-f]{64}$/.test(genesis) || !/^[0-9a-f]{64}$/.test(rosterDigest)) {
+    throw malformed("invalid replication group identity", command);
+  }
+  return { state, ...fences, groupId, memberId, genesis, rosterDigest };
+}
+
+export function parseReplicationGroup(reply: ChunkReply): ChunkReplicationGroup {
+  const command = "SHOW REPLICATION GROUP";
+  const fields = mapOf(reply, command);
+  const group = groupInfo(fields, command);
+  if (group.state === "standalone") return group;
+  const roster = field(fields, "voters", command);
+  if (roster.type !== "array" || (group.state === "bootstrap_required" && roster.items.length !== 0)) throw malformed("invalid voters", command);
+  const voters = roster.items.map((entry) => {
+    const voter = mapOf(entry, command);
+    const text = (key: string) => textOf(field(voter, key, command), key, command);
+    return { memberId: text("member_id"), endpoint: text("endpoint"), peerUser: text("peer_user") };
+  });
+  if (!fields.has("commit_term") && !fields.has("commit_index")) return { ...group, voters };
+  if (group.state !== "bootstrapped") throw malformed("unexpected committed position", command);
+  return { ...group, voters,
+    commitTerm: uint64Of(field(fields, "commit_term", command), "commit_term", command),
+    commitIndex: uint64Of(field(fields, "commit_index", command), "commit_index", command) };
+}
+
 export function parseServerInfo(reply: ChunkReply): ChunkServerInfo {
   const command = "HELLO";
   const entries = mapOf(reply, command);
@@ -101,7 +138,8 @@ export function parseServerInfo(reply: ChunkReply): ChunkServerInfo {
     maxScanLimit: integer("max_scan_limit"),
     serverSignature: signature.type === "null" ? null : textOf(signature, "server_signature", command),
     ...(replication === undefined || role === undefined ? {} : { replication: { role,
-      readOnly: booleanOf(field(replication, "read_only", command), "read_only", command) } }),
+      readOnly: booleanOf(field(replication, "read_only", command), "read_only", command),
+      ...(replication.has("group") ? { group: groupInfo(mapOf(field(replication, "group", command), command), command) } : {}) } }),
     ...(entries.has("connection_id") ? { connectionId: uint64Of(field(entries, "connection_id", command), "connection_id", command, false) } : {}),
     ...(entries.has("features") ? { features: stringArray(field(entries, "features", command), command) } : {}),
     ...(entries.has("options") ? { options: Object.fromEntries([...mapOf(field(entries, "options", command), command)].filter(([key]) => ["client_name", "statement_timeout_ms", "default_tag", "block_value_lookup"].includes(key)).map(([key, value]) => [key, optionValue(value, command, key)])) } : {}),
@@ -179,6 +217,7 @@ export function parseDescribe(reply: ChunkReply, command = "DESCRIBE"): TableLay
   const follower = options.has("follower");
   if (follower && !booleanOf(option("follower"), "follower", command)) throw malformed("follower must be true when present", command);
   const version = schemaVersionOf(field(entries, "version", command), command);
+  const slotMaxBytes = uint64Of(option("slot_max_bytes"), "slot_max_bytes", command);
   return {
     schema: {
       table: textOf(field(entries, "table", command), "table", command),
@@ -193,7 +232,7 @@ export function parseDescribe(reply: ChunkReply, command = "DESCRIBE"): TableLay
       columns: parsed.map(({ column }) => column),
       chunk,
       large,
-      options: {
+      options: withExactSlotBudget(slotMaxBytes, command, {
         durabilityMode: textOf(option("durability_mode"), "durability_mode", command),
         checkpointUpdates: integerOf(option("checkpoint_updates"), "checkpoint_updates", command),
         checkpointWalBytes: integerOf(option("checkpoint_wal_bytes"), "checkpoint_wal_bytes", command),
@@ -201,11 +240,11 @@ export function parseDescribe(reply: ChunkReply, command = "DESCRIBE"): TableLay
         checkpointCompression: textOf(option("checkpoint_compression"), "checkpoint_compression", command),
         varMaxChunkBytes: integerOf(option("var_max_chunk_bytes"), "var_max_chunk_bytes", command),
         feedBufferBytes: integerOf(option("feed_buffer_bytes"), "feed_buffer_bytes", command),
-        slotMaxBytes: integerOf(option("slot_max_bytes"), "slot_max_bytes", command),
+        slotMaxBytes: Number(slotMaxBytes),
         ...(follower ? { follower: true as const } : {}),
         ...(options.has("expire_column") ? { expireColumn: textOf(option("expire_column"), "expire_column", command) } : {}),
         ...(options.has("max_disk_bytes") ? { maxDiskBytes: uint64Of(option("max_disk_bytes"), "max_disk_bytes", command, false) } : {}),
-      },
+      }),
     },
     ids: parsed.map(({ id }) => id),
     ...(chunkColumnsReply !== undefined ? { chunkColumnIds: chunkParsed.map(({ id }) => id) } : {}),
@@ -363,5 +402,17 @@ export function checksOf(reply: ChunkReply, command: string): Array<{ name: stri
   return reply.items.map((item) => {
     const values = mapOf(item, command);
     return { name: textOf(field(values, "name", command), "check name", command), expression: textOf(field(values, "expression", command), "check expression", command) };
+  });
+}
+
+/** Keeps the schema readable when the number field cannot hold the budget, without returning a rounded value. */
+function withExactSlotBudget(exact: bigint, command: string, options: ChunkTableOptionValues): ChunkTableOptionValues {
+  if (exact <= BigInt(Number.MAX_SAFE_INTEGER)) return options;
+  // Not enumerable, so copying or printing the options does not throw.
+  return Object.defineProperty({ ...options, slotMaxBytesExact: exact }, "slotMaxBytes", {
+    enumerable: false,
+    get(): number {
+      throw new ChunkProtocolError("slotMaxBytes exceeds Number.MAX_SAFE_INTEGER; read slotMaxBytesExact", { phase: "protocol", command });
+    },
   });
 }

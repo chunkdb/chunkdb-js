@@ -1,6 +1,29 @@
 // Compiled with NodeNext resolution against the built package declarations.
 // Run npm run build before npm run test:types; the package exports point at dist/.
-import { ChunkError, connectUri, type ChunkBits, type ChunkClient, type ChunkReply } from "@chunkdb/client";
+import {
+  ChunkError, ChunkReturningDecodeError, connectUri,
+  type ChunkBits, type ChunkCatalogEvent, type ChunkClient, type ChunkReplicationGroup, type ChunkReply, type ChunkScanPage,
+} from "@chunkdb/client";
+
+// Source compatibility: these uses must keep compiling.
+export const scanPage: ChunkScanPage = { chunks: [{ cx: 1, cy: 2 }], more: false };
+export const marker: ChunkCatalogEvent["marker"] = "unknown";
+export async function slotBudget(client: ChunkClient): Promise<number> {
+  const bytes: number = (await client.describe("t")).options.slotMaxBytes;
+  return bytes;
+}
+
+export async function groupPosition(client: ChunkClient): Promise<bigint | undefined> {
+  const group: ChunkReplicationGroup = await client.showReplicationGroup();
+  const login = client.serverInfo()?.replication?.group;
+  if (group.state === "bootstrapped" && login?.state === "bootstrapped" && group.groupId === login.groupId) {
+    return group.commitIndex;
+  }
+}
+
+export function confirmedRows(error: unknown): readonly ChunkReply[] | undefined {
+  if (error instanceof ChunkReturningDecodeError && error.applied) return error.rawRows;
+}
 
 export async function ping(uri: string): Promise<ChunkReply> {
   const client: ChunkClient = await connectUri(uri);

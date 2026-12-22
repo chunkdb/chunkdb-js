@@ -9,6 +9,7 @@ import {
   emptyChunk,
   type ChunkClient,
   type ChunkCoord,
+  type ChunkState,
 } from "../src/index";
 import { startServer } from "./server-harness";
 
@@ -62,7 +63,7 @@ test("chunks: typed reads and writes, IF VERSION, COLUMNS", async () => {
     const client = await connectUri(`${server.uri}world`);
     await createWorld(client);
 
-    // NULL supplies no version. Build a fresh form and write it normally.
+    // NULL supplies no version. Guard the first write with IF ABSENT.
     assert.equal(await client.getChunk(2, 2), null);
     assert.equal(await client.getChunkRaw(2, 2), null);
 
@@ -79,7 +80,7 @@ test("chunks: typed reads and writes, IF VERSION, COLUMNS", async () => {
     state.columns.mask[5] = ChunkBits.from("001");
     state.columns.name[5] = null;
     state.columns.blob[5] = Buffer.alloc(0);
-    const created = await client.setChunk(2, 2, state);
+    const created = await client.setChunk(2, 2, state, { ifAbsent: true });
     await assert.rejects(client.setChunk(2, 2, state, { ifVersion: created + 1n }), (error: unknown) => {
       assert.ok(error instanceof ChunkVersionMismatchError);
       assert.equal(error.currentVersion, created);
@@ -249,4 +250,27 @@ test("a chunk form of another schema version: setChunk re-encodes, setChunkRaw r
   } finally {
     await server.stop();
   }
+});
+
+test("first chunk writers can detect a race and merge independent block edits", async () => {
+  const server = await startServer();
+  const first = await connectUri(server.uri + "cells");
+  const second = await connectUri(server.uri + "cells");
+  try {
+    await first.createTable("cells", { columns: [{ name: "id", type: "u16" }], chunk: { width: 2, height: 2 } });
+    const schema = await first.describe();
+    const left = await first.getChunk(0, 0), right = await second.getChunk(0, 0);
+    assert.equal(left, null);
+    assert.equal(right, null);
+    const apply = async (client: ChunkClient, previous: ChunkState | null, i: number) => {
+      const chunk = previous ?? emptyChunk(schema);
+      chunk.present[i] = true;
+      chunk.columns.id[i] = i + 7;
+      return client.setChunk(0, 0, chunk, previous === null ? { ifAbsent: true } : { ifVersion: previous.version });
+    };
+    await apply(second, right, 1);
+    await assert.rejects(apply(first, left, 0), ChunkVersionMismatchError);
+    await apply(first, await first.getChunk(0, 0), 0);
+    assert.deepEqual((await second.getChunk(0, 0))?.columns.id.slice(0, 2), [7, 8]);
+  } finally { await first.close(); await second.close(); await server.stop(); }
 });

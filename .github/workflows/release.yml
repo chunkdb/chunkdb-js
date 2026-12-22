@@ -68,6 +68,23 @@ jobs:
           TARFILE=$(node -e 'process.stdout.write(require("./pack.json")[0].filename)')
           echo "tarball=${TARFILE}" >> "${GITHUB_OUTPUT}"
 
+      - name: Test the release tarball on Node.js 20
+        env:
+          CHUNKDB_REPO_ROOT: ${{ github.workspace }}/chunkdb
+          TARFILE: ${{ steps.pack.outputs.tarball }}
+        run: npm run test:packed -- "$TARFILE"
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Test the same release tarball on Node.js 24
+        env:
+          CHUNKDB_REPO_ROOT: ${{ github.workspace }}/chunkdb
+          TARFILE: ${{ steps.pack.outputs.tarball }}
+        run: npm run test:packed -- "$TARFILE"
+
       - name: Upload release tarball
         uses: actions/upload-artifact@v6
         with:

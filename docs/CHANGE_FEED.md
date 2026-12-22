@@ -76,6 +76,8 @@ Unknown push kinds are fully decoded and ignored without consuming an ordinary r
 Use `area` for inclusive chunk coordinates, `columns` for projection, `noBefore` to omit before rows, or `chunks` for raw forms.
 For three-axis tables, use `area3D: { cx0, cy0, cz0, cx1, cy1, cz1 }` instead of `area`.
 Rows follow the requested block-column order, including the first change before a schema event; chunk metadata remains complete.
+Projected watches check the table epoch and schema version again on a second connection to the same endpoint before delivering events. Allow room for that connection during setup. If the schema changes during setup, refresh your view and reopen the watch.
+The client keeps a bounded history of layouts. When an older event needs a missing layout, the client checks DESCRIBE for its exact epoch and version. If unavailable, decoding stops with `ChunkProtocolError`. Rebuild from current state before resuming.
 Coordinates can include a third axis when `dims` is 3; entry extensions are ignored after the known prefix.
 Close watches separately from their originating client or pool.
 
@@ -103,7 +105,9 @@ If the connection drops before confirming a replacement, `watchResumable` reatta
 
 A `catalog` event contains table, user and slot entries, each with an action, name and the server's RESP3 `data` map (null for drops). A table rename or drop can include changes to the user records whose grants move or disappear. `whole: true` marks a snapshot that includes every table identity. Older servers can omit `whole`.
 
-On reconnect the iterator requests a fresh snapshot. A catalog position carries no information about which records the previous login could see. If the application already has a catalog view, the iterator emits `resync` before the new snapshot. Replace the old view with the snapshot, including when its `whole` flag is false because the server could not read every table identity.
+On reconnect the iterator requests a fresh snapshot. A catalog position carries no information about which records the previous login could see. If the application already has a catalog view, the iterator emits `resync` before the new snapshot.
+
+Replace the view only with a complete snapshot (`marker: "snapshot"` or a legacy `whole: true`). Apply `delta` events to that view in order. If the marker is `"incomplete"` or a requested snapshot has `whole: false`, stop without replacing the view, forwarding the frame or saving its position. Close the watch and reopen without `after` to request a complete snapshot.
 
 An explicit `after` applies to the first attachment. Supply it only when you can verify that the saved view and the current watch use the same login identity and MANAGES USERS setting. When that visibility is uncertain, omit `after` and rebuild from a snapshot. The same rule applies when reopening `client.watchCatalog(...)` or `pool.watchCatalog(...)` yourself. With the directory feature `catalog_revision`, the exact current position can resume across a server restart if the view is still valid.
 
