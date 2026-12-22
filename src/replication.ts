@@ -1,7 +1,7 @@
 import { requestError } from "./values.js";
 import { ChunkProtocolError } from "./errors.js";
 import type { ChunkReply, PushReply } from "./protocol.js";
-import { int64Of, mapOf, schemaVersionOf, textOf, uint64Of } from "./schema.js";
+import { epochOf, int64Of, mapOf, schemaVersionOf, textOf, uint64Of } from "./schema.js";
 import type {
   ChunkPosition,
   ChunkReplicationChunk,
@@ -10,6 +10,7 @@ import type {
   ChunkReplicationEvent,
   ChunkReplicationRow,
   ChunkReplicationSchemaStep,
+  ChunkTransactionTable,
 } from "./types.js";
 
 export function replicationFrame(wire: Uint8Array, command: string): Uint8Array {
@@ -17,10 +18,27 @@ export function replicationFrame(wire: Uint8Array, command: string): Uint8Array 
   return wire;
 }
 
+const FRAME_HEAD = /^>\d+\r\n(?:\+|\$\d+\r\n)([a-z]+)\r\n(?:(?:\+|\$32\r\n)([0-9a-f]{32})\r\n)?/;
+
+/** The kind and table epoch of a push. The server checks everything else. */
+export function frameHead(wire: Uint8Array): { kind?: string; epoch?: string } {
+  const match = FRAME_HEAD.exec(Buffer.from(wire.buffer, wire.byteOffset, Math.min(wire.byteLength, 128)).toString("latin1"));
+  return { kind: match?.[1], epoch: match?.[2] };
+}
+
+/** `txn_tables` of a push: the `[table, epoch]` pairs of a cross-table transaction. */
+export function transactionTables(reply: ChunkReply | undefined): ChunkTransactionTable[] {
+  return array(reply ?? invalid("a cross-table transaction needs txn_tables"), "txn_tables").map((item) => {
+    const pair = array(item, "txn_tables entry");
+    if (pair.length < 2) return invalid("incomplete txn_tables entry");
+    return { table: textOf(pair[0], "table name", COMMAND), epoch: epochOf(pair[1], COMMAND) };
+  });
+}
+
 const COMMAND = "WATCH";
 
 function invalid(message: string): never {
-  throw new ChunkProtocolError(`malformed replication push: ${message}`, { phase: "protocol", command: COMMAND });
+  throw new ChunkProtocolError(`malformed feed push: ${message}`, { phase: "protocol", command: COMMAND });
 }
 
 function array(reply: ChunkReply, what: string): ChunkReply[] {
@@ -81,14 +99,15 @@ export function replicationSteps(reply: ChunkReply): ChunkReplicationSchemaStep[
 export function decodeReplication(kind: "replication" | "collect" | "compact", push: PushReply, position: ChunkPosition, tableDims?: 2 | 3):
     ChunkReplicationEvent | ChunkReplicationCollectEvent | ChunkReplicationCompactEvent {
   const { items, wire } = push;
+  const frame = wire === undefined ? {} : { wire };
   if (kind === "compact") {
     if (items.length < 4) return invalid("incorrect compact length");
-    return { kind, position, before: uint(items[3], "compaction bound") };
+    return { kind, position, before: uint(items[3], "compaction bound"), ...frame };
   }
   if (kind === "collect") {
     if (items.length < 4) return invalid("incorrect collect length");
     const rows = array(items[3], "collected chunks");
-    if (rows.length === 0) return { kind, position, chunks: [] };
+    if (rows.length === 0) return { kind, position, chunks: [], ...frame };
     if (tableDims === undefined) return invalid("collect needs table dimensions");
     const chunks = rows.map((item) => {
       const values = array(item, "collected chunk");
@@ -98,11 +117,12 @@ export function decodeReplication(kind: "replication" | "collect" | "compact", p
       return { cx, cy, ...(cz === undefined ? {} : { cz }), version: uint(values[dims], "chunk version"),
         commitTimeMs: uint(values[dims + 1], "chunk commit time") };
     });
-    return { kind, position, chunks };
+    return { kind, position, chunks, ...frame };
   }
-  if (wire === undefined || items.length < 10 || items[7].type !== "null" || items[8].type !== "null" || items[9].type !== "null") {
-    return invalid("expected a single-table commit with null tag, txn and txn_tables");
-  }
+  if (wire === undefined || items.length < 10) return invalid("incorrect commit length");
+  const txn = items[8].type === "null" ? null : uint(items[8], "transaction ID");
+  const tables = txn === null ? undefined : transactionTables(items[9]);
+  if (tables !== undefined && !tables.some(({ epoch }) => epoch === position.epoch)) return invalid("txn_tables does not list the watched table");
   const chunks = array(items[6], "chunks").map((item): ChunkReplicationChunk => {
     const fields = array(item, "chunk");
     const dims = tableDims ?? (fields[3]?.type === "integer" ? 3 : 2);
@@ -125,7 +145,7 @@ export function decodeReplication(kind: "replication" | "collect" | "compact", p
     });
     return { ...chunk, kind: "rows", blocks, chunkRow: row(rows[1]) };
   });
-  return { kind, position, chunks, wire, commitTimeMs: uint(items[3], "commit time"),
+  return { kind, position, chunks, wire, tag: bytes(items[7]), txn, ...(tables && { txnTables: tables }), commitTimeMs: uint(items[3], "commit time"),
     user: items[4].type === "null" ? null : textOf(items[4], "user", COMMAND),
     schemaVersion: schemaVersionOf(items[5], COMMAND) };
 }

@@ -303,13 +303,13 @@ test("WATCH REPLICATION delivers schema steps, parameter rows, forms, collection
     ]);
     const rows = (await watch.next()).value;
     assert.deepEqual(rows, { kind: "replication", position: { epoch: EPOCH, revision: 5n }, commitTimeMs: 9007199254740993n,
-      user: "writer", schemaVersion: 2, wire: commitWire, chunks: [{ cx: -1n, cy: 2n, version: 5n, kind: "rows", blocks: [
+      user: "writer", schemaVersion: 2, tag: null, txn: null, wire: commitWire, chunks: [{ cx: -1n, cy: 2n, version: 5n, kind: "rows", blocks: [
         { x: -4n, y: 8n, after: [parameterBytes, rowBytes] },
       ], chunkRow: null }] });
     assert.deepEqual((await watch.next()).value.chunks, [{ cx: 1n, cy: 2n, version: 6n, kind: "form", form: null }]);
     assert.deepEqual((await watch.next()).value, { kind: "collect", position: { epoch: EPOCH, revision: 7n },
-      chunks: [{ cx: 1n, cy: 2n, version: 6n, commitTimeMs: 9007199254740993n }] });
-    assert.deepEqual((await watch.next()).value, { kind: "compact", position: { epoch: EPOCH, revision: 8n }, before: 6n });
+      chunks: [{ cx: 1n, cy: 2n, version: 6n, commitTimeMs: 9007199254740993n }], wire: Buffer.from(encode(collect)) });
+    assert.deepEqual((await watch.next()).value, { kind: "compact", position: { epoch: EPOCH, revision: 8n }, before: 6n, wire: Buffer.from(encode(compact)) });
     const advanced = (await watch.next()).value;
     assert.deepEqual(advanced, { kind: "progress", position: { epoch: EPOCH, revision: 9n }, wire: progressWire });
     assert.equal(server.connections, 1);
@@ -1176,7 +1176,7 @@ for (const dims of [2, 3] as const) test(`WATCH REPLICATION binds ${dims}D befor
   const watch = await client.watchReplication("t", dims === 3 ? { dims } : {});
   try {
     assert.deepEqual((await watch.next()).value, { kind: "collect", position: { epoch: EPOCH, revision: 101n },
-      chunks: [{ cx: 4n, cy: 5n, ...(dims === 3 ? { cz: 6n } : {}), version: 100n, commitTimeMs: 200n }] });
+      chunks: [{ cx: 4n, cy: 5n, ...(dims === 3 ? { cz: 6n } : {}), version: 100n, commitTimeMs: 200n }], wire: Buffer.from(encode(collect)) });
     assert.equal(server.requests.filter(({ line }) => line === "DESCRIBE t").length, dims === 2 ? 1 : 0);
   } finally { await watch.close(); await client.close(); await server.close(); }
 });

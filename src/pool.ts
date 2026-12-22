@@ -48,6 +48,13 @@ import type {
   ChunkAxis,
   ChunkArea3D,
   ChunkAreaReadOptions,
+  ChunkAreaWriteOptions,
+  ChunkAreaWriteResult,
+  ChunkAreaWriteSelector,
+  ChunkCommitRecord,
+  ChunkCommitResult,
+  ChunkReplacement,
+  ChunkReplaceOptions,
   ChunkArea2D,
   ChunkAreaPageOptions,
   ChunkAreaPageOptions3D,
@@ -600,6 +607,34 @@ export class ChunkPool {
     return this.withLease(async (client) => await client.transaction(fn, options));
   }
 
+  transactionWithResult(fn: (tx: ChunkTransaction) => unknown, options: ChunkTransactionOptions = {}): Promise<ChunkCommitResult | null> {
+    return this.withLease((client) => client.transactionWithResult(fn, options));
+  }
+
+  showCommit(id: string | Uint8Array): Promise<ChunkCommitRecord | null> {
+    return this.withLease((client) => client.showCommit(id));
+  }
+
+  setArea(selector: ChunkAreaWriteSelector, values: Readonly<Record<string, ChunkValue | ChunkExpr>>, options: ChunkAreaWriteOptions = {}): Promise<ChunkAreaWriteResult> {
+    return this.withLease((client) => client.setArea(selector, values, options));
+  }
+
+  deleteArea(selector: ChunkAreaWriteSelector, options: ChunkAreaWriteOptions = {}): Promise<ChunkAreaWriteResult> {
+    return this.withLease((client) => client.deleteArea(selector, options));
+  }
+
+  setChunks(chunks: readonly ChunkReplacement[], options: ChunkReplaceOptions = {}): Promise<ChunkAreaWriteResult> {
+    return this.withLease((client) => client.setChunks(chunks, options));
+  }
+
+  addReplicationMember(memberId: string): Promise<void> {
+    return this.withLease((client) => client.addReplicationMember(memberId));
+  }
+
+  removeReplicationMember(memberId: string): Promise<void> {
+    return this.withLease((client) => client.removeReplicationMember(memberId));
+  }
+
   scanChunks(options: ChunkScanOptions = {}): Promise<ChunkScanPage> {
     return this.withLease(async (client) => await client.scanChunks(options));
   }
@@ -657,6 +692,10 @@ export class ChunkPool {
     return this.withLease((client) => client.applyReplication(wire));
   }
 
+  applyReplicationGroup(wires: readonly Uint8Array[]): Promise<"applied" | "skipped"> {
+    return this.withLease((client) => client.applyReplicationGroup(wires));
+  }
+
   applyCatalog(wire: Uint8Array): Promise<ChunkPosition> {
     return this.tableStatement(undefined, (client) => client.applyCatalog(wire));
   }
@@ -665,9 +704,9 @@ export class ChunkPool {
     return this.withLease((client) => client.showAppliedCatalog());
   }
 
-  restoreTable(table: string, backup: string, options: { as?: string } = {}): Promise<ChunkRestoreResult> {
-    const as = options.as;
-    return this.tableStatement([as ?? table], (client) => client.restoreTable(table, backup, { as }));
+  restoreTable(table: string, backup: string, options: { as?: string; allowSplit?: boolean } = {}): Promise<ChunkRestoreResult> {
+    const { as, allowSplit } = options;
+    return this.tableStatement([as ?? table], (client) => client.restoreTable(table, backup, { as, allowSplit }));
   }
 
   reloadTls(): Promise<void> {

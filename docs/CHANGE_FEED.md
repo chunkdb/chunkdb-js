@@ -40,7 +40,7 @@ Change events contain `position: { epoch, revision: bigint }`, `commitTimeMs: bi
 Coordinates are `bigint`, or `{ chunk: bigint, offset: number }` beyond absolute int64 coordinates.
 
 Schema events contain `version`, `dims`, projected `columns` and `chunkColumns`.
-Change events also include nullable bytes `tag` from [tagged writes](VALUES.md#tag-a-write), nullable uint64 `txn`, and typed `chunkChanges`.
+Change events also include nullable bytes `tag` from [tagged writes](VALUES.md#tag-a-write), nullable uint64 [`txn`](#transactions-over-several-tables), and typed `chunkChanges`.
 Progress events report the completed frontier, including quiet or filtered streams.
 CHUNKS events carry versioned raw forms, with null forms for deletion.
 On servers advertising `messages`, change and CHUNKS events from a commit with `PUBLISH` include `messages`. Each message has a string `channel` and a binary `payload` as a `Buffer`. A message-only commit can have empty data arrays.
@@ -80,6 +80,11 @@ Projected watches check the table epoch and schema version again on a second con
 The client keeps a bounded history of layouts. When an older event needs a missing layout, the client checks DESCRIBE for its exact epoch and version. If unavailable, decoding stops with `ChunkProtocolError`. Rebuild from current state before resuming.
 Coordinates can include a third axis when `dims` is 3; entry extensions are ignored after the known prefix.
 Close watches separately from their originating client or pool.
+
+## Transactions over several tables
+
+A transaction that wrote several tables sends one event on the watch of each table. The events carry the same `txn`, the commit ID from [`transactionWithResult`](TRANSACTIONS.md#write-several-tables), and `txnTables` with the `{ table, epoch }` of every changed table. You hold the whole transaction once you have the event of each listed epoch.
+`txn` is null for every other commit. A filtered watch can drop its part. Progress past that revision then shows that nothing more follows.
 
 ## Resume
 
@@ -123,7 +128,7 @@ Use a separate receiver data directory for each primary. Applying a complete sna
 
 `applyCatalog` resolves the saved `{ epoch, revision }`. If it fails, stop forwarding and read `showAppliedCatalog()` before resuming. That position also appears as `showStatus().appliedCatalog`. A position can be null before the first apply or on a read-only or shared server. Catalog records also expose `tableSchema`, `user` or `slot` when the corresponding descriptor is present. Table records can carry the original `blockSchema` and `chunkSchema` history bytes.
 
-`APPLY GROUP $1 [$2 ...]` is reserved for commit group replication. The current server refuses it. To inspect that refusal with REPLICATION, send `client.execute("APPLY GROUP $1", [wire])` on an ordinary connection. Pass contiguous parameter numbers with the corresponding frames and keep the frames below the server's discarded-input limit. [Server APPLY reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/feed/apply.md)
+Use [`applyReplicationGroup`](#apply-replication) for the data of the tables.
 
 ## Watch replication
 
@@ -135,12 +140,22 @@ Pass `dims: 2` or `dims: 3` with either watch method if the login has REPLICATIO
 
 | Event | Data |
 |---|---|
-| `replication` | A commit's position, time, user, schema version and changed chunks. A chunk has a complete form or exact parameter bytes for its rows in schema order. A null form means the chunk became empty. A null block row means deletion. |
+| `replication` | A commit's position, time, user, schema version, changed chunks, `tag` and `txn`. A chunk has a complete form or exact parameter bytes for its rows in schema order. A null form means the chunk became empty. A null block row means deletion. |
 | `schema` | Block and chunk columns with their IDs, current checks and ordered `step` metadata. Step defaults use parameter bytes. |
 | `collect`, `compact` | Collected empty chunks with their original versions and times, or the exclusive tombstone bound. |
 | `progress`, `resync` | A newer position, or a request to rebuild the mirror from a fresh copy. |
 
-For a follower seeded at the appropriate cut and schema, pass the received `wire` of a `replication` or `progress` event to `followerClient.applyReplication(event.wire)`. This sends `APPLY $1` and returns `"applied"` or `"skipped"`. APPLY accepts commit and progress frames. Handle schema changes, collection, compaction and resync according to the server reference.
+### Apply replication
+
+For a follower seeded at the appropriate cut and schema, pass the received `wire` of each event to `followerClient.applyReplication(event.wire)` in stream order. This sends `APPLY $1` and returns `"applied"` or `"skipped"`. It takes `replication` and `progress` events, and also `schema`, `collect` and `compact` events when the follower's server advertises `replication_apply_maintenance`. Stop at a `resync`.
+
+If an event has `txnTables`, the commit changed several tables. Hold that stream until you have the event with the same `txn` from each listed table, then send their frames together:
+
+```js
+await followerClient.applyReplicationGroup([terrainEvent.wire, entitiesEvent.wire]);
+```
+
+All of the followers take the commit or none does. Leave a table out only if it has no follower on that server. `applyReplicationGroup` needs `replication_apply_group`, and `replication_apply_tables` for more than one table. [Server APPLY reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/feed/apply.md)
 
 Use `client.watchReplicationResumable(table, { after: savedPosition })` or the pool method to reconnect as you consume the replication stream. It resumes from the latest delivered position and forwards any server `resync`. It accepts the same reconnect limits as `watchResumable` and discovers the new primary when [several addresses are configured](CONNECTIONS.md#find-a-primary).
 

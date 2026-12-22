@@ -13,7 +13,13 @@ This client uses CQL protocol 3 with chunkdb 2.x; see the server's [compatibilit
 - Document the fixed-width index key limit, the prefix required for text and bytes indexes, when to restart a table-wide lookup, and when to pass `allowScan` for table-wide and rectangular queries. ([chunkdb#147](https://github.com/chunkdb/chunkdb/issues/147), [chunkdb#151](https://github.com/chunkdb/chunkdb/issues/151))
 
 ### Added
-- Discover managed replication groups from seed addresses, inspect membership with `showReplicationGroup()` and select a read preference. Rediscover the leader after a refusal, retry an isolated refused statement once, never repeat a write with an unknown outcome, and keep leases and watches on their original member. ([chunkdb#155](https://github.com/chunkdb/chunkdb/issues/155))
+- Write several tables in one transaction. `transactionWithResult` resolves the commit ID and the revision of each table. Change, chunks and replication events report `txn` and `txnTables`.
+- Give block writes, chunk writes and transactions a request `id`, so that the server applies them once. `idRetries` repeats them after a lost reply or an unknown outcome, and `showCommit` looks a result up.
+- Write areas with `setArea` and `deleteArea`, and replace several chunks with `setChunks`, each in one commit with counts and versions. A refused batch names its chunk in `ChunkVersionMismatchError.chunk`.
+- Apply schema, collection and compaction events with `applyReplication`, and commits over several tables with `applyReplicationGroup`. Replication events carry the write `tag`.
+- Change group voters with `addReplicationMember` and `removeReplicationMember`. `showReplicationGroup()` reports the write mode, durable positions and member progress.
+- Restore one table of a cross-table transaction with `restoreTable(..., { allowSplit: true })`.
+- Discover managed replication groups from seed addresses, inspect membership with `showReplicationGroup()` and select a read preference. Rediscover the leader after a refusal, retry an isolated refused statement once, leave a write with an unknown outcome alone unless it has `idRetries`, and keep leases and watches on their original member. ([chunkdb#155](https://github.com/chunkdb/chunkdb/issues/155))
 - Inspect managed replication with `serverInfo()?.replication?.group` and `showReplicationGroup()`, including the election role, term, leader, learners and log positions when the server reports them. Set slot byte budgets above the safe integer limit with a bigint and read them from `slotMaxBytesExact`.
 - `ChunkReturningDecodeError` preserves the applied flag, version and raw rows when a confirmed write's returned rows cannot be decoded.
 - Add exact point and point-list reads with independent metadata, filtered area and block-range reads, block-box scans and aggregates, and transaction RETURNING and snapshot scans. `scanChunks2D` returns exact bigint coordinates and continuation cursors for two-axis scans. ([chunkdb#151](https://github.com/chunkdb/chunkdb/issues/151))
@@ -53,6 +59,8 @@ This client uses CQL protocol 3 with chunkdb 2.x; see the server's [compatibilit
 - Generic `BACKUP TO` integration coverage checks summaries and copied data over plain TCP and TLS
 
 ### Fixed
+- A committed transaction over several tables or with a request ID no longer rejects with a protocol error.
+- Replication watches no longer reject commits with a write tag or a cross-table transaction.
 - Discard pool connections returned with open transactions, active raw watches or pending calls.
 - Verify projected columns before watch delivery, stop on slot gaps across partitions, bound cached schema history and keep streams readable after an ACK admission refusal. Reject inconsistent catalog markers.
 - Bound typed scan decoding by the whole page and charge scaled reads for their decoded sample counts. Unpaged block ranges reject pagination options before sending. Queued area queries and aggregate decoders retain the inputs from submission. ([chunkdb#151](https://github.com/chunkdb/chunkdb/issues/151))

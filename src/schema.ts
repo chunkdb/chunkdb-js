@@ -62,6 +62,12 @@ export function textOf(reply: ChunkReply, what: string, command: string): string
   throw malformed(`${what} is not a string`, command);
 }
 
+// A byte or time limit can exceed the safe integer range.
+function limitOf(reply: ChunkReply, what: string, command: string): number {
+  return what.startsWith("request_id_") && reply.type === "integer" && reply.value > BigInt(Number.MAX_SAFE_INTEGER)
+    ? Number.MAX_SAFE_INTEGER : integerOf(reply, what, command);
+}
+
 function booleanOf(reply: ChunkReply, what: string, command: string): boolean {
   if (reply.type !== "boolean") {
     throw malformed(`${what} is not a boolean`, command);
@@ -88,7 +94,7 @@ function groupFields(reply: ChunkReply, command: string): Map<string, ChunkReply
   return fields;
 }
 
-const MEMBER_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+export const MEMBER_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const GROUP_ROLES = ["leader", "follower", "candidate", "learner", "removed", "fenced"] as const;
 
 function groupInfo(fields: Map<string, ChunkReply>, command: string): ChunkReplicationGroupInfo {
@@ -120,6 +126,11 @@ function groupInfo(fields: Map<string, ChunkReply>, command: string): ChunkRepli
       throw malformed("invalid election fields", command);
     }
     Object.assign(info, { role, leaderId, leaderEndpoint: text("leader_endpoint") });
+  }
+  if (fields.has("mode")) {
+    const mode = text("mode");
+    if (mode !== "membership" && mode !== "synchronous") throw malformed("invalid replication group mode", command);
+    info.mode = mode;
   }
   if ((!info.writesFenced && (info.role !== "leader" || info.electionsFenced)) || (!info.electionsFenced && info.role === undefined)) {
     throw malformed("invalid replication group fences", command);
@@ -162,6 +173,19 @@ export function parseReplicationGroup(reply: ChunkReply): ChunkReplicationGroup 
     group[indexName] = uint64Of(field(fields, index, command), index, command);
   }
   if (fields.has("applied_index")) group.appliedIndex = uint64Of(field(fields, "applied_index", command), "applied_index", command);
+  for (const [name, key] of [["durable_index", "durableIndex"], ["applied_durable_index", "appliedDurableIndex"]] as const) {
+    if (fields.has(name)) group[key] = uint64Of(field(fields, name, command), name, command);
+  }
+  if (fields.has("progress")) {
+    const list = field(fields, "progress", command);
+    if (list.type !== "array" || list.items.length > 64) throw malformed("invalid progress", command);
+    group.progress = list.items.map((item) => {
+      const member = groupFields(item, command);
+      return { memberId: textOf(field(member, "member_id", command), "member_id", command),
+        matchedIndex: uint64Of(field(member, "matched_index", command), "matched_index", command),
+        needsSnapshot: booleanOf(field(member, "needs_snapshot", command), "needs_snapshot", command) };
+    });
+  }
   return group;
 }
 
@@ -194,7 +218,7 @@ export function parseServerInfo(reply: ChunkReply): ChunkServerInfo {
     ...(entries.has("options") ? { options: Object.fromEntries([...mapOf(field(entries, "options", command), command)].filter(([key]) => ["client_name", "statement_timeout_ms", "default_tag", "block_value_lookup"].includes(key)).map(([key, value]) => [key, optionValue(value, command, key)])) } : {}),
     ...(entries.has("not_applied") ? { notApplied: Object.fromEntries([...mapOf(field(entries, "not_applied", command), command)].map(([key, value]) => [key, { reason: textOf(field(mapOf(value, command), "reason", command), "reason", command) }])) } : {}),
     ...(entries.has("idle_timeout_ms") ? { idleTimeoutMs: integer("idle_timeout_ms") } : {}),
-    ...(entries.has("limits") ? { limits: Object.fromEntries([...mapOf(field(entries, "limits", command), command)].filter(([key]) => ["max_area_chunks", "max_area_response_bytes", "txn_max_written_chunks", "txn_max_read_chunks", "max_watches", "max_returning_rows", "max_expression_nodes", "max_message_bytes"].includes(key)).map(([key, value]) => [key, integerOf(value, key, command)])) } : {}),
+    ...(entries.has("limits") ? { limits: Object.fromEntries([...mapOf(field(entries, "limits", command), command)].filter(([key]) => ["max_area_chunks", "max_area_response_bytes", "txn_max_written_chunks", "txn_max_read_chunks", "max_watches", "max_returning_rows", "max_expression_nodes", "max_message_bytes", "request_id_window_ms", "request_id_max_bytes"].includes(key)).map(([key, value]) => [key, limitOf(value, key, command)])) } : {}),
   };
 }
 

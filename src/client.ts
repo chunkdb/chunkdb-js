@@ -35,13 +35,12 @@ import {
   ChunkMigrationError,
   ChunkPermissionError,
   ChunkProtocolError,
-  ChunkReturningDecodeError,
   ChunkSchemaMismatchError,
   ChunkServerError,
   ChunkTimeoutError,
   ChunkTlsError,
   ChunkVersionMismatchError,
-  type ChunkError,
+  ChunkError,
 } from "./errors.js";
 import { tlsChannelBinding, type ScramChannelBinding } from "./channel-binding.js";
 import { chunkFormLimit, decodeChunkForm, encodeChunkForm } from "./chunk-form.js";
@@ -56,7 +55,8 @@ import { BLOCK_LOOKUP, blockLookupOptions, blockRangeRequest, blockBounds, block
 import { ChunkExpr, encodeArgs, whereClause } from "./conditions.js";
 import { countParameters, encodeStatement, isWatchPushKind, MAX_WATCH_MESSAGE_BYTES, ReplyReader, type ChunkParameter, type ChunkReply, type ErrorReply, type PushReply, type ReplyLimits } from "./protocol.js";
 import { filterClause, ChunkWatch, kWatchAck, kWatchArea, kWatchPause, kWatchSibling, kWatchStream } from "./watch.js";
-import { replicationFrame } from "./replication.js";
+import { frameHead, replicationFrame } from "./replication.js";
+import { idRetriesOf, isUnknownOutcome, refusesNewId, repeatable, repeatPause, requestIdBytes, requestIdWindowMs } from "./request-id.js";
 import { ChunkResumableWatch } from "./resumable-watch.js";
 import { ChunkRowMapper, kRowLayout, type ChunkRowDescription } from "./row-mapper.js";
 import { parseSlots, slotEpoch, slotName, slotOwner, slotPartitionCount } from "./slots.js";
@@ -92,7 +92,8 @@ import {
   type ScramFinal,
   type ScramLogin,
 } from "./scram.js";
-import { int64Of, integerOf, isInt64, mapOf, parseDescribe, parsePosition, parseReplicationGroup, parseServerInfo, parseStatus, uint64Of, textOf, type TableLayout } from "./schema.js";
+import { MEMBER_ID, int64Of, integerOf, isInt64, mapOf, parseDescribe, parsePosition, parseReplicationGroup, parseServerInfo, parseStatus, uint64Of, textOf, type TableLayout } from "./schema.js";
+import { commitResult, commitVersion, parseAreaWrite, parseCommit, parseCommitRecord, parseWriteResult } from "./write-replies.js";
 import { DEFAULT_PORT, formatChunkUri, parseChunkUri, resolveAddresses, tableFromUriPath, type Endpoint } from "./uri.js";
 import type {
   ChunkAggregateFunction,
@@ -124,6 +125,13 @@ import type {
   ChunkAxis,
   ChunkArea3D,
   ChunkArea2D,
+  ChunkAreaWriteOptions,
+  ChunkAreaWriteResult,
+  ChunkAreaWriteSelector,
+  ChunkCommitRecord,
+  ChunkCommitResult,
+  ChunkReplacement,
+  ChunkReplaceOptions,
   ChunkAreaPageOptions,
   ChunkAreaPageOptions3D,
   ChunkAreaPage,
@@ -269,6 +277,8 @@ interface TransactionAttempt {
   // CONFLICT or a lost connection ended the transaction: every later
   // statement of the attempt fails with it without being sent.
   failure: Error | null;
+  // How far the attempt got, to tell the error of COMMIT from the callback's.
+  stage: "begin" | "callback" | "commit";
 }
 
 interface OperationWaiter {
@@ -483,6 +493,13 @@ function expectOk(reply: ChunkReply, command: string, value = "OK"): void {
   }
 }
 
+function applyResult(reply: ChunkReply, command: string): "applied" | "skipped" {
+  if (reply.type !== "simple" || (reply.value !== "applied" && reply.value !== "skipped")) {
+    throw new ChunkProtocolError(`malformed ${command} reply: expected applied or skipped`, { phase: "protocol", command });
+  }
+  return reply.value;
+}
+
 function versionOf(reply: ChunkReply, command: string): bigint {
   return uint64Of(reply, "chunk version", command);
 }
@@ -614,7 +631,35 @@ function conflictPause(conflicts: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// RETURNING of a block or area write, and the columns it names.
+function returningClause(returning: NonNullable<ChunkReturningOptions["returning"]>, isDelete: boolean, command: string): { suffix: string; names?: string[] } {
+  if (isDelete && returning.old !== true) throw requestError(`${command} returns the old block; set returning.old`, command);
+  const names = returning.columns === undefined || returning.columns.length === 0 ? undefined : returning.columns.map((name) => checkName(name, "a column name"));
+  const direction = returning.old === true ? "OLD " : names?.[0] === "old" || names?.[0] === "new" ? "NEW " : "";
+  return { suffix: ` RETURNING ${direction}${names === undefined ? "*" : names.join(", ")}`, names };
+}
+
+// SET assignments: expressions as text, other values as parameters.
+function assignmentList(layout: TableLayout, values: Readonly<Record<string, ChunkValue | ChunkExpr>>, parameters: ChunkParameter[]): string {
+  const names = Object.keys(values), indexes = columnIndexes(layout, names);
+  return names.map((name, i) => {
+    const value = values[name];
+    if (value instanceof ChunkExpr) return `${name} = ${value.text}`;
+    parameters.push(encodeParameter(layout.schema.columns[indexes[i]], value));
+    return `${name} = $${parameters.length}`;
+  }).join(", ");
+}
+
+// The server keeps the revision of a commit for its ID, not this reply.
+function noRequestId(options: ChunkWriteOptions, command: string): void {
+  if (options.id !== undefined || options.idRetries !== undefined) throw requestError(`${command} takes no id; run it in transaction(fn, { id })`, command);
+  if (options.publish !== undefined) throw requestError(`${command} takes no publish`, command);
+}
+
 function noIfVersion(options: ChunkWriteOptions | undefined, command: string): void {
+  if (options?.id !== undefined || options?.idRetries !== undefined) {
+    throw requestError("id is not taken inside a transaction: pass it to transaction()", command);
+  }
   if (options?.ifVersion !== undefined || options?.ifVersionParameter !== undefined) {
     throw requestError("ifVersion is not taken inside a transaction: COMMIT checks every chunk the transaction read or wrote", command);
   }
@@ -739,6 +784,11 @@ function areaClause3D(area: ChunkArea3D): string {
 
 function columnsClause(names: readonly string[]): string {
   return names.length === 0 ? "" : ` COLUMNS ${names.join(", ")}`;
+}
+
+// The server applies the table's own byte limit to the chunk a write leaves.
+function fullForms(layout: TableLayout): TableLayout {
+  return { ...layout, schema: { ...layout.schema, options: { ...layout.schema.options, varMaxChunkBytes: 64 * 1024 * 1024 } } };
 }
 
 // Schema indexes of `names`, or of every column. A name the cached schema
@@ -1183,6 +1233,25 @@ export class ChunkClient {
     });
   }
 
+  /** Makes a caught-up learner a voter of the replication group; requires ADMIN on `*`. */
+  addReplicationMember(memberId: string): Promise<void> {
+    return this.alterReplicationGroup("ADD", memberId);
+  }
+
+  /** Removes a voter from the replication group for good; requires ADMIN on `*`. */
+  removeReplicationMember(memberId: string): Promise<void> {
+    return this.alterReplicationGroup("REMOVE", memberId);
+  }
+
+  private alterReplicationGroup(change: "ADD" | "REMOVE", memberId: string): Promise<void> {
+    const command = "ALTER REPLICATION GROUP";
+    return this.enqueue(async () => {
+      if (typeof memberId !== "string" || !MEMBER_ID.test(memberId)) throw requestError("a member ID takes 1 through 64 lowercase letters, digits, _ or -", command);
+      await this.requireFeature("quorum_failover", command);
+      expectOk(await this.run(`${command} ${change} MEMBER '${memberId}'`, [], command), command);
+    });
+  }
+
   /** Creates a durable slot; requires ADMIN on the table. */
   createSlot(table: string, name: string, options: ChunkSlotOptions = {}): Promise<void> {
     return this.enqueue(async () => {
@@ -1545,6 +1614,25 @@ export class ChunkClient {
     return this.enqueue(async () => versionOf(await this.setChunkBlocksOp(chunk, edits, options), "SET CHUNK"));
   }
 
+  /**
+   * `SET AREA` or `SET BLOCKS`: updates every selected block in one commit.
+   * Resolves the counts, the version of each changed chunk and, with
+   * `returning`, the changed blocks.
+   */
+  setArea(selector: ChunkAreaWriteSelector, values: Readonly<Record<string, ChunkValue | ChunkExpr>>, options: ChunkAreaWriteOptions = {}): Promise<ChunkAreaWriteResult> {
+    return this.enqueue(() => this.areaWriteOp(selector, values, options));
+  }
+
+  /** `DELETE AREA` or `DELETE BLOCKS`: deletes the selected present blocks in one commit. */
+  deleteArea(selector: ChunkAreaWriteSelector, options: ChunkAreaWriteOptions = {}): Promise<ChunkAreaWriteResult> {
+    return this.enqueue(() => this.areaWriteOp(selector, null, options));
+  }
+
+  /** `SET CHUNKS`: replaces whole chunks in one commit. A failed `ifVersion` or `ifAbsent` refuses the whole batch. */
+  setChunks(chunks: readonly ChunkReplacement[], options: ChunkReplaceOptions = {}): Promise<ChunkAreaWriteResult> {
+    return this.enqueue(() => this.setChunksOp(chunks, options));
+  }
+
   /** Update named chunk columns without changing block values. */
   setChunkMetadata(cx: number, cy: number, values: Readonly<ChunkRow>, options: ChunkWriteOptions = {}): Promise<bigint> {
     return this.enqueue(async () => versionOf(await this.setChunkMetadataOp([cx, cy], values, options), "SET CHUNK"));
@@ -1663,6 +1751,9 @@ export class ChunkClient {
    * rejects without running again. `fn` may run more than once, so it
    * should not have other effects until the returned promise resolves.
    *
+   * `fn` may write several tables. The promise then resolves the highest of
+   * their revisions; `transactionWithResult` resolves the revision of each.
+   *
    * The transaction holds this client's connection: it starts once the
    * calls in flight have ended, and calls made meanwhile wait until it ends.
    * Inside `fn` use `tx`; calls on this client from inside it are refused.
@@ -1671,6 +1762,17 @@ export class ChunkClient {
     fn: (tx: ChunkTransaction) => unknown,
     options: ChunkTransactionOptions = {},
   ): Promise<bigint | null> {
+    return commitVersion(await this.transactionWithResult(fn, options));
+  }
+
+  /**
+   * `transaction()` with the whole reply of COMMIT: the commit ID and the
+   * revision of each written table, or null when nothing was written.
+   */
+  async transactionWithResult(
+    fn: (tx: ChunkTransaction) => unknown,
+    options: ChunkTransactionOptions = {},
+  ): Promise<ChunkCommitResult | null> {
     const retries = options.retries ?? DEFAULT_TRANSACTION_RETRIES;
     if (!Number.isSafeInteger(retries) || retries < 0) {
       throw new TypeError("retries must be a non-negative integer");
@@ -1685,8 +1787,39 @@ export class ChunkClient {
       beginParameters.push(Buffer.from(checkWriteTag(options.tag, "BEGIN")));
       begin += " TAG $1";
     }
+    const idRetries = this.checkIdRetries(options, "BEGIN");
+    const id = options.id === undefined ? undefined : requestIdBytes(options.id, "BEGIN");
+    if (id !== undefined) {
+      if (options.readOnly === true) throw requestError("BEGIN READ ONLY does not accept ID", "BEGIN");
+      beginParameters.push(id);
+      begin += ` ID $${beginParameters.length}`;
+    }
     let conflicts = 0;
+    let repeats = 0;
+    // An earlier COMMIT may have applied. Its reads are out of date, so its
+    // statements are not sent again: look the ID up, and run `fn` afresh
+    // when the server knows no commit.
+    let uncertain: ChunkError | undefined;
+    let last: unknown;
+    let deadline: number | undefined;
     while (true) {
+      if (uncertain !== undefined) {
+        const pause = repeatPause(repeats, last);
+        if (repeats >= idRetries || performance.now() + pause >= deadline!) throw uncertain;
+        repeats += 1;
+        await timers.setTimeout(pause);
+        try {
+          const found = await this.showCommit(id!);
+          if (found !== null) return commitResult(found);
+        } catch (error) {
+          last = error;
+          if (repeatable(error) && !this.disposed) continue;
+          throw uncertain;
+        }
+        // Past the window, no result does not mean no commit.
+        if (performance.now() >= deadline!) throw uncertain;
+        uncertain = undefined;
+      }
       const tx: TransactionAttempt = {
         owner: this,
         open: true,
@@ -1694,6 +1827,7 @@ export class ChunkClient {
         began: false,
         chain: Promise.resolve(),
         failure: null,
+        stage: "begin",
       };
       await this.hold(tx);
       let error: unknown;
@@ -1701,6 +1835,10 @@ export class ChunkClient {
         if (this.rawTransaction !== null) throw requestError("finish the raw transaction before starting another", "BEGIN");
         const group = this.options.managedGroup;
         if (group) await this.selectGroup(begin === "BEGIN READ ONLY" && !this.groupLease ? group.readPreference : "leader");
+        if (id !== undefined) {
+          await this.requireFeature("request_ids", "BEGIN");
+          deadline ??= performance.now() + requestIdWindowMs(this.info);
+        }
         return await this.runAttempt(tx, fn, begin, beginParameters);
       } catch (caught) {
         error = caught;
@@ -1713,8 +1851,27 @@ export class ChunkClient {
         await conflictPause(conflicts);
         continue;
       }
+      if (id !== undefined && error instanceof ChunkError && tx.stage !== "callback") {
+        // id_reused after a repeat: the earlier COMMIT arrived after all.
+        const late = repeats > 0 && error instanceof ChunkServerError && error.reason === "id_reused";
+        if (tx.stage === "commit" && isUnknownOutcome(error) || late || repeats > 0 && repeatable(error)) {
+          uncertain = late ? outcomeUnknown(error, "COMMIT") : error;
+          last = error;
+          continue;
+        }
+      }
       throw error;
     }
+  }
+
+  /** `SHOW COMMIT`: the commit of a write or transaction with this `id`, or null when the server knows none. */
+  showCommit(id: string | Uint8Array): Promise<ChunkCommitRecord | null> {
+    const command = "SHOW COMMIT";
+    return this.enqueue(async () => {
+      const frame = requestIdBytes(id, command);
+      await this.requireFeature("request_ids", command);
+      return parseCommitRecord(await this.run("SHOW COMMIT $1", [frame], command));
+    });
   }
 
   /** One page of the chunks that have a present block (`SCAN CHUNKS`). */
@@ -1834,15 +1991,29 @@ export class ChunkClient {
     });
   }
 
-  /** Applies a replication commit or progress frame to the follower named by its epoch. */
+  /** Applies a commit, schema, collect, compact or progress frame to the follower named by its epoch. */
   applyReplication(wire: Uint8Array): Promise<"applied" | "skipped"> {
     return this.enqueue(async () => {
       const command = "APPLY";
-      const reply = await this.run("APPLY $1", [replicationFrame(wire, command)], command);
-      if (reply.type !== "simple" || (reply.value !== "applied" && reply.value !== "skipped")) {
-        throw new ChunkProtocolError("malformed APPLY reply: expected applied or skipped", { phase: "protocol", command });
-      }
-      return reply.value;
+      const frame = replicationFrame(wire, command);
+      if (["schema", "collect", "compact"].includes(frameHead(frame).kind ?? "")) await this.requireFeature("replication_apply_maintenance", command);
+      return applyResult(await this.run("APPLY $1", [frame], command), command);
+    });
+  }
+
+  /**
+   * `APPLY GROUP`: applies the `replication` frames of one source commit
+   * together. For a transaction over several tables, pass the frame of every
+   * table in `txnTables` that has a follower here.
+   */
+  applyReplicationGroup(wires: readonly Uint8Array[]): Promise<"applied" | "skipped"> {
+    const command = "APPLY GROUP";
+    return this.enqueue(async () => {
+      if (wires.length === 0) throw requestError("APPLY GROUP needs at least one replication frame", command);
+      const frames = wires.map((wire) => replicationFrame(wire, command));
+      await this.requireFeature("replication_apply_group", command);
+      if (new Set(frames.map((frame) => frameHead(frame).epoch)).size > 1) await this.requireFeature("replication_apply_tables", command);
+      return applyResult(await this.run(`${command} ${frames.map((_, i) => `$${i + 1}`).join(" ")}`, frames, command), command);
     });
   }
 
@@ -1868,12 +2039,12 @@ export class ChunkClient {
     });
   }
 
-  /** `RESTORE TABLE`: restores `table` from a backup as a new table, named `options.as` or `table`. */
-  restoreTable(table: string, backup: string, options: { as?: string } = {}): Promise<ChunkRestoreResult> {
+  /** `RESTORE TABLE`: restores `table` from a backup as a new table, named `options.as` or `table`. `allowSplit` restores it without the other tables of its transactions. */
+  restoreTable(table: string, backup: string, options: { as?: string; allowSplit?: boolean } = {}): Promise<ChunkRestoreResult> {
     return this.enqueueSchema("RESTORE TABLE", async () => {
       const command = "RESTORE TABLE";
       const as = options.as === undefined ? "" : ` AS ${checkName(options.as, "a table name")}`;
-      const statement = `${command} ${checkName(table, "a table name")} FROM ${backupPath(backup, command)}${as}`;
+      const statement = `${command} ${checkName(table, "a table name")} FROM ${backupPath(backup, command)}${as}${options.allowSplit === true ? " ALLOW SPLIT" : ""}`;
       try {
         return parseRestore(await this.run(statement, [], command));
       } finally {
@@ -2206,19 +2377,12 @@ export class ChunkClient {
       throw requestError("setBlock needs at least one column", "SET BLOCK");
     }
     return await this.withLayout(table, async (layout) => {
-      const indexes = columnIndexes(layout, names);
       const parameters = encodeArgs(layout, options.args, "SET BLOCK");
-      const assignments = names.map((name, i) => {
-        const value = values[name];
-        if (value instanceof ChunkExpr) return `${name} = ${value.text}`;
-        parameters.push(encodeParameter(layout.schema.columns[indexes[i]], value));
-        return `${name} = $${parameters.length}`;
-      }).join(", ");
+      const assignments = assignmentList(layout, values, parameters);
       const guard = bindVersion(condition, options, parameters);
       if (returning) returning.layout = layout;
       const suffix = returning?.suffix ?? "";
-      const statement = statementWithWriteOptions(`SET BLOCK ${at} IN ${table} ${assignments}${guard}${suffix}`, options, parameters, "SET BLOCK");
-      return await this.run(statement, parameters, "SET BLOCK");
+      return await this.runWrite(`SET BLOCK ${at} IN ${table} ${assignments}${guard}${suffix}`, options, parameters, "SET BLOCK");
     });
   }
 
@@ -2226,21 +2390,112 @@ export class ChunkClient {
   // the table's columns.
   private async returningOp(point: GridPoint, values: Readonly<Record<string, ChunkValue | ChunkExpr>> | null, options: ChunkReturningOptions): Promise<ChunkWriteResult> {
     const command = values === null ? "DELETE BLOCK" : "SET BLOCK";
-    const returning = options.returning ?? {};
-    if (values === null && returning.old !== true) throw requestError("DELETE BLOCK returns the old block; set returning.old", command);
-    const names = returning.columns === undefined || returning.columns.length === 0 ? undefined : returning.columns.map((name) => checkName(name, "a column name"));
-    const direction = returning.old === true ? "OLD " : names?.[0] === "old" || names?.[0] === "new" ? "NEW " : "";
-    const suffix = ` RETURNING ${direction}${names === undefined ? "*" : names.join(", ")}`;
+    const { suffix, names } = returningClause(options.returning ?? {}, values === null, command);
     const request: ReturningRequest = { suffix };
     const reply = values === null ? await this.deleteBlockOp(point, options, request) : await this.setBlockOp(point, values, options, request);
-    // Decode outside the schema retry loop. A later DESCRIBE cannot identify
-    // the layout that produced these rows, and the write must never be replayed.
-    const layout = request.layout!;
+    return this.decodeWrite(request.layout!, (layout) => parseWriteResult(layout, names, reply, command));
+  }
+
+  // Decode outside the schema retry loop. A later DESCRIBE cannot identify
+  // the layout that produced these rows, and the write must never be replayed.
+  private decodeWrite<T>(layout: TableLayout, decode: (layout: TableLayout) => T): T {
     try {
-      return parseWriteResult(layout, names, reply, command);
+      return decode(layout);
     } catch (error) {
       if (this.schemas.get(layout.schema.table) === layout) this.forget(layout.schema.table);
       throw error;
+    }
+  }
+
+  private async requireFeature(feature: string, command: string): Promise<void> {
+    await this.ensureConnected(command);
+    if (!this.info?.features?.includes(feature)) throw requestError(`the server does not support ${feature}`, command);
+  }
+
+  // SET or DELETE over an area or a block box; `values` is null for DELETE.
+  private async areaWriteOp(selector: ChunkAreaWriteSelector, values: Readonly<Record<string, ChunkValue | ChunkExpr>> | null,
+    options: ChunkAreaWriteOptions): Promise<ChunkAreaWriteResult> {
+    const command = `${values === null ? "DELETE" : "SET"} ${"blocks" in selector ? "BLOCKS" : "AREA"}`;
+    noRequestId(options, command);
+    if ("chunk" in selector) throw requestError(`${command} selects an area or blocks`, command);
+    const table = this.tableOf(options), where = options.where, at = aggregateSelector(selector, command);
+    if (values !== null && Object.keys(values).length === 0) throw requestError(`${command} needs at least one column`, command);
+    if (options.args !== undefined && where?.args !== undefined) throw requestError("args and where.args exclude each other", command);
+    const filter = whereClause(where, command);
+    const returning = options.returning === undefined ? undefined : returningClause(options.returning, values === null, command);
+    const { reply, layout } = await this.withLayout(table, async (layout) => {
+      await this.requireFeature("area_writes", command);
+      const parameters = encodeArgs(layout, options.args ?? where?.args, command);
+      const target = values === null ? `DELETE ${at} FROM ${table}` : `SET ${at} IN ${table} ${assignmentList(layout, values, parameters)}`;
+      const statement = statementWithWriteOptions(`${target}${filter}${returning?.suffix ?? ""}`, { tag: options.tag }, parameters, command);
+      return { reply: await this.run(statement, parameters, command), layout };
+    });
+    return this.decodeWrite(layout, () => parseAreaWrite(layout, returning, reply, command));
+  }
+
+  private async setChunksOp(chunks: readonly ChunkReplacement[], options: ChunkReplaceOptions): Promise<ChunkAreaWriteResult> {
+    const command = "SET CHUNKS";
+    noRequestId(options, command);
+    if (chunks.length === 0) throw requestError("SET CHUNKS needs at least one chunk", command);
+    const table = this.tableOf(options);
+    if (this.singleTable !== undefined && chunks.some(({ ifVersion }) => ifVersion !== undefined)) {
+      throw requestError("IF VERSION requires a direct, single-address connection", command);
+    }
+    const { reply, layout } = await this.withLayout(table, async (layout) => {
+      await this.requireFeature("area_writes", command);
+      const dims = layout.schema.dims ?? 2, limit = chunkFormLimit(layout);
+      const parameters: ChunkParameter[] = [];
+      const list = chunks.map((entry) => {
+        if (entry.chunk.length !== dims) throw requestError("SET CHUNKS coordinates have the wrong table dimensionality", command);
+        if ((entry.state === undefined) === (entry.form === undefined)) throw requestError("SET CHUNKS takes either state or form for each chunk", command);
+        if (entry.form === undefined) {
+          parameters.push(encodeChunkForm(fullForms(layout), entry.state));
+        } else {
+          if (!(entry.form instanceof Uint8Array)) throw requestError("SET CHUNKS takes a chunk form as a Uint8Array", command);
+          if (entry.form.length > limit) {
+            throw new StaleSchemaError(`a chunk form of ${table} takes at most ${limit} bytes, got ${entry.form.length}`, { phase: "request", command });
+          }
+          parseSectionedForm(entry.form, limit, true);
+          parameters.push(entry.form);
+        }
+        const guard = writeClause({ ifVersion: entry.ifVersion, ifAbsent: entry.ifAbsent }, command, true);
+        return `(${entry.chunk.map((axis) => axis3D(axis, "chunk coordinate")).join(" ")} $${parameters.length}${guard})`;
+      }).join(", ");
+      const statement = statementWithWriteOptions(`SET CHUNKS IN ${table} ${list}`, { tag: options.tag }, parameters, command);
+      return { reply: await this.run(statement, parameters, command), layout };
+    });
+    return this.decodeWrite(layout, () => parseAreaWrite(layout, undefined, reply, command));
+  }
+
+  // One typed write. With an ID, its exact statement and frames can be sent
+  // again after an unknown outcome: the server applies them once.
+  private async runWrite(statement: string, options: ChunkWriteOptions, parameters: ChunkParameter[], command: string): Promise<ChunkReply> {
+    statement = statementWithWriteOptions(statement, options, parameters, command);
+    if (options.id === undefined) return this.run(statement, parameters, command);
+    const retries = idRetriesOf(options, command);
+    parameters.push(requestIdBytes(options.id, command));
+    statement += ` ID $${parameters.length}`;
+    await this.requireFeature("request_ids", command);
+    const frames = retries === 0 ? parameters : parameters.map((frame) => frame === null ? null : Buffer.from(frame));
+    const deadline = performance.now() + requestIdWindowMs(this.info);
+    let uncertain = false;
+    for (let repeats = 0; ; repeats++) {
+      let error: unknown;
+      try {
+        return await this.run(statement, frames, command);
+      } catch (caught) {
+        error = caught;
+      }
+      uncertain ||= isUnknownOutcome(error);
+      if (!uncertain || !(error instanceof ChunkError) || refusesNewId(error)) throw error;
+      const pause = repeatPause(repeats, error);
+      // The first attempt may have applied, whatever refused the last one.
+      if (repeats >= retries || !repeatable(error) || performance.now() + pause >= deadline) throw outcomeUnknown(error, command);
+      await timers.setTimeout(pause);
+      if (this.disposed) throw outcomeUnknown(error, command);
+      // Leave the failed connection: the repeat opens the next one.
+      const turn = this.sendTurns.getStore();
+      if (turn !== undefined) turn.connection = this.connection;
     }
   }
 
@@ -2252,13 +2507,13 @@ export class ChunkClient {
     if (options.args === undefined && returning === undefined) {
       const parameters: ChunkParameter[] = [];
       const guard = bindVersion(condition, options, parameters);
-      return await this.run(statementWithWriteOptions(statement + guard, options, parameters, command), parameters, command);
+      return await this.runWrite(statement + guard, options, parameters, command);
     }
     return await this.withLayout(table, async (layout) => {
       const parameters = encodeArgs(layout, options.args, command);
       const guard = bindVersion(condition, options, parameters);
       if (returning) returning.layout = layout;
-      return await this.run(statementWithWriteOptions(statement + guard + (returning?.suffix ?? ""), options, parameters, command), parameters, command);
+      return await this.runWrite(statement + guard + (returning?.suffix ?? ""), options, parameters, command);
     });
   }
 
@@ -2286,10 +2541,10 @@ export class ChunkClient {
     const statement =
       `SET CHUNK ${pointClause(point)} IN ${table} $1` + writeClause(options, "SET CHUNK", true);
     return await this.withLayout(table, async (layout) => {
-      const writeLayout = { ...layout, schema: { ...layout.schema, options: { ...layout.schema.options, varMaxChunkBytes: 64 * 1024 * 1024 } } };
+      const writeLayout = fullForms(layout);
       const form = encodeChunkForm(writeLayout, state);
       const parameters: ChunkParameter[] = [form];
-      return await this.run(statementWithWriteOptions(statement, options, parameters, "SET CHUNK"), parameters, "SET CHUNK");
+      return await this.runWrite(statement, options, parameters, "SET CHUNK");
     });
   }
 
@@ -2311,7 +2566,7 @@ export class ChunkClient {
       }
       parseSectionedForm(form, limit, true);
       const parameters: ChunkParameter[] = [form];
-      return await this.run(statementWithWriteOptions(statement, options, parameters, "SET CHUNK"), parameters, "SET CHUNK");
+      return await this.runWrite(statement, options, parameters, "SET CHUNK");
     });
   }
 
@@ -2321,11 +2576,10 @@ export class ChunkClient {
     return this.withLayout(table, async (layout) => {
       const indexes = columnIndexes(layout, columns);
       const names = indexes.map((index) => layout.schema.columns[index].name);
-      const writeLayout = { ...layout, schema: { ...layout.schema, options: { ...layout.schema.options, varMaxChunkBytes: 64 * 1024 * 1024 } } };
+      const writeLayout = fullForms(layout);
       const form = encodeSectionedChunk(writeLayout, state, indexes, {}, "preserve");
       const parameters: ChunkParameter[] = [form];
-      const statement = statementWithWriteOptions(`SET CHUNK ${at} IN ${table}${columnsClause(names)} $1${condition}`, options, parameters, "SET CHUNK");
-      return this.run(statement, parameters, "SET CHUNK");
+      return this.runWrite(`SET CHUNK ${at} IN ${table}${columnsClause(names)} $1${condition}`, options, parameters, "SET CHUNK");
     });
   }
 
@@ -2353,8 +2607,7 @@ export class ChunkClient {
         }).join(", ");
         return `(SET ${block} ${assignments})`;
       }).join(", ");
-      const statement = statementWithWriteOptions(`SET CHUNK ${at} IN ${table} BLOCKS ${list}${condition}`, options, parameters, command);
-      return this.run(statement, parameters, command);
+      return this.runWrite(`SET CHUNK ${at} IN ${table} BLOCKS ${list}${condition}`, options, parameters, command);
     });
   }
 
@@ -2370,8 +2623,7 @@ export class ChunkClient {
         return encodeParameter(column, values[name]);
       });
       const assignments = names.map((name, i) => `${name} = $${i + 1}`).join(", ");
-      const statement = statementWithWriteOptions(`SET CHUNK ${at} IN ${table} META ${assignments}${condition}`, options, parameters, "SET CHUNK");
-      return this.run(statement, parameters, "SET CHUNK");
+      return this.runWrite(`SET CHUNK ${at} IN ${table} META ${assignments}${condition}`, options, parameters, "SET CHUNK");
     });
   }
 
@@ -2556,12 +2808,13 @@ export class ChunkClient {
 
   // BEGIN, the callback of one attempt, then COMMIT; ROLLBACK when it
   // throws or a statement met CONFLICT.
-  private async runAttempt(tx: TransactionAttempt, fn: (tx: ChunkTransaction) => unknown, statement: string, parameters: readonly ChunkParameter[]): Promise<bigint | null> {
+  private async runAttempt(tx: TransactionAttempt, fn: (tx: ChunkTransaction) => unknown, statement: string, parameters: readonly ChunkParameter[]): Promise<ChunkCommitResult | null> {
     const begin = await this.transactionStatement(tx, statement, "BEGIN", parameters);
     tx.began = true;
     const handle = this.transactionHandle(tx);
     try {
       expectOk(begin, "BEGIN");
+      tx.stage = "callback";
       await this.callbackScope.run(tx, () => fn(handle));
     } catch (error) {
       await this.closeAttempt(tx);
@@ -2575,11 +2828,12 @@ export class ChunkClient {
       await this.rollback(tx);
       throw tx.failure;
     }
+    tx.stage = "commit";
     try {
       const reply = await this.transactionStatement(tx, "COMMIT");
-      const version = reply.type === "null" ? null : versionOf(reply, "COMMIT");
+      // Any reply but an error ended the transaction, whether it can be read or not.
       tx.began = false;
-      return version;
+      return parseCommit(reply);
     } catch (error) {
       // COMMIT may be refused before execution, leaving the transaction open.
       // Do not release the connection to the pipeline until it is out of that state.
@@ -2641,6 +2895,12 @@ export class ChunkClient {
       return call(() => this.returningOp(point, values, options));
     };
     return {
+      setArea: (selector, values, options = {}) => call(() => this.areaWriteOp(selector, values, options)),
+      deleteArea: (selector, options = {}) => call(() => this.areaWriteOp(selector, null, options)),
+      setChunks: async (chunks, options = {}) => {
+        for (const { ifVersion, ifAbsent } of chunks) noIfVersion({ ifVersion, ifAbsent }, "SET CHUNKS");
+        return call(() => this.setChunksOp(chunks, options));
+      },
       setChunkBlocks: (chunk, edits, options = {}) => write(options, "SET CHUNK", () => this.setChunkBlocksOp(chunk, edits, options)),
       getBlocksByValue: (where, options = {}) => call(() => this.blockLookupOp(where, options)),
       getBlockAt: (point, options = {}) => call(() => this.blockAtOp(point, options)),
@@ -2758,7 +3018,17 @@ export class ChunkClient {
     return this.options.addresses !== undefined && !this.options.managedGroup ? this.options.table : undefined;
   }
 
+  private checkIdRetries(options: { id?: string | Uint8Array; idRetries?: number }, command: string): number {
+    const retries = idRetriesOf(options, command);
+    // A promoted follower does not know the IDs of the former primary.
+    if (retries > 0 && this.options.addresses !== undefined && !this.options.managedGroup) {
+      throw requestError("idRetries requires a single address or a managed group", command);
+    }
+    return retries;
+  }
+
   private writeTableOf(options: ChunkWriteOptions): string {
+    this.checkIdRetries(options, "ID");
     if (this.singleTable !== undefined && (options.ifVersion !== undefined || options.ifVersionParameter !== undefined)) {
       throw requestError("IF VERSION requires a direct, single-address connection");
     }
@@ -3830,31 +4100,4 @@ export async function connectUri(uri: string, overrides: Partial<ChunkClientOpti
     );
   }
   return await connect({ ...overrides, uri });
-}
-
-function parseWriteResult(layout: TableLayout, names: readonly string[] | undefined, reply: ChunkReply, command: string): ChunkWriteResult {
-  const bad = (why: string): never => { throw new ChunkProtocolError(`malformed ${command} RETURNING reply: ${why}`, { phase: "protocol", command }); };
-  const entries = mapOf(reply, command);
-  const applied = entries.get("applied"), version = entries.get("version"), rows = entries.get("rows");
-  if (applied?.type !== "boolean" || version === undefined || rows?.type !== "array") return bad("expected applied, version and rows");
-  const confirmedVersion = version.type === "null" ? null : uint64Of(version, "version", command);
-  try {
-    if (!applied.value && rows.items.length !== 0) return bad("a refused write returned rows");
-    const columns = names === undefined ? layout.schema.columns : names.map((name) => layout.schema.columns.find((column) => column.name === name) ?? bad(`unknown column ${name}`));
-    const dims = layout.schema.dims ?? 2;
-    const decoded = rows.items.map((row) => {
-      const items = itemsOf(row, command);
-      if (items.length < dims + columns.length || (names === undefined && items.length !== dims + columns.length)) {
-        return bad("a row does not match the columns");
-      }
-      const axis = (i: number) => int64Of(items[i], ["x", "y", "z"][i], command);
-      return {
-        x: axis(0), y: axis(1), ...(dims === 3 ? { z: axis(2) } : {}),
-        values: Object.fromEntries(columns.map((column, i) => [column.name, valueFromReply(column, items[dims + i])])),
-      };
-    });
-    return { applied: applied.value, version: confirmedVersion, rows: decoded };
-  } catch (cause) {
-    throw new ChunkReturningDecodeError(command, applied.value, confirmedVersion, rows.items, cause);
-  }
 }

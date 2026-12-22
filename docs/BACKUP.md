@@ -74,7 +74,8 @@ The server controls the seal interval with `--archive-interval-ms` and pruning w
 
 ## Restore
 
-`restoreTable(table, backup, { as? })` creates a new table from a completed copy and returns its `table`, `epoch`, `parentEpoch`, `forkRevision`, `files` and `bytes`.
+`restoreTable(table, backup, { as?, allowSplit? })` creates a new table from a completed copy and returns its `table`, `epoch`, `parentEpoch`, `forkRevision`, `files` and `bytes`.
+A table that holds only its part of a [transaction over several tables](TRANSACTIONS.md#write-several-tables) is refused with `reason` `split_transactions`. Pass `allowSplit: true` to restore it anyway. The result then lists the transaction IDs as `splitTransactions`.
 It never replaces a table; use `swapTables` to put the restored table under the live name.
 It needs `MANAGES USERS`, ADMIN on `*`, or `BACKUP` and ADMIN on the new name.
 

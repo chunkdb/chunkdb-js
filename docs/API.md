@@ -24,6 +24,8 @@ A chunk version identifies committed state and orders writes within the same tab
 | `setChunkColumns(cx, cy, columns, state, writeOptions?)` | replace selected block columns, preserve metadata |
 | `setChunkBlocks(chunk, edits, batchWriteOptions?)` | [Apply several block edits in one chunk](VALUES.md#edit-several-blocks-in-one-chunk) |
 | `setChunkMetadata(cx, cy, values, writeOptions?)` | update named chunk metadata |
+| `setArea(selector, values, areaWriteOptions?)`, `deleteArea(selector, areaWriteOptions?)` | [Write an area in one commit](VALUES.md#write-an-area). Resolves `ChunkAreaWriteResult`: `{ chunks, blocks, versions, rows? }` |
+| `setChunks(chunks, { table?, tag? }?)` | [Replace whole chunks in one commit](VALUES.md#write-an-area), each with an optional `ifVersion` or `ifAbsent` |
 | `getChunkRaw(cx, cy, readOptions?)` | `Buffer` or `null` |
 | `setChunkRaw(cx, cy, form, writeOptions?)` | written chunk version |
 | `getArea(area, readOptions?)` | `ChunkAreaEntry[]` |
@@ -53,13 +55,16 @@ A chunk version identifies committed state and orders writes within the same tab
 | `dropUser(name, { ifExists? }?)`, `grant(rightOrRights, table, user)`, `revoke(rightOrRights, table, user)` | manage users/rights |
 | `setUserLimits(name, { maxConnections?, statementsPerSec? })` | connection and statement-rate limits; zero disables a limit |
 | `listUsers()` | `ChunkUser[]` |
-| `transaction(fn, { retries?, readOnly?, tag? }?)` | commit version or null |
+| `transaction(fn, { retries?, readOnly?, tag?, id?, idRetries? }?)` | commit version or null |
+| `transactionWithResult(fn, options?)` | `ChunkCommitResult`: `{ version, txn, versions }` with [the revision of each table](TRANSACTIONS.md#write-several-tables), or null |
+| `showCommit(id)` | [The commit of a request ID](TRANSACTIONS.md#repeat-after-a-lost-reply): `{ txn, versions, durability }`, or null |
 | `migrate(units)` | ordered `ChunkMigrationResult[]` |
 | `listMigrations()` | `{ name, appliedMs, user, statement, outcome?, steps? }[]` in applied order |
 | `watch(table, watchOptions?)` | `ChunkWatch` async iterator |
 | `watchSlotMember(table, slot, member, { ackTimeoutMs })` | [Dedicated slot member with its assigned partitions](SLOTS.md#join-a-slot-member-group) |
 | `watchCatalog({ after? }?)`, `watchReplication(table, { after?, dims? }?)` | dedicated [catalog and replication streams](CHANGE_FEED.md#watch-the-catalog) |
-| `applyReplication(wire)` | `"applied"` or `"skipped"` for a replication commit or progress frame |
+| `applyReplication(wire)` | `"applied"` or `"skipped"` for the [frame of a replication event](CHANGE_FEED.md#apply-replication) |
+| `applyReplicationGroup(wires)` | the same for one commit over [several tables](CHANGE_FEED.md#apply-replication) |
 | `applyCatalog(wire)`, `showAppliedCatalog()` | [Replay a catalog frame or inspect the saved position](CHANGE_FEED.md#apply-the-catalog) |
 | `watchResumable(table, watchOptions?)` | `ChunkResumableWatch` async iterator with bounded reconnects |
 | `watchReplicationResumable(table, positionOptions?)` | `ChunkResumableWatch` async iterator that resumes the [replication feed](CHANGE_FEED.md#watch-replication) |
@@ -67,9 +72,10 @@ A chunk version identifies committed state and orders writes within the same tab
 | `createSlot(table, name, slotOptions?)`, `dropSlot(table, name, { ifExists?, ifEpoch? }?)`, `listSlots(table?, prefix?)` | slot administration / `ChunkSlot[]` |
 | `enableFeature(name)`, `showStatus()` | feature activation with ADMIN on `*` / [server status](PROTOCOL.md#explicit-features) with MONITOR or ADMIN on `*` |
 | `showReplicationGroup()` | `ChunkReplicationGroup` with local membership and election state when available. Requires MONITOR or ADMIN on `*`. [Fields](CONNECTIONS.md#managed-replication) and [group discovery](CONNECTIONS.md#managed-replication-groups) |
+| `addReplicationMember(id)`, `removeReplicationMember(id)` | [change the voters of a group](CONNECTIONS.md#managed-replication) with ADMIN on `*` |
 | `execute(statement, parameters?)` | `ChunkReply` |
 | `ping()`, `flushWal()`, `metrics()` | `"PONG"` / durable prior WAL writes / Prometheus text |
-| `backup(destination, { skipDamaged? }?)`, `restoreTable(table, backup, { as? }?)` | [Backup summary or restored table identity](BACKUP.md) |
+| `backup(destination, { skipDamaged? }?)`, `restoreTable(table, backup, { as?, allowSplit? }?)` | [Backup summary or restored table identity](BACKUP.md) |
 | `reloadTls()` | new connections use the reloaded certificate and key |
 | `showConnections()` | `ChunkConnectionInfo[]` with exact bigint IDs |
 | `cancel(id)`, `killConnection(id)` | boolean cancellation / termination acknowledgment on a single-address connection |
@@ -78,8 +84,10 @@ A chunk version identifies committed state and orders writes within the same tab
 
 `readOptions` is `{ table?, columns? }`. Area reads also accept `where`, `scale` and `reduction`.
 `writeOptions` is `{ table?, ifVersion?: bigint, ifVersionParameter?: bigint, ifAbsent?: boolean, condition?: string, args?: ChunkArg[] }`. `ifVersion`, `ifVersionParameter`, `ifAbsent` and `condition` exclude each other. `ifAbsent` applies only to chunk writes. `condition`, `ifVersionParameter` and `args` apply only to block writes.
+Outside a transaction, block and chunk writes also accept a [request ID](TRANSACTIONS.md#repeat-after-a-lost-reply) as `id`, with `idRetries` to repeat after a lost reply.
+`areaWriteOptions` is `{ table?, where?, args?, returning?: { old?, columns? }, tag? }`.
 A block value may be `expr(text)`, a value the server computes from the block; see [conditional writes](VALUES.md#conditions-and-computed-values).
-Batch writes take `table`, `ifVersion`, `ifAbsent`, `publish` and `tag`. Use a single address for version checks. [Primary discovery](CONNECTIONS.md#find-a-primary) limits reads and writes to the configured table.
+Batch writes take `table`, `ifVersion`, `ifAbsent`, `publish`, `tag`, `id` and `idRetries`. Use a single address for version checks. [Primary discovery](CONNECTIONS.md#find-a-primary) limits reads and writes to the configured table.
 Block and chunk writes accept a binary [commit tag](VALUES.md#tag-a-write) through `tag`.
 Block and chunk writes accept `publish: { channel, payload }` to attach an application message to the commit. See [change feed](CHANGE_FEED.md).
 `watchOptions` accepts `slot`, `partitions`, `area`, `area3D`, `areas`, `areas3D`, `after`, `columns`, `noBefore`, `chunks`, `channels`, `ackTimeoutMs` and `takeover`.

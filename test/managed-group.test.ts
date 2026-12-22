@@ -29,6 +29,7 @@ type Group = {
   modify?: (member: Member, hello: boolean, entries: Record<string, string>) => void;
   respond?: (member: Member, line: string, socket: Socket) => string | null | undefined;
   greet?: (member: Member) => string | undefined;
+  features?: string[];
 };
 
 async function group(t: TestContext, leader: Member | "" = "b") {
@@ -68,7 +69,7 @@ async function group(t: TestContext, leader: Member | "" = "b") {
       if (login !== null) {
         if (line !== "AUTH $1" || !login.startsWith("%")) return login;
         return login.replace(/^%(\d+)/, (_, count) => "%" + (Number(count) + 2)) + fields({
-          features: "*2\r\n" + bulk("failover") + bulk("quorum_failover"),
+          features: `*${2 + (state.features?.length ?? 0)}\r\n` + ["failover", "quorum_failover", ...(state.features ?? [])].map(bulk).join(""),
           replication: map({ role: bulk("unknown"), read_only: flag(true), group: status(member, true) }),
         });
       }
@@ -669,4 +670,32 @@ test("a resumable watch can resume on its member but cannot transfer its positio
   await assert.rejects(watch.next(), (error) => error instanceof ChunkProtocolError && /WATCH member changed/.test(error.message));
   assert.deepEqual(lines("a"), []);
   assert.deepEqual(lines("b"), ["DESCRIBE t", "WATCH t", "DESCRIBE t", `WATCH t AFTER ${epoch} 5`]);
+});
+
+test("a write with an ID and idRetries is repeated on the next leader after an unknown outcome", { timeout: 5000 }, async (t) => {
+  const { state, options, lines } = await group(t);
+  const write = "SET BLOCK 1 2 IN t h = $1 ID $2";
+  state.modify = (_member, _hello, entries) => { entries.mode = bulk("synchronous"); };
+  let first = true;
+  state.respond = (member, line) => {
+    if (line !== write) return undefined;
+    if (member === state.leader) {
+      if (!first) return ":9\r\n";
+      first = false;
+      state.leader = "a";
+      state.term += 1n;
+      return "-ERR OUTCOME_UNKNOWN stage=replication_quorum reason=leader_changed the next leader decides\r\n";
+    }
+    return refused("not_leader");
+  };
+  const client = new ChunkClient(options);
+  t.after(() => client.close());
+  await assert.rejects(client.setBlock(1, 2, { h: 1 }, { id: "x" }), /request_ids/);
+  state.features = ["request_ids"];
+  await client.close();
+  const next = new ChunkClient(options);
+  t.after(() => next.close());
+  assert.equal(await next.setBlock(1, 2, { h: 1 }, { id: "x", idRetries: 4 }), 9n);
+  assert.deepEqual(lines("b").filter((line) => line === write), [write, write]);
+  assert.deepEqual(lines("a").filter((line) => line === write), [write]);
 });

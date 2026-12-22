@@ -288,6 +288,39 @@ null
 
 See [server block edits](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/chunks/block-edits.md).
 
+## Write an area
+
+`setArea(selector, values, options?)` and `deleteArea(selector, options?)` change every selected block of one table in one commit. The server must advertise `area_writes`.
+A selector is a chunk box `{ cx0, cy0, cx1, cy1 }`, a radius `{ cx, cy, radius }`, or a block box `{ blocks: [[x0, y0], [x1, y1]] }` with both corners included. Add the third axis on a 3D table.
+
+```js
+const result = await client.setArea({ cx: 0, cy: 0, radius: 2 }, { light: expr("light + $2") }, {
+  where: { text: "id = $1" },
+  args: [{ column: "id", value: 7 }, { column: "light", value: 1 }],
+  returning: { columns: ["light"] },
+});
+console.log(result.chunks, result.blocks, result.versions, result.rows);
+```
+
+- Without `where`, `setArea` updates the blocks that are present. With `where`, it also creates a block at an absent position where the condition is true. Start the condition with `EXISTS AND` to update only.
+- `deleteArea` visits only present blocks. With `returning` it needs `old: true`.
+- `args` holds the `$n` parameters of the condition and of `expr` values. A condition alone can carry its own `args`.
+- `chunks` and `blocks` count what changed. `versions` lists each changed chunk, all at one version, and is null inside a transaction.
+- A failed check, an oversized reply or an expression error changes nothing.
+
+`setChunks(chunks, options?)` replaces whole chunks in one commit. Each entry has `chunk` coordinates, either a `state` or a full `form`, and optionally `ifVersion` or `ifAbsent`.
+
+```js
+await client.setChunks([
+  { chunk: [0, 0], state: first, ifVersion: first.version },
+  { chunk: [1, 0], state: second, ifAbsent: true },
+]);
+```
+
+If one condition fails, nothing is written and `ChunkVersionMismatchError` gives the `chunk` and its `currentVersion`.
+These methods accept `table` and `tag`. They take no request ID: to repeat them safely, run them in a [transaction with an ID](TRANSACTIONS.md#repeat-after-a-lost-reply).
+[Server limits](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/chunks/area-writes.md#results-and-limits)
+
 ## Tag a write
 
 Pass `tag: Uint8Array` to a block or chunk write to attach up to 256 bytes to its commit. An explicit tag, including an empty array, overrides the connection's `helloOptions.default_tag` for a standalone write. Tagging requires the `write_tags` feature. Change and CHUNKS events report the result as a Buffer or null.

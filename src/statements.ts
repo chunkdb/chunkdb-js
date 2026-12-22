@@ -264,6 +264,8 @@ export function parseRestore(reply: ChunkReply): ChunkRestoreResult {
     forkRevision: uint64Of(fieldOf(fields, "fork_revision", command), "fork_revision", command),
     files: uint64Of(fieldOf(fields, "files", command), "files", command),
     bytes: uint64Of(fieldOf(fields, "bytes", command), "bytes", command),
+    ...(fields.has("split_transactions") ? { splitTransactions: arrayOf(fieldOf(fields, "split_transactions", command), "split_transactions", command)
+      .map((item) => uint64Of(item, "split_transactions", command)) } : {}),
   };
 }
 

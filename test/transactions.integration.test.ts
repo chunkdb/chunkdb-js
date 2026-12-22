@@ -145,7 +145,8 @@ test("transactions: refused statements leave the transaction open", async () => 
       assert.deepEqual(await tx.getBlock(0, 0, { table: "other" }), { n: 7 });
       await tx.setBlock(0, 0, { n: 1 });
       assert.deepEqual(await tx.getBlock(0, 0, { table: "other" }), { n: 7 });
-      await assert.rejects(tx.setBlock(0, 0, { n: 3 }, { table: "other" }), (error: unknown) => {
+      // Servers with cross-table transactions accept this write.
+      if (!client.serverInfo()?.features?.includes("feed_transactions")) await assert.rejects(tx.setBlock(0, 0, { n: 3 }, { table: "other" }), (error: unknown) => {
         assert.ok(error instanceof ChunkServerError);
         assert.equal(error.serverCode, "INVALID_ARGUMENT");
         assert.equal(error.reason, "invalid_argument");
