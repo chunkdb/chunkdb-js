@@ -1,7 +1,7 @@
 import { blockBounds } from "./block-lookup.js";
 import { ChunkProtocolError } from "./errors.js";
 import type { ChunkReply } from "./protocol.js";
-import { epochOf, int64Of, mapOf, textOf, uint64Of } from "./schema.js";
+import { epochOf, identityOf, int64Of, mapOf, textOf, uint64Of } from "./schema.js";
 import type {
   ChunkAggregateFunction,
   ChunkAggregateResult,
@@ -238,6 +238,15 @@ export function parseBackup(reply: ChunkReply, expectSkipped = false): ChunkBack
       const fields = mapOf(item, command);
       return { table: textOf(fieldOf(fields, "table", command), "table", command), ...damageOf(fields, command) };
     });
+  }
+  if (fields.has("replication")) {
+    const origin = mapOf(fieldOf(fields, "replication", command), command);
+    result.replication = {
+      groupId: identityOf(origin, "group_id", command),
+      memberId: textOf(fieldOf(origin, "member_id", command), "member_id", command),
+      term: uint64Of(fieldOf(origin, "term", command), "term", command),
+      index: uint64Of(fieldOf(origin, "index", command), "index", command),
+    };
   }
   return result;
 }

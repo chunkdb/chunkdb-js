@@ -124,6 +124,7 @@ test("CHECK TABLE and BACKUP SKIP DAMAGED preserve coordinates and file diagnost
       case "BACKUP TO 'snap' SKIP DAMAGED": return map({ ...summary, skipped: "*1\r\n" + map({ table: bulk("t"), ...damage }) });
       case "BACKUP TO 'clean' SKIP DAMAGED": return map({ ...summary, skipped: "*0\r\n" });
       case "BACKUP TO 'missing' SKIP DAMAGED": return map(summary);
+      case "BACKUP TO 'member'": return map({ ...summary, replication: map({ group_id: bulk(EPOCH), member_id: bulk("b"), term: ":3\r\n", index: ":9007199254740993\r\n" }) });
       default: throw new Error(line);
     }
   });
@@ -136,6 +137,7 @@ test("CHECK TABLE and BACKUP SKIP DAMAGED preserve coordinates and file diagnost
     assert.deepEqual((await pool.backup("snap", { skipDamaged: true })).skipped, [{ table: "t", ...expected }]);
     assert.deepEqual((await client.backup("clean", { skipDamaged: true })).skipped, []);
     await assert.rejects(client.backup("missing", { skipDamaged: true }), ChunkProtocolError);
+    assert.deepEqual((await client.backup("member")).replication, { groupId: EPOCH, memberId: "b", term: 3n, index: 9007199254740993n });
     await assert.rejects(client.checkTable("malformed"), ChunkProtocolError);
   } finally { await client.close(); await pool.close(); await server.close(); }
 });

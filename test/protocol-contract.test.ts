@@ -1225,11 +1225,11 @@ test("resumable replication reuses learned dimensions only for the same epoch", 
 test("managed HELLO and SHOW REPLICATION GROUP retain fences, identities, voters and exact optional positions", async () => {
   const fences = { writes_fenced: { type: "boolean", value: true }, elections_fenced: { type: "boolean", value: true } } as const;
   const pending = { state: bulk("bootstrap_required"), ...fences };
-  const identity = { groupId: EPOCH, memberId: "east", genesis: "a".repeat(64), rosterDigest: "b".repeat(64) };
+  const identity = { groupId: EPOCH, memberId: "east", identity: "1".repeat(32), genesis: "a".repeat(64), configurationIndex: (1n << 64n) - 1n };
   const active = { state: bulk("bootstrapped"), ...fences, group_id: bulk(identity.groupId), member_id: bulk(identity.memberId),
-    genesis: bulk(identity.genesis), roster_digest: bulk(identity.rosterDigest) };
-  const voter = { memberId: "east", endpoint: "east.example:4242", peerUser: "reader" };
-  const voters = array(map({ member_id: bulk(voter.memberId), endpoint: bulk(voter.endpoint), peer_user: bulk(voter.peerUser) }));
+    identity: bulk(identity.identity), genesis: bulk(identity.genesis), configuration_index: integer(identity.configurationIndex) };
+  const voter = { memberId: "east", identity: identity.identity, endpoint: "east.example:4242" };
+  const voters = array(map({ member_id: bulk(voter.memberId), identity: bulk(voter.identity), endpoint: bulk(voter.endpoint) }));
   const commitTerm = 9007199254740993n, commitIndex = (1n << 64n) - 1n;
   const auto = { writesFenced: true, electionsFenced: true };
   const group = { state: "bootstrapped", ...auto, ...identity };
@@ -1255,7 +1255,8 @@ test("managed HELLO and SHOW REPLICATION GROUP retain fences, identities, voters
       assert.deepEqual(await pool.showReplicationGroup(), expected);
     } finally { await pool.close(); await client.close(); await server.close(); }
   }
-  for (const invalid of [map({ state: bulk("unknown") }), map({ ...active, genesis: bulk("bad") }), map({ ...pending, writes_fenced: integer(1n) })]) {
+  for (const invalid of [map({ state: bulk("unknown") }), map({ ...active, genesis: bulk("bad") }), map({ ...active, identity: bulk("east") }),
+    map({ ...active, configuration_index: integer(0n) }), map({ ...pending, writes_fenced: integer(1n) })]) {
     assert.throws(() => parseServerInfo(addFields(parsed(FAKE_HELLO), { replication: map({
       role: bulk("unknown"), read_only: { type: "boolean", value: true }, group: invalid,
     }) })), ChunkProtocolError);
