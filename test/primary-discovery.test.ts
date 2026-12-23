@@ -567,7 +567,7 @@ test("matching numeric tokens on another primary cannot authorize routed writes 
         await assert.rejects(api.execute(raw, raw.includes("$1") ? [Buffer.alloc(8)] : []), /single-address/);
       }
     }
-    await assert.rejects(client.execute("REPLICATION FETCH 0 0"), /single-address/);
+    await assert.rejects(client.execute("REPLICATION FETCH SNAPSHOT 1 6"), /single-address/);
     assert.equal(lines(second).some((line) => /^(?:SET|DELETE|CANCEL|KILL|REPLICATION)/i.test(line.trim())), false);
     await client.execute("SET BLOCK 0 0 IN t h = 'it''s IF VERSION 7' IF version = 7");
     await client.execute("SET BLOCK 0 0 IN t h = 1 IF version - 1 = 7");

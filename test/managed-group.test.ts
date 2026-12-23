@@ -21,6 +21,8 @@ const refused = (reason: string) => `-ERR INVALID_ARGUMENT reason=${reason} mana
 const nextTerm = 9007199254740993n;
 const tls = testTlsPem("ecdsa-sha384");
 type Member = "a" | "b";
+const identity = (member: Member, disk = 1) => String(disk).repeat(31) + member;
+const index = (value: number) => `:${value}\r\n`;
 type Group = {
   leader: Member | "";
   term: bigint;
@@ -37,12 +39,12 @@ async function group(t: TestContext, leader: Member | "" = "b") {
   const servers = {} as Record<Member, FakeServer>;
   const uri = (member: Member) => `chunks://127.0.0.1:${servers[member].port}/`;
   const address = (member: Member) => ({ host: "127.0.0.1", port: servers[member].port });
-  const roster = (members: Member[]) => `*${members.length}\r\n` +
-    members.map((member) => map({ member_id: bulk(member), endpoint: bulk(uri(member)), peer_user: bulk("peer_" + member) })).join("");
+  const list = (members: Member[]) => `*${members.length}\r\n` +
+    members.map((member) => map({ member_id: bulk(member), identity: bulk(identity(member)), endpoint: bulk(uri(member)) })).join("");
   const status = (member: Member, hello: boolean) => {
     const entries: Record<string, string> = {
-      state: bulk("bootstrapped"), group_id: bulk(id), member_id: bulk(member),
-      genesis: bulk("b".repeat(64)), roster_digest: bulk("c".repeat(64)),
+      state: bulk("bootstrapped"), group_id: bulk(id), member_id: bulk(member), identity: bulk(identity(member)),
+      genesis: bulk("b".repeat(64)), configuration_index: index(1),
       writes_fenced: flag(member !== state.leader || !!state.fenced || !!state.legacy),
       elections_fenced: flag(!!state.legacy),
     };
@@ -51,8 +53,8 @@ async function group(t: TestContext, leader: Member | "" = "b") {
       leader_id: bulk(state.leader), leader_endpoint: bulk(state.leader ? uri(state.leader) : ""),
     });
     if (!hello) Object.assign(entries, {
-      voters: roster(["a", "b"]), commit_term: ":3\r\n", commit_index: ":6\r\n",
-      ...(!state.legacy && { learners: roster([]), incoming_voters: roster([]), applied_index: ":6\r\n",
+      voters: list(["a", "b"]), commit_term: ":3\r\n", commit_index: ":6\r\n",
+      ...(!state.legacy && { learners: list([]), incoming_voters: list([]), applied_index: ":6\r\n",
         last_term: ":3\r\n", last_index: ":6\r\n", voted_for: bulk(state.leader) }),
     });
     state.modify?.(member, hello, entries);
@@ -91,16 +93,16 @@ async function group(t: TestContext, leader: Member | "" = "b") {
   };
   const lines = (member: Member) => servers[member].requests.map(({ line }) => line)
     .filter((line) => !line.startsWith("HELLO") && !line.startsWith("AUTH") && line !== show);
-  return { state, options, servers, lines, address, roster };
+  return { state, options, servers, lines, address, uri, list };
 }
 
-test("one authenticated seed discovers the leader through the joint voter roster", async (t) => {
-  const { state, options, servers, lines, roster } = await group(t);
+test("one authenticated seed discovers the leader through the joint voter lists", async (t) => {
+  const { state, options, servers, lines, list } = await group(t);
   state.modify = (member, hello, entries) => {
     if (member === "a") entries.leader_endpoint = bulk("chunks://untrusted.invalid:4242/");
     if (!hello) {
-      entries.voters = roster(["a"]);
-      entries.incoming_voters = roster(["a", "b"]);
+      entries.voters = list(["a"]);
+      entries.incoming_voters = list(["a", "b"]);
     }
   };
   const client = await connectUri(`chunks://bot:secret@127.0.0.1:${servers.a.port}/`, {
@@ -278,12 +280,12 @@ test("a second leader in the same term stops discovery before the first can serv
 });
 
 test("prefer_follower selects a learner for read-only transactions and falls back to the leader", async (t) => {
-  const { state, options, lines, servers, roster } = await group(t, "a");
+  const { state, options, lines, servers, list } = await group(t, "a");
   state.modify = (member, hello, entries) => {
     if (member === "b") entries.role = bulk("learner");
     if (!hello) {
-      entries.voters = roster(["a"]);
-      entries.learners = roster(["b"]);
+      entries.voters = list(["a"]);
+      entries.learners = list(["b"]);
     }
   };
   state.respond = (_, line) => line === "BEGIN READ ONLY" ? "+OK\r\n" : line === "COMMIT" ? "_\r\n" : undefined;
@@ -343,20 +345,20 @@ test("group options reject a transport downgrade and invalid preferences and del
   assert.throws(() => new ChunkClient({ ...options, managedGroup: { maxReconnectDelayMs: 0 } }), /ordered delays/);
 });
 
-test("identity, endpoint, roster and permission failures stop discovery before any application request", async (t) => {
+test("identity, endpoint and permission failures stop discovery before any application request", async (t) => {
   const { state, options, lines, servers } = await group(t);
   const client = new ChunkClient(options);
   t.after(() => client.close());
-  for (const [name, value] of [["group_id", "d".repeat(32)], ["genesis", "e".repeat(64)], ["roster_digest", "a".repeat(64)]]) {
+  for (const [name, value] of [["group_id", "d".repeat(32)], ["genesis", "e".repeat(64)]]) {
     state.modify = (member, _, entries) => { if (member === "b") entries[name] = bulk(value); };
     await assert.rejects(client.ping(), /identity mismatch/);
   }
   state.modify = (member, hello, entries) => {
-    if (member === "b" && !hello) entries.leader_id = entries.member_id = bulk("a");
+    if (member === "b" && !hello) entries.identity = bulk(identity("b", 2));
   };
-  await assert.rejects(client.ping(), /identity mismatch/);
+  await assert.rejects(client.ping(), /identity mismatch between HELLO and SHOW/);
   state.modify = (_, hello, entries) => {
-    if (!hello) entries.voters = "*1\r\n" + map({ member_id: bulk("a"), peer_user: bulk("peer_a"),
+    if (!hello) entries.voters = "*1\r\n" + map({ member_id: bulk("a"), identity: bulk(identity("a")),
       endpoint: bulk(`chunk://127.0.0.1:${servers.a.port}/`) });
   };
   await assert.rejects(client.ping(), /invalid group endpoint/);
@@ -516,11 +518,11 @@ for (const refusal of ["INVALID_ARGUMENT reason=replication_fenced restart requi
   });
 }
 
-test("a fenced former voter outside the roster does not hide the leader", async (t) => {
-  const { state, options, lines, roster } = await group(t);
+test("a fenced former voter outside the member list does not hide the leader", async (t) => {
+  const { state, options, lines, list } = await group(t);
   state.modify = (member, hello, entries) => {
     if (member === "a") Object.assign(entries, { role: bulk("fenced"), elections_fenced: flag(true) });
-    if (!hello && member === "a") Object.assign(entries, { voters: roster(["b"]) });
+    if (!hello && member === "a") Object.assign(entries, { voters: list(["b"]) });
   };
   const client = new ChunkClient(options);
   t.after(() => client.close());
@@ -551,7 +553,7 @@ test("a group routes every table and its versions, but no statement bound to one
   assert.deepEqual(lines("b"), ["DESCRIBE u", "SET BLOCK 1 0 IN u h = $1 IF VERSION 6"]);
   await assert.rejects(client.cancel(1n), /direct, single-address/);
   await assert.rejects(client.killConnection(1n), /direct, single-address/);
-  for (const statement of ["REPLICATION HELLO 'g' 'm' 'a' 'b'", "REPLICATION FETCH 0 0", "REPLICATION VOTE 'i' 1 0 0 'p'", "REPLICATION APPEND 'i' 1 0 0 'p' 0"]) {
+  for (const statement of ["REPLICATION HELLO 'g' 'm' 'a' $1", "REPLICATION FETCH SNAPSHOT 1 6", "REPLICATION VOTE 'i' 1 0 0 'p'", "REPLICATION APPEND 'i' 1 0 0 'p' 0"]) {
     await assert.rejects(client.execute(statement), /direct, single-address/);
   }
   assert.equal(lines("b").length, 2);
@@ -583,7 +585,7 @@ test("contradictory election fields are malformed", async (t) => {
   for (const [name, value, message] of [
     ["role", bulk("witness"), /role/], ["leader_id", bulk("a"), /election fields/], ["term", ":0\r\n", /election fields/],
     ["elections_fenced", flag(true), /fences/], ["last_term", undefined, /last_term/], ["learners", bulk("a"), /learners/],
-    ["applied_index", bulk("6"), /applied_index/],
+    ["applied_index", bulk("6"), /applied_index/], ["identity", bulk("0".repeat(32)), /identity/], ["configuration_index", index(0), /configuration_index/],
   ] as const) {
     state.modify = (member, _, entries) => {
       if (member !== "b") return;
@@ -670,6 +672,80 @@ test("a resumable watch can resume on its member but cannot transfer its positio
   await assert.rejects(watch.next(), (error) => error instanceof ChunkProtocolError && /WATCH member changed/.test(error.message));
   assert.deepEqual(lines("a"), []);
   assert.deepEqual(lines("b"), ["DESCRIBE t", "WATCH t", "DESCRIBE t", `WATCH t AFTER ${epoch} 5`]);
+});
+
+test("a higher configuration index replaces the members, and a member that has left gets no more requests", async (t) => {
+  const { state, options, servers, lines, list } = await group(t);
+  // Member a does not know yet that the group removed it.
+  let left = false;
+  state.modify = (member, hello, entries) => {
+    if (!left || member === "a") return;
+    entries.configuration_index = index(9);
+    if (!hello) entries.voters = list(["b"]);
+  };
+  const pool = await connectPool({ ...options, minConnections: 2, maxConnections: 2,
+    managedGroup: { ...fast, readPreference: "prefer_follower" } });
+  t.after(() => pool.close());
+  await Promise.all([pool.ping(), pool.ping()]);
+  assert.deepEqual([lines("a"), lines("b")], [["PING", "PING"], []]);
+  left = true;
+  // The write shows the new list to one session. The other one leaves member a too.
+  await pool.setBlock(1, 0, { h: 1 });
+  await Promise.all([pool.ping(), pool.ping()]);
+  assert.deepEqual([lines("a"), lines("b")], [["PING", "PING"], ["DESCRIBE t", "SET BLOCK 1 0 IN t h = $1", "PING", "PING"]]);
+  // The seed stays, but a list with a lower index changes nothing.
+  const probes = servers.a.requests.length;
+  state.term++;
+  await pool.showReplicationGroup();
+  assert.equal(await pool.ping(), "PONG");
+  assert.ok(servers.a.requests.length > probes);
+  assert.deepEqual(lines("a"), ["PING", "PING"]);
+});
+
+test("a session on a member that has left moves once the group reports the new list", async (t) => {
+  const { state, options, lines, list } = await group(t);
+  const client = await connect({ ...options, managedGroup: { ...fast, readPreference: "follower" } });
+  t.after(() => client.close());
+  assert.equal(await client.ping(), "PONG");
+  state.modify = (member, hello, entries) => {
+    entries.configuration_index = index(9);
+    if (member === "a") entries.role = bulk("removed");
+    if (!hello) entries.voters = list(["b"]);
+  };
+  await client.showReplicationGroup();
+  await assert.rejects(client.ping(), /no eligible replication group member for follower/);
+  assert.deepEqual(lines("a"), ["PING"]);
+});
+
+test("a member with a new disk returns under its old ID and address with a new identity", async (t) => {
+  const { state, options, lines, list, uri } = await group(t);
+  const pool = new ChunkPool({ ...options, maxConnections: 1, managedGroup: { ...fast, readPreference: "follower" } });
+  t.after(() => pool.close());
+  assert.equal(await pool.ping(), "PONG");
+  const entry = (disk: number, extra = {}) => map({ member_id: bulk("a"), identity: bulk(identity("a", disk)), endpoint: bulk(uri("a")), ...extra });
+  const replaces = { replaces: bulk(identity("a")) };
+  // First a learner next to the voter that it replaces, then a voter in its place.
+  let settled = false;
+  state.modify = (member, hello, entries) => {
+    if (member === "a") Object.assign(entries, { identity: bulk(identity("a", 2)), role: bulk(settled ? "follower" : "learner") });
+    entries.configuration_index = index(settled ? 12 : 9);
+    if (hello) return;
+    entries.voters = settled ? "*2\r\n" + entry(2) + list(["b"]).slice(4) : list(["a", "b"]);
+    if (!settled) entries.learners = "*1\r\n" + entry(2, replaces);
+  };
+  state.term++;
+  const client = new ChunkClient({ ...options, managedGroup: { ...fast, readPreference: "follower" } });
+  t.after(() => client.close());
+  const shown = await client.showReplicationGroup();
+  assert.ok(shown.state === "bootstrapped");
+  assert.equal(shown.configurationIndex, 9n);
+  assert.deepEqual(shown.voters.map((member) => [member.memberId, member.identity]), [["a", identity("a")], ["b", identity("b")]]);
+  assert.deepEqual(shown.learners, [{ memberId: "a", identity: identity("a", 2), endpoint: uri("a"), replaces: identity("a") }]);
+  settled = true;
+  // The pool still knows the first list with the old identity.
+  await pool.setBlock(1, 0, { h: 1 });
+  assert.equal(await pool.ping(), "PONG");
+  assert.deepEqual([lines("a"), lines("b")], [["PING", "PING"], ["DESCRIBE t", "SET BLOCK 1 0 IN t h = $1"]]);
 });
 
 test("a write with an ID and idRetries is repeated on the next leader after an unknown outcome", { timeout: 5000 }, async (t) => {

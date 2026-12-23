@@ -1,7 +1,7 @@
 import timers from "node:timers/promises";
 import { ChunkBusyError, ChunkConnectionError, ChunkInternalError, ChunkInvalidArgumentError, ChunkProtocolError, ChunkRateLimitedError } from "./errors.js";
 import { unavailableEndpoint } from "./primary-discovery.js";
-import type { ChunkManagedGroupOptions, ChunkReadPreference, ChunkReplicationGroup, ChunkReplicationGroupInfo, ChunkReplicationVoter, ChunkServerInfo } from "./types.js";
+import type { ChunkManagedGroupOptions, ChunkReadPreference, ChunkReplicationGroup, ChunkReplicationGroupInfo, ChunkServerInfo } from "./types.js";
 import { parseChunkUri, resolveAddresses, type Endpoint } from "./uri.js";
 
 type Identity = Extract<ChunkReplicationGroupInfo, { state: "bootstrapped" }>;
@@ -20,7 +20,7 @@ function key(address: Endpoint): string {
   return `${address.host.toLowerCase()}:${address.port}`;
 }
 
-// Roster URIs provide only the transport address. Never accept login details,
+// Member URIs provide only the transport address. Never accept login details,
 // a TLS downgrade, a table, or a second address from a peer.
 function endpoint(uri: string): Endpoint {
   if (uri.length > 255 || !/^chunks:\/\/[^\s,/@?#%\\]+\/?$/.test(uri)) return invalid("invalid group endpoint");
@@ -40,10 +40,6 @@ function unavailableMember(error: unknown): boolean {
     error instanceof ChunkInvalidArgumentError && error.reason === "replication_fenced";
 }
 
-function sameGroup(first: Identity, next: Identity): boolean {
-  return first.groupId === next.groupId && first.genesis === next.genesis && first.rosterDigest === next.rosterDigest;
-}
-
 export function managedGroup(options?: ChunkManagedGroupOptions): ManagedGroup | undefined {
   if (options === undefined || options instanceof ManagedGroup) return options;
   return new ManagedGroup(options);
@@ -56,9 +52,10 @@ export class ManagedGroup {
   private readonly initialMs: number;
   private readonly maxMs: number;
   readonly groupId?: string;
-  private identity?: Identity;
-  private members = new Map<string, ChunkReplicationVoter & Endpoint>();
-  private addresses = new Map<string, string>();
+  private pinned?: Pick<Identity, "groupId" | "genesis">;
+  /** Addresses of the newest known members by identity. */
+  private members = new Map<string, Endpoint>();
+  private configurationIndex = 0n;
   private term = 0n;
   private leader?: string;
   generation = 0;
@@ -89,60 +86,55 @@ export class ManagedGroup {
   }
 
   // Pin the authenticated HELLO even if the connection drops before SHOW.
-  observeIdentity(address: Endpoint, member: Identity, command: string): void {
-    const known = this.addresses.get(key(address));
-    if ((this.identity && !sameGroup(this.identity, member)) || (this.groupId && this.groupId !== member.groupId) ||
-        (known !== undefined && known !== member.memberId)) {
+  observeIdentity(member: Identity, command: string): void {
+    if ((this.pinned && (this.pinned.groupId !== member.groupId || this.pinned.genesis !== member.genesis)) ||
+        (this.groupId && this.groupId !== member.groupId)) {
       throw new ChunkProtocolError("replication group identity mismatch", { phase: "protocol", command });
     }
-    this.identity ??= { ...member };
-    this.addresses.set(key(address), member.memberId);
+    this.pinned ??= { groupId: member.groupId, genesis: member.genesis };
     if (member.term !== undefined && member.term > this.term) {
       this.term = member.term;
       this.leader = undefined;
       this.generation++;
     }
     if (member.role === "leader" && member.term === this.term) {
-      if (this.leader && this.leader !== member.memberId) {
+      if (this.leader && this.leader !== member.identity) {
         this.generation++;
         throw new ChunkProtocolError("conflicting leaders in one group term", { phase: "protocol", command });
       }
-      this.leader = member.memberId;
+      this.leader = member.identity;
     }
   }
 
-  observe(address: Endpoint, hello: Identity, status: Status): boolean {
-    this.observeIdentity(address, status, SHOW_GROUP);
-    // Joint configurations can list a member in both voter sets. The bootstrap
-    // identity, endpoint and peer user remain immutable across these changes.
-    const members = new Map(this.members), addresses = new Map(this.addresses);
-    const voting = [...status.voters, ...(status.incomingVoters ?? [])];
-    const voters = new Set(voting.map(({ memberId }) => memberId));
-    for (const member of [...voting, ...(status.learners ?? [])]) {
-      const target = endpoint(member.endpoint);
-      const previous = members.get(member.memberId), id = addresses.get(key(target));
-      if ((id !== undefined && id !== member.memberId) ||
-          (previous && (previous.endpoint !== member.endpoint || previous.peerUser !== member.peerUser))) {
-        return invalid("conflicting replication group roster");
-      }
-      members.set(member.memberId, { ...member, ...target });
-      addresses.set(key(target), member.memberId);
+  observe(hello: Identity, status: Status): boolean {
+    if (hello.identity !== status.identity || hello.memberId !== status.memberId) return invalid("member identity mismatch between HELLO and SHOW");
+    this.observeIdentity(status, SHOW_GROUP);
+    // Joint configurations can list a member in both voter sets, and a
+    // replacement can share the ID and the endpoint of the voter it replaces.
+    const members = new Map<string, Endpoint>();
+    const voters = new Set<string>();
+    for (const member of [...status.voters, ...(status.incomingVoters ?? [])]) {
+      voters.add(member.identity);
+      members.set(member.identity, endpoint(member.endpoint));
     }
-    if (members.size > 64) return invalid("invalid replication group roster");
-    if (new Set([...members.values()].map(({ peerUser }) => peerUser)).size !== members.size) {
-      return invalid("duplicate peer user in replication group roster");
+    for (const member of status.learners ?? []) {
+      if (voters.has(member.identity)) return invalid("a voter cannot be a learner");
+      members.set(member.identity, endpoint(member.endpoint));
     }
-    if (status.learners?.some((member) => voters.has(member.memberId))) return invalid("a voter cannot be a learner");
-    const localVoter = voters.has(status.memberId);
-    const localLearner = status.learners?.some((member) => member.memberId === status.memberId);
-    if (!localVoter && !localLearner && status.role !== "removed" && status.role !== "fenced") return invalid("local member absent from group roster");
-    this.members = members;
-    this.addresses = addresses;
+    if (members.size > 64) return invalid("too many replication group members");
+    const local = status.role === "learner" ? members.has(status.identity) && !voters.has(status.identity) : voters.has(status.identity);
+    // A member that lags behind can still list members that have left.
+    if (status.configurationIndex > this.configurationIndex) {
+      // Sessions on a member that has left must move before their next statement.
+      if ([...this.members.keys()].some((identity) => !members.has(identity))) this.generation++;
+      this.members = members;
+      this.configurationIndex = status.configurationIndex;
+    }
     // HELLO binds the session to its term. An election between HELLO and
     // SHOW needs a new login, even when the same member wins.
     return (status.term ?? 0n) === this.term && hello.role === status.role && (status.role === undefined || hello.term === status.term) &&
       hello.writesFenced === status.writesFenced && hello.electionsFenced === status.electionsFenced &&
-      (status.role === "learner" ? !!localLearner : localVoter);
+      local && this.members.has(status.identity);
   }
 
   private rank(status: Status, route: ChunkReadPreference): number {
@@ -180,27 +172,27 @@ export class ManagedGroup {
           return null;
         }
       };
-      // A Map iterator visits newly learned members once each. Only the
-      // roster supplies extra addresses, never an advisory leader_endpoint.
-      const addresses = new Map<string, Endpoint>();
-      const add = (target: Endpoint) => addresses.set(key(target), target);
-      seeds.forEach(add);
-      this.members.forEach(add);
-      const candidates: { address: Endpoint; term: bigint; rank: number }[] = [];
-      for (const address of addresses.values()) {
-        await probe(address, (hello, status) => {
-          const consistent = this.observe(address, hello, status);
-          this.members.forEach(add);
+      // Visit each seed and member address once. A probe can change the member
+      // list, which adds addresses and drops those of members that have left.
+      // An advisory leader_endpoint never adds an address.
+      const visited = new Set<string>();
+      const next = () => [...seeds, ...this.members.values()].find((target) => !visited.has(key(target)));
+      const candidates: { address: Endpoint; identity: string; term: bigint; rank: number }[] = [];
+      for (let address = next(); address !== undefined; address = next()) {
+        const target = address;
+        visited.add(key(target));
+        await probe(target, (hello, status) => {
+          const consistent = this.observe(hello, status);
           const rank = this.rank(status, route);
-          if (consistent && rank) candidates.push({ address, term: this.term, rank });
+          if (consistent && rank) candidates.push({ address: target, identity: status.identity, term: this.term, rank });
           return false;
         });
       }
-      // Reopen after the pass. Another probe may have seen a newer term.
-      const selected = candidates.filter(({ term }) => term === this.term).sort((a, b) => b.rank - a.rank)[0];
+      // Reopen after the pass. Another probe may have seen a newer term or member list.
+      const selected = candidates.filter(({ identity, term }) => term === this.term && this.members.has(identity)).sort((a, b) => b.rank - a.rank)[0];
       if (selected && !failures.limited) {
         const info = await probe(selected.address, (hello, status) =>
-          this.observe(selected.address, hello, status) && selected.term === this.term && this.rank(status, route) === selected.rank);
+          this.observe(hello, status) && selected.term === this.term && this.rank(status, route) === selected.rank);
         if (info !== null) return info;
       }
       const { limited } = failures;
