@@ -1,6 +1,6 @@
 import { ChunkProtocolError } from "./errors.js";
 import type { ChunkReply } from "./protocol.js";
-import type { ChunkLeadershipTransfer, ChunkReplicationGroup, ChunkReplicationGroupInfo, ChunkReplicationVoter, ChunkTableOptionValues } from "./types.js";
+import type { ChunkLeadershipTransfer, ChunkReplicationChange, ChunkReplicationGroup, ChunkReplicationGroupInfo, ChunkReplicationVoter, ChunkTableOptionValues } from "./types.js";
 import type { ChunkIndexDefinition, ChunkColumn, ChunkServerInfo, ChunkSize, ChunkTableSchema, ChunkValue, ChunkSchemaVersion, ChunkFeatureStatus, ChunkStatus, ChunkTableStatus, ChunkPosition } from "./types.js";
 import { formatColumnType, parseColumnType, valueFromReply } from "./values.js";
 
@@ -185,20 +185,63 @@ export function parseReplicationGroup(reply: ChunkReply): ChunkReplicationGroup 
   if (fields.has("failures_tolerated")) {
     group.failuresTolerated = Number(uint64Of(field(fields, "failures_tolerated", command), "failures_tolerated", command));
   }
+  for (const [name, key] of [["entry_version", "entryVersion"], ["known_features", "knownFeatures"],
+    ["log_entry_version", "logEntryVersion"], ["log_features", "logFeatures"]] as const) {
+    if (fields.has(name)) group[key] = uint64Of(field(fields, name, command), name, command);
+  }
+  if (fields.has("pending_changes")) {
+    const list = field(fields, "pending_changes", command);
+    if (list.type !== "array") throw malformed("invalid pending_changes", command);
+    group.pendingChanges = list.items.map((item) => pendingChange(groupFields(item, command), command));
+  }
+  if (fields.has("peer_secret_digests")) {
+    const list = field(fields, "peer_secret_digests", command);
+    if (list.type !== "array") throw malformed("invalid peer_secret_digests", command);
+    group.peerSecretDigests = list.items.map((digest) => textOf(digest, "peer_secret_digests", command));
+  }
   if (fields.has("progress")) {
     const list = field(fields, "progress", command);
     if (list.type !== "array" || list.items.length > 64) throw malformed("invalid progress", command);
     group.progress = list.items.map((item) => {
       const member = groupFields(item, command);
+      // NULL if the member has not told this leader.
+      const version = (key: string) => nullable(field(member, key, command), key, command);
       return { memberId: textOf(field(member, "member_id", command), "member_id", command),
         identity: identityOf(member, "identity", command),
         connected: booleanOf(field(member, "connected", command), "connected", command),
         matchedIndex: uint64Of(field(member, "matched_index", command), "matched_index", command),
         appliedIndex: uint64Of(field(member, "applied_index", command), "applied_index", command),
-        needsSnapshot: booleanOf(field(member, "needs_snapshot", command), "needs_snapshot", command) };
+        needsSnapshot: booleanOf(field(member, "needs_snapshot", command), "needs_snapshot", command),
+        ...(member.has("entry_version") && { entryVersion: version("entry_version") }),
+        ...(member.has("known_features") && { knownFeatures: version("known_features") }) };
     });
   }
   return group;
+}
+
+function nullable(reply: ChunkReply, what: string, command: string): bigint | null {
+  return reply.type === "null" ? null : uint64Of(reply, what, command);
+}
+
+function pendingChange(fields: Map<string, ChunkReply>, command: string): ChunkReplicationChange {
+  const text = (key: string) => textOf(field(fields, key, command), key, command);
+  const kind = text("kind"), state = text("state"), from = fields.get("from_configuration");
+  if (kind !== "join" && kind !== "add" && kind !== "remove" && kind !== "replace") {
+    // It can have other fields, or these ones with another meaning.
+    const known = (key: string) => fields.get(key)?.type === "bulk" ? text(key) : undefined;
+    const memberId = known("member_id"), identity = known("identity"), successorId = known("successor_id"), successorIdentity = known("successor_identity");
+    return { kind, state, ...(memberId !== undefined && { memberId }), ...(identity !== undefined && { identity }),
+      ...(successorId !== undefined && { successorId }), ...(successorIdentity !== undefined && { successorIdentity }),
+      fromConfiguration: from?.type === "integer" && from.value >= 0n ? from.value : null };
+  }
+  const member = (key: string) => {
+    const id = text(key);
+    if (!MEMBER_ID.test(id)) throw malformed(`invalid ${key} in pending_changes`, command);
+    return id;
+  };
+  return { kind, state, memberId: member("member_id"), identity: identityOf(fields, "identity", command),
+    ...(kind === "replace" && { successorId: member("successor_id"), successorIdentity: identityOf(fields, "successor_identity", command) }),
+    fromConfiguration: from === undefined ? null : nullable(from, "from_configuration", command) };
 }
 
 export function parseLeadershipTransfer(reply: ChunkReply, command: string): ChunkLeadershipTransfer {

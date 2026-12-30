@@ -159,6 +159,7 @@ export type {
   ChunkReplicationChunk,
   ChunkReplicationGroup,
   ChunkReplicationGroupInfo,
+  ChunkReplicationChange,
   ChunkReplicationProgress,
   ChunkReplicationGroupOptions,
   ChunkMemberChangeOptions,

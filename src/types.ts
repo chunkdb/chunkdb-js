@@ -202,6 +202,41 @@ export interface ChunkReplicationProgress {
   /** The last entry that the tables of the member had in its last answer. */
   appliedIndex: bigint;
   needsSnapshot: boolean;
+  /**
+   * Those of the member's program, as it last reported them to this leader. Null if it has not.
+   * Absent on an earlier server.
+   */
+  entryVersion?: bigint | null;
+  knownFeatures?: bigint | null;
+}
+
+/** A change of the members that is not complete. */
+export interface ChunkReplicationChange {
+  /**
+   * `join`: a server becomes a learner. `add`: a learner gets a vote. `remove`: a member leaves.
+   * `replace`: a vote moves to another member. Later servers can report other kinds.
+   */
+  kind: "join" | "add" | "remove" | "replace" | (string & {});
+  /**
+   * `proposed`: the first log entry of the change is not committed. `joint`: a write needs a majority
+   * of `voters` and one of `incomingVoters`. `waiting`: the successor still catches up.
+   * Later servers can report other states.
+   */
+  state: "proposed" | "joint" | "waiting" | (string & {});
+  /**
+   * The member that the change is about, for `replace` the one that loses its vote. Only a kind that
+   * this client does not know can lack it.
+   */
+  memberId?: string;
+  identity?: string;
+  /** For `replace`: the member that gets the vote. */
+  successorId?: string;
+  successorIdentity?: string;
+  /**
+   * The `configurationIndex` before the change. Compare it with your `atConfiguration`. Null if the
+   * leader does not know it any more.
+   */
+  fromConfiguration: bigint | null;
 }
 
 /** SHOW REPLICATION GROUP. Optional fields are absent if the server does not report them. */
@@ -226,13 +261,29 @@ export type ChunkReplicationGroup =
       progress?: ChunkReplicationProgress[];
       /** On the leader: how many voters can fail now before writes stop. */
       failuresTolerated?: number;
+      /** On the leader: the changes of the members that are not complete, an empty array if there is none. */
+      pendingChanges?: ChunkReplicationChange[];
+      /** The newest kind of log entry that the program of this member can store, and the feature bits that it can open. */
+      entryVersion?: bigint;
+      knownFeatures?: bigint;
+      /**
+       * What the log and the directory of this member need. A program can take over the directory if its
+       * `entryVersion` is not below `logEntryVersion` and its `knownFeatures` have every bit of `logFeatures`.
+       */
+      logEntryVersion?: bigint;
+      logFeatures?: bigint;
+      /**
+       * A digest of each peer secret that this member accepts, first the one that it sends. Reported only
+       * to a user with ADMIN on `*`. Empty if the member cannot read its file.
+       */
+      peerSecretDigests?: string[];
       /** Member ID, an empty string without a vote, or the identity of a member that has left the group. */
       votedFor?: string;
     });
 
 export interface ChunkReplicationGroupOptions {
   /**
-   * Ask the leader, which alone reports `progress`, `joining` and `failuresTolerated`.
+   * Ask the leader, which alone reports `progress`, `joining`, `failuresTolerated` and `pendingChanges`.
    * A managed client finds it whatever the read preference. A direct client rejects unless its server leads.
    */
   leader?: boolean;

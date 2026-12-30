@@ -245,14 +245,24 @@ this server is in no group
 | `bootstrapped` | It is a member. |
 | `other` | A state that this client does not know. `reported` has its name. |
 
-In a managed group the read preference selects the server. `showReplicationGroup({ leader: true })` always asks the leader, which alone reports `progress`, `joining` and `failuresTolerated`.
+In a managed group the read preference selects the server. `showReplicationGroup({ leader: true })` always asks the leader, which alone reports `progress`, `joining`, `failuresTolerated` and `pendingChanges`.
 
+```ts
+const group = await client.showReplicationGroup({ leader: true });
+if (group.state === "bootstrapped") {
+  for (const { kind, memberId, state } of group.pendingChanges ?? []) console.log(kind, memberId, state);
+}
+```
+
+- `pendingChanges` lists the changes of the members that are not complete. Stop no member while one of them has another state than `waiting`. The list is empty if there is none, and absent on another member or an earlier server. Later servers can report other kinds and states. `fromConfiguration` is the `configurationIndex` before the change, so you can recognize your own `atConfiguration`.
+- `entryVersion` and `knownFeatures` say what the program of a member knows, `logEntryVersion` and `logFeatures` what its log and directory need. Compare them on every member before you go back to an old program. All four are absent on an earlier server. [Meaning of the numbers](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/replication-group.md#versions-of-the-members)
+- `peerSecretDigests` has a digest of each peer secret that this member accepts, first the one that it sends. Members with the same secret show the same digest. Only a user with ADMIN on `*` gets it. An empty list means that the member cannot read its file.
 - `voters`, `incomingVoters` and `learners` are the committed members. Each entry has `memberId`, `identity` and `endpoint`. A removed member leaves the three lists at once.
 - `identity` names one data directory for good, so a member with a new disk has a new one. While a new member takes over the vote of another one, its entry has `replaces` with the identity of that voter, and both can have the same `memberId`. Use `identity` as the key.
 - `role` is `leader`, `follower`, `candidate`, `learner`, `joining`, `removed` or `fenced`. A `joining` member still copies its first directory and serves no data. Later servers can report other roles.
 - `joining` lists the servers that wait to replace the member with the same ID.
 - `failuresTolerated` is the number of voters that can fail now before writes stop.
-- Each entry of `progress` describes another member with `memberId`, `identity`, `connected`, `matchedIndex`, `appliedIndex` and `needsSnapshot`.
+- Each entry of `progress` describes another member with `memberId`, `identity`, `connected`, `matchedIndex`, `appliedIndex` and `needsSnapshot`, and with `entryVersion` and `knownFeatures`, which are null if the member has not told this leader.
 - `configurationIndex` rises with each committed change of the members. All indexes and terms are bigint values.
 - `votedFor` is a member ID, an empty string without a vote, or the identity of a member that has left.
 
