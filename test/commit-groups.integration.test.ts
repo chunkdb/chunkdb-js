@@ -34,6 +34,23 @@ test("area writes, request IDs and cross-table transactions against the server",
     await assert.rejects(client.setChunks([{ chunk: [5, 5], state }, { chunk: [-1, 0], state, ifAbsent: true }]),
       (error: unknown) => error instanceof ChunkVersionMismatchError && error.chunk?.join() === "-1,0");
 
+    if (features.includes("area_copy")) {
+      await client.createTable("plans", { columns, chunk: { width: 2, height: 2 } });
+      await client.createTable("built", { columns: [{ name: "owner", type: "u8", default: 3 }, ...columns], chunk: { width: 4, height: 4 } });
+      await client.setBlock(0, 0, { h: 1 }, { table: "plans" });
+      await client.setBlock(1, 0, { h: 500 }, { table: "plans" });
+      const copied = await client.copyArea({ blocks: [[0, 0], [2, 0]] }, [-5, 6], { from: "plans", into: "built", clearAbsent: true,
+        where: { text: "h > $1", args: [{ column: "h", value: 300 }] }, returning: {}, tag: Buffer.from("plan") });
+      assert.deepEqual([copied.chunks, copied.blocks, copied.rows], [1n, 1n, [{ x: -4n, y: 6n, values: { owner: 3, h: 500 } }]]);
+      await assert.rejects(client.copyArea({ cx: 0, cy: 0, radius: 0 }, [0, 0], { from: "built", into: "plans" }),
+        (error: unknown) => error instanceof ChunkInvalidArgumentError && error.reason === "incompatible_columns");
+      await client.transaction(async (tx) => {
+        const moved = await tx.moveArea({ cx: 0, cy: 0, radius: 0 }, [1, 0], { table: "plans" });
+        assert.deepEqual([moved.blocks, moved.versions], [3n, null]);
+      });
+      assert.deepEqual(await client.getBlock(2, 0, { table: "plans" }), { h: 500 });
+    }
+
     const id = randomUUID();
     const version = await client.setBlock(9, 9, { h: 1 }, { id, idRetries: 2 });
     assert.equal(await client.setBlock(9, 9, { h: 1 }, { id }), version);

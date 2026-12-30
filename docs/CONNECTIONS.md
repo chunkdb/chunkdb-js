@@ -227,7 +227,7 @@ On TLS 1.2 a server certificate signed with Ed25519 or Ed448 defines no binding,
 | `ChunkPermissionError` | Inspect `rights` and `rightsOn` for the required grants and their scope. |
 | `ChunkVersionMismatchError` | Re-read the chunk; `currentVersion` identifies its current state. After `setChunks`, `chunk` holds the coordinates of the chunk that refused. |
 | `ChunkSchemaMismatchError` | Re-read the schema; `currentSchemaVersion` identifies its current layout. |
-| `ChunkConflictError` | The transaction helper reruns its callback; inspect `reason`. |
+| `ChunkConflictError` | The transaction helper reruns its callback; inspect `reason`. After a single `copyArea` or `moveArea` nothing changed, so run the call again. |
 | `ChunkConditionFailedError` | Re-read state before deciding on another conditional write. |
 | `ChunkReturningDecodeError` | Inspect `applied`, `version` and `rawRows` before deciding what to do. Repeating an applied write can duplicate its effect. |
 | `ChunkBusyError`, `ChunkDiskFullError`, `ChunkRateLimitedError` | Back off before retrying; inspect `retryAfterMs` when present. |
