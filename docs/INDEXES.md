@@ -46,10 +46,14 @@ Filtered rectangles covering at most 16 chunk cells use coordinate scans. Larger
 
 `client.explain` has a method for each read by value, range or area, for scans and for aggregates. It takes the arguments of the read and resolves a `ChunkReadPlan` without reading a chunk. Pools and transactions have it too. It requires the `explain` feature advertised by HELLO.
 
-```ts
+```ts docs-check
 const plan = await client.explain.getBlocksByValue(where, { table: "world_js" });
 if (plan.refused) console.log(plan.reason, plan.detail);
-else console.log(plan.access, plan.index?.name, plan.residual);
+else console.log(plan.access, plan.index?.name);
+```
+
+```output
+index by_id
 ```
 
 - `access` is `index` or `scan`. `reason` and `detail` say why a read scans.
