@@ -5,6 +5,7 @@ export { ChunkResumableWatch } from "./resumable-watch.js";
 export { ChunkAreaChunk, ChunkAreaSubscription } from "./area-subscription.js";
 export { ChunkRowMapper, type ChunkMapFormOptions, type ChunkMappedChunk, type ChunkMappedRow, type ChunkRowColumns, type ChunkRowColumnType, type ChunkRowDescription } from "./row-mapper.js";
 export { ChunkExpr, expr } from "./conditions.js";
+export { afterLatest, afterPosition } from "./read-positions.js";
 export { emptyChunk } from "./chunk-form.js";
 export {
   ChunkAreaCacheError,
@@ -71,6 +72,7 @@ export { scramVerifier } from "./scram.js";
 export type {
   ChunkAddress,
   ChunkManagedGroupOptions,
+  ChunkReadPosition,
   ChunkReadPreference,
   ChunkConnectionInfo,
   ChunkConnectionProgress,

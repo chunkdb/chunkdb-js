@@ -163,3 +163,30 @@ test("a statement is one line followed by its parameter frames", () => {
   assert.throws(() => encodeStatement("PING\r\nDROP TABLE t"), /one line/);
   assert.throws(() => encodeStatement("GET BLOCK 0 0 FROM t\n"), /one line/);
 });
+
+test("an attribute can precede every reply form and arrive in pieces", () => {
+  const attribute = "|2\r\n$8\r\nposition\r\n$1\r\nx\r\n+later\r\n*2\r\n_\r\n#t\r\n";
+  const limits: ReplyLimits = { maxBytes: 32, maxAreaChunks: 4 };
+  for (const reply of ["+OK\r\n", "-ERR BUSY full\r\n", ":1\r\n", "(18446744073709551615\r\n", ",1.5\r\n", "#t\r\n", "_\r\n",
+    "$2\r\nab\r\n", "*1\r\n:1\r\n", "%1\r\n+a\r\n:1\r\n", ">1\r\n+change\r\n"]) {
+    const plain = parseReply(Buffer.from(reply))!.reply;
+    assert.deepEqual(parseReply(Buffer.from(attribute + reply)), { reply: plain, bytesConsumed: attribute.length + reply.length });
+    for (const bound of [undefined, limits]) {
+      const reader = new ReplyReader();
+      const wire = Buffer.from(attribute + reply + reply);
+      const seen: Array<[ChunkReply, number]> = [];
+      for (const byte of wire) {
+        reader.push(Buffer.from([byte]));
+        const next = reader.next(bound);
+        if (next !== null) seen.push([next, reader.attribute?.length ?? 0]);
+      }
+      assert.deepEqual(seen, [[plain, 2], [plain, 0]], reply);
+    }
+  }
+  const bounded = new ReplyReader();
+  bounded.push(Buffer.from(`${attribute}$40\r\n${"a".repeat(40)}\r\n`));
+  assert.throws(() => bounded.next(limits), ChunkProtocolError);
+  for (const bad of ["|-1\r\n+OK\r\n", "|1\r\n+a\r\n-ERR BUSY\r\n+OK\r\n", "|0\r\n|0\r\n+OK\r\n", "*1\r\n|0\r\n:1\r\n", "|1\r\n+a\r\n$70000\r\n", "|99999999\r\n"]) {
+    assert.throws(() => parseReply(Buffer.from(bad)), ChunkProtocolError, bad);
+  }
+});

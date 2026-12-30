@@ -74,6 +74,7 @@ A chunk version identifies committed state and orders writes within the same tab
 | `createSlot(table, name, slotOptions?)`, `dropSlot(table, name, { ifExists?, ifEpoch? }?)`, `listSlots(table?, prefix?)` | slot administration / `ChunkSlot[]` |
 | `enableFeature(name)`, `showStatus()` | feature activation with ADMIN on `*` / [server status](PROTOCOL.md#explicit-features) with MONITOR or ADMIN on `*` |
 | `showReplicationGroup()` | `ChunkReplicationGroup` with local membership and election state when available. Requires MONITOR or ADMIN on `*`. [Fields](CONNECTIONS.md#managed-replication) and [group discovery](CONNECTIONS.md#managed-replication-groups) |
+| `readPosition()` | `{ text, index, groupId }` of the highest position seen, or `undefined`. `afterPosition(text, fn)` and `afterLatest(fn)` make the reads of `fn` require a state. [Read your own writes](CONNECTIONS.md#read-your-own-writes) |
 | `addReplicationMember(id)`, `removeReplicationMember(id)` | [change the voters of a group](CONNECTIONS.md#managed-replication) with ADMIN on `*` |
 | `execute(statement, parameters?)` | `ChunkReply` |
 | `ping()`, `flushWal()`, `metrics()` | `"PONG"` / durable prior WAL writes / Prometheus text |
