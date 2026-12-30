@@ -1,4 +1,5 @@
 import test from "node:test";
+import { inspect } from "node:util";
 import assert from "node:assert/strict";
 import net from "node:net";
 import { once } from "node:events";
@@ -169,7 +170,7 @@ test("a user without a password fails before connecting", async () => {
     await assert.rejects(client.connect(), (error: unknown) => {
       assert.ok(error instanceof ChunkConnectionError);
       assert.equal(error.phase, "connect");
-      assert.match(error.message, /names user admin without a password; use chunk:\/\/admin:PASSWORD@host:4242\/ or the password option/);
+      assert.match(error.message, /names a user without a password; use chunk:\/\/USER:PASSWORD@host:4242\/ or the password option/);
       return true;
     });
     assert.equal(connections, 0);
@@ -186,6 +187,7 @@ test("connectUri refuses a missing URI instead of using the defaults", async () 
     return true;
   });
   await assert.rejects(connectUri(""), /got an empty string/);
+  await assert.rejects(connectUri(new URL("chunk://bot:secret@h/") as unknown as string), (error) => !inspect(error).includes("secret"));
 });
 
 test("a connection lost after a request was written reports an unknown outcome", async () => {

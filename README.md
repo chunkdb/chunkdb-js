@@ -98,5 +98,6 @@ Reads default to the leader. Use `managedGroup: { readPreference: "any" }` to re
 - [Tables](https://github.com/chunkdb/chunkdb-js/blob/main/docs/TABLES.md) and [migrations](https://github.com/chunkdb/chunkdb-js/blob/main/docs/MIGRATIONS.md).
 - [Values, chunks and areas](https://github.com/chunkdb/chunkdb-js/blob/main/docs/VALUES.md), [typed rows](https://github.com/chunkdb/chunkdb-js/blob/main/docs/VALUES.md#typed-rows) and [aggregates](https://github.com/chunkdb/chunkdb-js/blob/main/docs/AGGREGATES.md).
 - [Transactions](https://github.com/chunkdb/chunkdb-js/blob/main/docs/TRANSACTIONS.md) and [users](https://github.com/chunkdb/chunkdb-js/blob/main/docs/USERS.md).
+- [Area subscriptions](https://github.com/chunkdb/chunkdb-js/blob/main/docs/AREA_SUBSCRIPTIONS.md) load an area and follow its changes, also while it [moves with a player](https://github.com/chunkdb/chunkdb-js/blob/main/examples/moving-player.ts).
 - [Change feed](https://github.com/chunkdb/chunkdb-js/blob/main/docs/CHANGE_FEED.md), [durable slots](https://github.com/chunkdb/chunkdb-js/blob/main/docs/SLOTS.md) and [backup](https://github.com/chunkdb/chunkdb-js/blob/main/docs/BACKUP.md).
 - [API reference](https://github.com/chunkdb/chunkdb-js/blob/main/docs/API.md) and [server compatibility](https://github.com/chunkdb/chunkdb/blob/main/docs/COMPATIBILITY.md).

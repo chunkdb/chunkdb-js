@@ -8,6 +8,7 @@ import { managedGroup } from "./managed-group.js";
 import { copyAreaPageArguments } from "./area-page.js";
 import { scanAllChunks, scanAllChunks3D } from "./chunk-scan.js";
 import type { ChunkWatch } from "./watch.js";
+import type { ChunkAreaSubscription } from "./area-subscription.js";
 import type { ChunkResumableWatch } from "./resumable-watch.js";
 import { ChunkRowMapper, kRowLayout, type ChunkRowDescription } from "./row-mapper.js";
 import type { ChunkParameter, ChunkReply } from "./protocol.js";
@@ -111,6 +112,7 @@ import type {
   ChunkResumableReplicationWatchOptions,
   ChunkResumableWatchOptions,
   ChunkResumableWatchPositionOptions,
+  ChunkAreaSubscriptionOptions,
 } from "./types.js";
 
 interface ResolvedPoolOptions {
@@ -345,6 +347,12 @@ export class ChunkPool {
   watchResumable(table: string, options: ChunkResumableWatchOptions = {}): Promise<ChunkResumableWatch> {
     if (this.closing) return Promise.reject(new ChunkConnectionError("pool is closing", { phase: "connect" }));
     return new ChunkClient(this.clientOptions).watchResumable(table, options);
+  }
+
+  /** A dedicated area subscription, independent of pooled leases; close it separately. */
+  subscribeArea(table: string, options: ChunkAreaSubscriptionOptions): Promise<ChunkAreaSubscription> {
+    if (this.closing) return Promise.reject(new ChunkConnectionError("pool is closing", { phase: "connect" }));
+    return new ChunkClient(this.clientOptions).subscribeArea(table, options);
   }
 
   /** Forgets cached schemas on every pooled connection. */

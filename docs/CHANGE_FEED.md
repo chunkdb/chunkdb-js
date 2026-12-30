@@ -25,6 +25,8 @@ try {
 { id: 7, light: 9 }
 ```
 
+To keep a copy of an area, use [`subscribeArea`](AREA_SUBSCRIPTIONS.md): it loads the present chunks and follows them.
+
 Pass `areas` (or `areas3D`) with up to 64 inclusive chunk boxes to keep changes inside any of them; a watch without a slot accepts several areas.
 
 ## Guarantees

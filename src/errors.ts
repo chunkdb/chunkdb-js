@@ -125,6 +125,14 @@ export class ChunkTimeoutError extends ChunkError {}
 
 export class ChunkProtocolError extends ChunkError {}
 
+/** The chunks of an area subscription take more memory than `maxCacheBytes`. */
+export class ChunkAreaCacheError extends ChunkError {
+  constructor(readonly bytes: number, readonly maxCacheBytes: number) {
+    super(`the area needs at least ${bytes} bytes, above maxCacheBytes ${maxCacheBytes}; subscribe to a smaller area or raise the limit`,
+      { phase: "response", command: "SCAN CHUNKS" });
+  }
+}
+
 /** The server confirmed the statement outcome, but its RETURNING rows could not be decoded. */
 export class ChunkReturningDecodeError extends ChunkProtocolError {
   constructor(command: string, readonly applied: boolean, readonly version: bigint | null,

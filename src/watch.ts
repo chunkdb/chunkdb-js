@@ -27,6 +27,8 @@ import { ChunkBits, checkChannel, checkInt64Coordinate, checkName, requestError,
 // Internal stream access; ordinary operations never switch their connection to WATCH.
 export const kWatchStream = Symbol("watchStream");
 export const kWatchSibling = Symbol("watchSibling");
+export const kWatchPeer = Symbol("watchPeer");
+export const kWatchSession = Symbol("watchSession");
 export const kWatchSlotFloors = Symbol("watchSlotFloors");
 export const kWatchPause = Symbol("watchPause");
 export const kWatchAck = Symbol("watchAck");
@@ -432,7 +434,7 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
   }
 
   /** @internal */
-  async [kWatchArea](areas: ChunkWatchAreas, accepted?: (position: ChunkPosition) => void): Promise<ChunkPosition> {
+  async [kWatchArea](areas: ChunkWatchAreas, accepted?: (position: ChunkPosition) => void, reached?: () => void): Promise<ChunkPosition> {
     if (this.failure !== null) throw this.failure;
     if (this.closing || this.ended) throw new ChunkConnectionError("watch is closed", { phase: "request", command: "WATCH AREA" });
     if (this.slot) throw requestError("a slot watch keeps the areas of its slot", "WATCH AREA");
@@ -445,17 +447,21 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
     let cut: ChunkPosition | undefined;
     await this.stream[kWatchArea](`WATCH${clause}`, (reply) => {
       cut = parsePosition(reply, "WATCH");
-      if (accepted !== undefined && !this.closing && !this.ended) {
-        accepted(cut);
+      if ((accepted ?? reached) !== undefined && !this.closing && !this.ended) {
+        accepted?.(cut);
         this.queuedAreaCuts += 1;
-        this.receive(() => { this.queuedAreaCuts -= 1; });
+        // Runs when next() has returned every push of the old areas.
+        this.receive(() => { this.queuedAreaCuts -= 1; reached?.(); });
       }
-    });
+    }, reached !== undefined);
     return cut!;
   }
 
   /** @internal */
   [kWatchProjection](): WatchProjection | undefined { return this.projection; }
+
+  /** @internal The stream's client. Its sibling reads from the same server. */
+  [kWatchSession](): ChunkClient { return this.stream; }
 
   /**
    * Drains earlier pushes; for slots, UNWATCH persists accepted ACKs before OK.

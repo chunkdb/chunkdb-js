@@ -100,8 +100,10 @@ export function checkChannel(channel: string, clause: string, command: string): 
   return channel;
 }
 
+export function isName(name: unknown): name is string { return typeof name === "string" && NAME.test(name); }
+
 export function checkName(name: string, what: string): string {
-  if (typeof name !== "string" || !NAME.test(name)) {
+  if (!isName(name)) {
     throw requestError(`${what} must match [a-z_][a-z0-9_]*, got ${JSON.stringify(name)}`);
   }
   return name;
