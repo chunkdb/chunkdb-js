@@ -1,4 +1,3 @@
-import { createHmac, randomBytes } from "node:crypto";
 import timers from "node:timers/promises";
 import { ChunkAuthError, ChunkBusyError, ChunkConnectionError, ChunkInternalError, ChunkInvalidArgumentError, ChunkProtocolError, ChunkRateLimitedError } from "./errors.js";
 import { unavailableEndpoint } from "./primary-discovery.js";
@@ -14,6 +13,7 @@ type Open = (address: Endpoint, inspect: Inspect, accepted: (info: ChunkServerIn
 // How long a refused login does not go to the same address again. A server bans
 // an address that fails too often. A member that has joined meanwhile and leads
 // is asked before that.
+const MAX_LOGINS = 16;
 const REFUSAL_MEMORY_MS = 10_000;
 interface Refusal { at: number; term: bigint; error: ChunkAuthError; address: Endpoint }
 
@@ -106,9 +106,8 @@ export class ManagedGroup {
   private leader?: string;
   /** Where the members say that the leader of `term` is. */
   private leaderAddress?: string;
-  /** The answers to each user and password that the clients of the group log in with, by a digest under a random secret. */
-  private readonly secret = randomBytes(32);
-  private readonly logins = new Map<string, Logins>();
+  /** The answers to each user and password that the clients of the group log in with, the latest last. */
+  private readonly logins: { user: string; password: string; logins: Logins }[] = [];
   generation = 0;
 
   constructor(options: ChunkManagedGroupOptions) {
@@ -201,9 +200,12 @@ export class ManagedGroup {
 
   private loginsOf(credentials: Credentials): Logins {
     const { user, password } = credentials();
-    const id = createHmac("sha256", this.secret).update(JSON.stringify([user, password])).digest("base64");
-    let logins = this.logins.get(id);
-    if (logins === undefined) this.logins.set(id, logins = new Logins());
+    const known = this.logins.find((entry) => entry.user === user && entry.password === password);
+    if (known !== undefined) return known.logins;
+    const logins = new Logins();
+    this.logins.push({ user, password, logins });
+    // A client that changes its password often does not fill the memory.
+    if (this.logins.length > MAX_LOGINS) this.logins.shift();
     return logins;
   }
 
