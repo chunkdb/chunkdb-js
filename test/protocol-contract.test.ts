@@ -1224,7 +1224,9 @@ test("resumable replication reuses learned dimensions only for the same epoch", 
 
 test("managed HELLO and SHOW REPLICATION GROUP retain fences, identities, voters and exact optional positions", async () => {
   const fences = { writes_fenced: { type: "boolean", value: true }, elections_fenced: { type: "boolean", value: true } } as const;
-  const pending = { state: bulk("bootstrap_required"), ...fences };
+  const waits = { memberId: "west", endpoint: "chunks://west.example:4242/", reason: "peer_unreachable" };
+  const waiting = { state: bulk("waiting"), ...fences, member_id: bulk(waits.memberId), endpoint: bulk(waits.endpoint), reason: bulk(waits.reason) };
+  const detail = "chunks://east.example:4242/ does not answer";
   const identity = { groupId: EPOCH, memberId: "east", identity: "1".repeat(32), genesis: "a".repeat(64), configurationIndex: (1n << 64n) - 1n };
   const active = { state: bulk("bootstrapped"), ...fences, group_id: bulk(identity.groupId), member_id: bulk(identity.memberId),
     identity: bulk(identity.identity), genesis: bulk(identity.genesis), configuration_index: integer(identity.configurationIndex) };
@@ -1235,7 +1237,10 @@ test("managed HELLO and SHOW REPLICATION GROUP retain fences, identities, voters
   const group = { state: "bootstrapped", ...auto, ...identity };
   for (const [login, shown, expectedLogin, expected] of [
     [undefined, map({ state: bulk("standalone") }), undefined, { state: "standalone" }],
-    [map(pending), map({ ...pending, voters: array() }), { state: "bootstrap_required", ...auto }, { state: "bootstrap_required", ...auto, voters: [] }],
+    [map(waiting), map({ ...waiting, detail: bulk(detail), later: array() }), { state: "waiting", ...waits }, { state: "waiting", ...waits, detail }],
+    [map({ ...waiting, state: bulk("joining") }), map({ state: bulk("joining"), ...fences }), { state: "joining", ...waits }, { state: "joining" }],
+    [map({ state: bulk("later_state") }), map({ state: bulk("later_state"), reason: bulk("later") }),
+      { state: "other", reported: "later_state" }, { state: "other", reported: "later_state", reason: "later" }],
     [map(active), map({ ...active, voters }), group, { ...group, voters: [voter] }],
     [map(active), map({ ...active, voters, commit_term: integer(commitTerm), commit_index: integer(commitIndex) }), group,
       { ...group, voters: [voter], commitTerm, commitIndex }],
@@ -1255,8 +1260,8 @@ test("managed HELLO and SHOW REPLICATION GROUP retain fences, identities, voters
       assert.deepEqual(await pool.showReplicationGroup(), expected);
     } finally { await pool.close(); await client.close(); await server.close(); }
   }
-  for (const invalid of [map({ state: bulk("unknown") }), map({ ...active, genesis: bulk("bad") }), map({ ...active, identity: bulk("east") }),
-    map({ ...active, configuration_index: integer(0n) }), map({ ...pending, writes_fenced: integer(1n) })]) {
+  for (const invalid of [map({ state: integer(1n) }), map({ ...active, genesis: bulk("bad") }), map({ ...active, identity: bulk("east") }),
+    map({ ...active, configuration_index: integer(0n) }), map({ ...active, writes_fenced: integer(1n) }), map({ ...waiting, reason: integer(1n) })]) {
     assert.throws(() => parseServerInfo(addFields(parsed(FAKE_HELLO), { replication: map({
       role: bulk("unknown"), read_only: { type: "boolean", value: true }, group: invalid,
     }) })), ChunkProtocolError);

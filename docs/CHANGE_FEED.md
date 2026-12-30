@@ -90,7 +90,7 @@ A transaction that wrote several tables sends one event on the watch of each tab
 
 ## Resume
 
-With [managed group discovery](CONNECTIONS.md#managed-replication-groups), a resumable watch reconnects only to its original member while that member serves as leader. A member change raises `ChunkProtocolError` before the client transfers a cursor or ACK. Check the new source and open a new watch.
+With [managed group discovery](CONNECTIONS.md#managed-replication-groups), a resumable watch without a slot reconnects only to its original member while that member serves as leader. A member change raises `ChunkProtocolError` before the client transfers a cursor. Check the new source and open a new watch. A watch of a slot [follows the leader](SLOTS.md#follow-the-leader-of-a-group).
 
 `start` reports the first attachment. Each connection checks event epochs against its own start and accepts an ordinary `resync` into the table's current epoch.
 

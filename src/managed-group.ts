@@ -12,6 +12,12 @@ type Open = (address: Endpoint, inspect: Inspect) => Promise<ChunkServerInfo | n
 export const SHOW_GROUP = "SHOW REPLICATION GROUP";
 export const LEADER_REFUSALS = new Set(["not_leader", "stale_term", "no_quorum"]);
 
+/** A statement that this member did not run and that the next leader, or a new session, can take. */
+export function refusedByLeader(error: unknown): boolean {
+  return error instanceof ChunkInvalidArgumentError && error.reason !== undefined && LEADER_REFUSALS.has(error.reason) &&
+    (error.keys.applied === undefined || error.keys.applied === "false");
+}
+
 function invalid(message: string): never {
   throw new ChunkProtocolError(message, { phase: "protocol", command: SHOW_GROUP });
 }
@@ -109,6 +115,8 @@ export class ManagedGroup {
   observe(hello: Identity, status: Status): boolean {
     if (hello.identity !== status.identity || hello.memberId !== status.memberId) return invalid("member identity mismatch between HELLO and SHOW");
     this.observeIdentity(status, SHOW_GROUP);
+    // It does not have the log of the group yet, so its lists say nothing.
+    if (status.role === "joining") return false;
     // Joint configurations can list a member in both voter sets, and a
     // replacement can share the ID and the endpoint of the voter it replaces.
     const members = new Map<string, Endpoint>();
@@ -138,7 +146,6 @@ export class ManagedGroup {
   }
 
   private rank(status: Status, route: ChunkReadPreference): number {
-    if (status.role === undefined && route === "any") return 1;
     if (status.electionsFenced) return 0;
     if (status.role === "leader" && !status.writesFenced && route !== "follower") return 1;
     if ((status.role === "follower" || status.role === "learner") && route !== "leader") {

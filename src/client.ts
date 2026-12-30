@@ -49,18 +49,18 @@ import { ChunkDecodeLimitError, checkDecodedChunkCells, checkScale, decodeSectio
 import { captureAreaPage, decodeAreaPage, rawAreaReplyOptions, type AreaPageRequest } from "./area-page.js";
 import { parseSectionedForm } from "./chunk-sections.js";
 import { checkRoutedStatement, statusShowsPrimary, unavailableEndpoint } from "./primary-discovery.js";
-import { LEADER_REFUSALS, managedGroup, SHOW_GROUP, type ManagedGroup } from "./managed-group.js";
+import { LEADER_REFUSALS, managedGroup, refusedByLeader, SHOW_GROUP, type ManagedGroup } from "./managed-group.js";
 import { decodeChunkScanPage, kScanForms, scanAllChunks, scanAllChunks3D, type ChunkScanFormEntry } from "./chunk-scan.js";
 import { BLOCK_LOOKUP, blockLookupOptions, blockRangeRequest, blockBounds, blockPointClause, blockPointsClause, decodeBlockLookup, decodeBlockPoints, decodeBlockRead } from "./block-lookup.js";
 import { ChunkExpr, encodeArgs, whereClause } from "./conditions.js";
 import { EXPLAIN, ExplainedRead, parseReadPlan } from "./explain.js";
 import { countParameters, encodeStatement, isWatchPushKind, MAX_WATCH_MESSAGE_BYTES, ReplyReader, type ChunkParameter, type ChunkReply, type ErrorReply, type PushReply, type ReplyLimits } from "./protocol.js";
-import { filterClause, ChunkWatch, kWatchAck, kWatchArea, kWatchPause, kWatchPeer, kWatchSibling, kWatchStream } from "./watch.js";
+import { filterClause, ChunkWatch, kWatchAck, kWatchArea, kWatchPause, kWatchPeer, kWatchRejoin, kWatchSibling, kWatchStream } from "./watch.js";
 import { ChunkAreaSubscription } from "./area-subscription.js";
 import { frameHead, replicationFrame } from "./replication.js";
 import { afterClause, askedRequirement, cutAfter, isRead, positionOf, READ_POSITIONS, ReadPositions, readRefusal, resolvePositionWait, type ReadRequirement } from "./read-positions.js";
 import { idRetriesOf, isUnknownOutcome, refusesNewId, repeatable, repeatPause, requestIdBytes, requestIdWindowMs } from "./request-id.js";
-import { ChunkResumableWatch } from "./resumable-watch.js";
+import { ChunkResumableWatch, untilMoved } from "./resumable-watch.js";
 import { ChunkRowMapper, kRowLayout, type ChunkRowDescription } from "./row-mapper.js";
 import { parseSlots, slotEpoch, slotName, slotOwner, slotPartitionCount } from "./slots.js";
 import {
@@ -96,7 +96,7 @@ import {
   type ScramFinal,
   type ScramLogin,
 } from "./scram.js";
-import { MEMBER_ID, int64Of, integerOf, isInt64, mapOf, parseDescribe, parsePosition, parseReplicationGroup, parseServerInfo, parseStatus, uint64Of, textOf, type TableLayout } from "./schema.js";
+import { MEMBER_ID, int64Of, integerOf, isInt64, mapOf, parseDescribe, parseLeadershipTransfer, parsePosition, parseReplicationGroup, parseServerInfo, parseStatus, uint64Of, textOf, type TableLayout } from "./schema.js";
 import { commitResult, commitVersion, parseAreaWrite, parseCommit, parseCommitRecord, parseWriteResult } from "./write-replies.js";
 import { DEFAULT_PORT, formatChunkUri, parseChunkUri, resolveAddresses, tableFromUriPath, type Endpoint } from "./uri.js";
 import type {
@@ -162,6 +162,10 @@ import type {
   ChunkAreaMetadata,
   ChunkStatus,
   ChunkReplicationGroup,
+  ChunkReplicationGroupOptions,
+  ChunkMemberChangeOptions,
+  ChunkReplaceMemberOptions,
+  ChunkLeadershipTransfer,
   ChunkArea,
   ChunkAreaEntry,
   ChunkAreaRawEntry,
@@ -339,6 +343,16 @@ const DEFAULT_PIPELINE_BYTES = 256 * 1024 * 1024;
 
 const RAW_TRANSACTION_END = /^[ \t]*(?:COMMIT|ROLLBACK)[ \t]*$/i;
 const RAW_KILL = /^[ \t]*KILL\b/i;
+const TRANSFER = /^[ \t]*ALTER[ \t]+REPLICATION[ \t]+GROUP[ \t]+TRANSFER[ \t]+LEADERSHIP\b/i;
+// Each repeat of a transfer without a name moves the leadership again.
+const LEAVES_LEADER = /^[ \t]*ALTER[ \t]+REPLICATION[ \t]+GROUP[ \t]+TRANSFER[ \t]+LEADERSHIP[ \t]*;?[ \t]*$/i;
+// Covers the handover of a server with the default limits.
+const TRANSFER_TIMEOUT_MS = 15_000;
+
+function memberLiteral(memberId: string, command: string): string {
+  if (typeof memberId !== "string" || !MEMBER_ID.test(memberId)) throw requestError("a member ID takes 1 through 64 lowercase letters, digits, _ or -", command);
+  return `'${memberId}'`;
+}
 // SHOW COMMIT resolves a write's outcome, which a lagging member may not know yet.
 const RAW_GROUP_READ = /^[ \t]*(?:GET|SHOW(?![ \t]+COMMIT\b)|SCAN|AGGREGATE|EXPLAIN|DESCRIBE|PING|BEGIN[ \t]+READ[ \t]+ONLY)\b/i;
 export const kPoolSchemaChanges = Symbol("poolSchemaChanges");
@@ -858,7 +872,8 @@ export class ChunkClient {
   private groupGeneration = 0;
   private groupReconnect = false;
   private groupLease = false;
-  private watchMember?: { id?: string };
+  // Pins a watch to the first member it reaches, unless it moves with the leader.
+  private watchMember?: { id?: string; moves: boolean };
   private groupReady?: Promise<void>;
   // Whether operations have overlapped since the pipeline was last empty.
   private pipelined = false;
@@ -1019,14 +1034,15 @@ export class ChunkClient {
     if (RAW_PEER_STATEMENT.test(statement)) return Promise.reject(unsupportedPeerStatement());
     const changed = schemaChanges(statement);
     if (changed !== null && this.poolLease === "shared") return Promise.reject(this.schemaLeaseError(commandOf(statement)));
-    return this.enqueue(async () => {
+    const operation = async () => {
       try {
         const command = commandOf(statement);
         return await this.run(statement, parameters, command);
       } finally {
         if (changed !== null) this.clearSchemaCache(changed === "*" ? undefined : changed);
       }
-    }, changed !== null || RAW_SESSION_STATEMENT.test(statement) || RAW_KILL.test(statement), RAW_GROUP_READ.test(statement), after);
+    };
+    return this.enqueue(LEAVES_LEADER.test(statement) ? this.onOneLeader(operation) : operation, changed !== null || RAW_SESSION_STATEMENT.test(statement) || RAW_KILL.test(statement), RAW_GROUP_READ.test(statement), after);
   }
 
   /** @internal The pool reserves schema mutations for its exclusive lease. */
@@ -1107,14 +1123,38 @@ export class ChunkClient {
   /** Changes on a dedicated connection with the same transport and login options. */
   watch(table: string, options: ChunkWatchOptions = {}): Promise<ChunkWatch> {
     if (this.disposed) return Promise.reject(new ChunkConnectionError("client is closed", { phase: "connect" }));
-    return ChunkWatch.open(this.watchFactory(table), table, options, undefined, "table", this.options.addresses !== undefined);
+    return this.openOnLeader(options.slot, () =>
+      ChunkWatch.open(this.watchFactory(table), table, options, undefined, "table", this.options.addresses !== undefined));
   }
 
-  /** Joins a durable slot group on a dedicated connection. */
-  watchSlotMember(table: string, slot: string, member: string, options: ChunkSlotMemberOptions): Promise<ChunkWatch> {
-    if (this.disposed) return Promise.reject(new ChunkConnectionError("client is closed", { phase: "connect" }));
-    return ChunkWatch.open(this.watchFactory(table), table, { ...options, slot },
-      undefined, "table", this.options.addresses !== undefined, { slot, member });
+  /**
+   * Joins a durable slot group on a dedicated connection. The watch ends with a `rebalance` event
+   * when its partitions change. In a managed group it also ends with it when the leader changes or
+   * the connection is lost. `rejoin()` on the watch then joins again.
+   */
+  async watchSlotMember(table: string, slot: string, member: string, options: ChunkSlotMemberOptions): Promise<ChunkWatch> {
+    if (this.disposed) throw new ChunkConnectionError("client is closed", { phase: "connect" });
+    const captured = { ...options, slot };
+    const moves = this.options.managedGroup ? { idle: 0 } : undefined;
+    const join = async (): Promise<ChunkWatch> => {
+      const watch = await ChunkWatch.open(this.watchFactory(table, moves !== undefined), table, captured,
+        undefined, "table", this.options.addresses !== undefined, { slot, member, moves });
+      // The same leader keeps the place of a lost member for one ACK timeout.
+      watch[kWatchRejoin] = (signal) => moves ? untilMoved(join, moves.idle, 30_000 + captured.ackTimeoutMs, signal) : join();
+      return watch;
+    };
+    return this.openOnLeader(slot, join);
+  }
+
+  // Only the leader of a group delivers a slot. Look for it once more after a
+  // refusal, as for a write.
+  private async openOnLeader<T>(slot: string | undefined, open: () => Promise<T>): Promise<T> {
+    try {
+      return await open();
+    } catch (error) {
+      if (slot === undefined || !this.options.managedGroup?.maxReconnectAttempts || !refusedByLeader(error)) throw error;
+      return open();
+    }
   }
 
   /** Catalog changes on a dedicated connection. */
@@ -1141,10 +1181,15 @@ export class ChunkClient {
     return ChunkResumableWatch.open(this.watchFactory(table), table, options, "replication");
   }
 
-  /** A dedicated watch that reattaches after connection loss. Close it separately. */
+  /**
+   * A dedicated watch that reattaches after connection loss. Close it separately.
+   * With a `slot` in a managed group it also moves to the next leader and then returns a `resumed` event.
+   */
   watchResumable(table: string, options: ChunkResumableWatchOptions = {}): Promise<ChunkResumableWatch> {
     if (this.disposed) return Promise.reject(new ChunkConnectionError("client is closed", { phase: "connect" }));
-    return ChunkResumableWatch.open(this.watchFactory(table), table, options, "table", this.options.addresses !== undefined);
+    const moves = this.options.managedGroup !== undefined && options.slot !== undefined;
+    return this.openOnLeader(options.slot, () =>
+      ChunkResumableWatch.open(this.watchFactory(table, moves), table, options, "table", this.options.addresses !== undefined, moves));
   }
 
   /**
@@ -1156,10 +1201,11 @@ export class ChunkClient {
     return ChunkAreaSubscription.open(() => this.watchFactory(table), table, options, this.options.addresses !== undefined);
   }
 
-  private watchFactory(table = this.options.table): () => ChunkClient {
+  private watchFactory(table = this.options.table, moves = false): () => ChunkClient {
     // The stream, any later schema lookups and all resume attempts belong
-    // to one member. Slot positions and catalog views can be member-local.
-    const member = this.options.managedGroup ? {} : undefined;
+    // to one member, because a catalog view can be member-local. A slot is on
+    // every member of a group, and its consumer moves with the leader.
+    const member = this.options.managedGroup ? { moves } : undefined;
     return () => {
       const { host, port, addresses, ...options } = this.options;
       const target = addresses === undefined ? { host, port } : { addresses };
@@ -1307,9 +1353,30 @@ export class ChunkClient {
     return this.enqueueRead(async () => parseStatus(await this.run("SHOW STATUS", [], "SHOW STATUS")));
   }
 
-  /** Current membership, fences and election state on the selected server. */
-  showReplicationGroup(): Promise<ChunkReplicationGroup> {
-    return this.enqueueRead(async () => {
+  /**
+   * Current membership, fences and election state on the selected server. A server
+   * that looks for its group answers too, with the state `waiting` or `joining`.
+   */
+  async showReplicationGroup(options: ChunkReplicationGroupOptions = {}): Promise<ChunkReplicationGroup> {
+    if (!options.leader) return this.readReplicationGroup();
+    const managed = this.options.managedGroup;
+    for (let attempt = 0; ; attempt++) {
+      const status = await this.readReplicationGroup(managed && "leader");
+      const role = status.state === "bootstrapped" ? status.role : undefined;
+      if (role === "leader") return status;
+      if (!managed || attempt === 1) {
+        const leader = status.state === "bootstrapped" ? status.leaderId : "";
+        throw new ChunkConnectionError(`this server does not lead its replication group; it reports "${leader ?? ""}" as the leader`, {
+          phase: "response", command: SHOW_GROUP,
+        });
+      }
+      // The leadership moved after the login of this session.
+      managed.invalidate(this.groupGeneration);
+    }
+  }
+
+  private readReplicationGroup(route?: ChunkReadPreference): Promise<ChunkReplicationGroup> {
+    const operation = async (): Promise<ChunkReplicationGroup> => {
       const reply = await this.run(SHOW_GROUP, [], SHOW_GROUP);
       const group = this.options.managedGroup, hello = this.info?.replication?.group;
       try {
@@ -1325,26 +1392,97 @@ export class ChunkClient {
         if (group && this.socket && error instanceof ChunkProtocolError) this.failSocket(this.socket, error);
         throw error;
       }
-    });
+    };
+    return route ? this.schedule(operation, false, true, undefined, route) : this.enqueueRead(operation);
   }
 
-  /** Makes a caught-up learner a voter of the replication group; requires ADMIN on `*`. */
-  addReplicationMember(memberId: string): Promise<void> {
-    return this.alterReplicationGroup("ADD", memberId);
+  /**
+   * Gives a learner of the replication group a vote. If it replaces a voter, that voter leaves in
+   * the same change. Requires ADMIN on `*`. After `OUTCOME_UNKNOWN` with stage
+   * `replication_membership` look at `showReplicationGroup({ leader: true })` before another
+   * change, or repeat a change that has `atConfiguration`.
+   */
+  addReplicationMember(memberId: string, options: ChunkMemberChangeOptions = {}): Promise<void> {
+    return this.alterReplicationGroup("ADD", memberId, options);
   }
 
-  /** Removes a voter from the replication group for good; requires ADMIN on `*`. */
-  removeReplicationMember(memberId: string): Promise<void> {
-    return this.alterReplicationGroup("REMOVE", memberId);
+  /**
+   * Takes a voter or a learner out of the replication group for good; requires ADMIN on `*`.
+   * The leader does not remove itself: call `transferReplicationLeadership` first.
+   */
+  removeReplicationMember(memberId: string, options: ChunkMemberChangeOptions = {}): Promise<void> {
+    return this.alterReplicationGroup("REMOVE", memberId, options);
   }
 
-  private alterReplicationGroup(change: "ADD" | "REMOVE", memberId: string): Promise<void> {
+  /**
+   * Replaces a voter; requires ADMIN on `*`. A `successor` is a learner that has caught up. It takes
+   * the vote in one step, and the old member leaves. Without it the leader admits the server that
+   * waits under the same ID, which copies the data first. The old member must be away then.
+   */
+  replaceReplicationMember(memberId: string, options: ChunkReplaceMemberOptions = {}): Promise<void> {
+    return this.alterReplicationGroup("REPLACE", memberId, options, options.successor);
+  }
+
+  private alterReplicationGroup(change: "ADD" | "REMOVE" | "REPLACE", memberId: string, options: ChunkMemberChangeOptions, successor?: string): Promise<void> {
     const command = "ALTER REPLICATION GROUP";
     return this.enqueue(async () => {
-      if (typeof memberId !== "string" || !MEMBER_ID.test(memberId)) throw requestError("a member ID takes 1 through 64 lowercase letters, digits, _ or -", command);
+      let statement = `${command} ${change} MEMBER ${memberLiteral(memberId, command)}`;
+      if (successor !== undefined) {
+        if (successor === memberId) throw requestError("the successor is the member itself", command);
+        statement += ` WITH ${memberLiteral(successor, command)}`;
+      }
+      const index = options.atConfiguration;
+      if (index !== undefined) {
+        if (typeof index !== "bigint" || index < 1n || index >= 1n << 64n) throw requestError("atConfiguration takes the configurationIndex of a member", command);
+        statement += ` AT CONFIGURATION ${index}`;
+      }
       await this.requireFeature("quorum_failover", command);
-      expectOk(await this.run(`${command} ${change} MEMBER '${memberId}'`, [], command), command);
+      expectOk(await this.run(statement, [], command), command);
     });
+  }
+
+  /**
+   * Lets another voter lead and resolves once it is elected; requires ADMIN on `*`. No acknowledged
+   * write is lost. The call has at least 15 seconds, also with a lower `commandTimeoutMs`.
+   *
+   * It is safe to repeat a transfer to a named member, also after a lost reply or `OUTCOME_UNKNOWN`
+   * with stage `replication_transfer`: a member that already leads answers with the same result.
+   * Without a name the leader chooses the voter that has the most of the log. Do not repeat that
+   * blindly, because each repeat moves the leadership again. The client sends it again after a
+   * refusal only if the same member still leads.
+   */
+  transferReplicationLeadership(memberId?: string): Promise<ChunkLeadershipTransfer> {
+    const command = "ALTER REPLICATION GROUP";
+    const operation = async (): Promise<ChunkLeadershipTransfer> => {
+      const target = memberId === undefined ? "" : ` TO ${memberLiteral(memberId, command)}`;
+      await this.requireFeature("quorum_failover", command);
+      const transfer = parseLeadershipTransfer(await this.run(`${command} TRANSFER LEADERSHIP${target}`, [], command), command);
+      const group = this.info?.replication?.group;
+      // The next write asks the new leader at once instead of being refused.
+      if (group?.state === "bootstrapped" && group.memberId !== transfer.leaderId) this.options.managedGroup?.invalidate(this.groupGeneration);
+      return transfer;
+    };
+    return this.enqueue(memberId === undefined ? this.onOneLeader(operation) : operation);
+  }
+
+  // Runs a transfer that names no member. After a refusal it can run again on
+  // the same member, but never on the next leader, which would lose the
+  // leadership for no reason.
+  private onOneLeader<T>(operation: () => Promise<T>): () => Promise<T> {
+    let first: string | undefined;
+    let refusal: unknown;
+    return async () => {
+      const group = this.info?.replication?.group;
+      const identity = group?.state === "bootstrapped" ? group.identity : undefined;
+      if (first !== undefined && first !== identity) throw refusal;
+      first = identity;
+      try {
+        return await operation();
+      } catch (error) {
+        refusal = error;
+        throw error;
+      }
+    };
   }
 
   /** Creates a durable slot; requires ADMIN on the table. */
@@ -3518,7 +3656,14 @@ export class ChunkClient {
       return await group.discover(seeds, this.groupRoute, this.groupReconnect, controller.signal, (address, inspect) =>
         this.openCandidate(address, async (socket, info) => {
           const hello = info.replication?.group;
-          if (!info.features?.includes("quorum_failover") || hello?.state !== "bootstrapped") return false;
+          if (!info.features?.includes("quorum_failover") || hello === undefined) return false;
+          if (hello.state !== "bootstrapped") {
+            // A server that looks for its group must not hide the members.
+            const state = hello.state === "other" ? hello.reported : hello.state;
+            throw new ChunkConnectionError(`${address.host}:${address.port} is in no replication group: state ${state}, reason ${"reason" in hello ? hello.reason : "none"}`, {
+              phase: "connect", command: "HELLO",
+            });
+          }
           this.checkPositions(info);
           group.observeIdentity(hello, "HELLO");
           const reply = await this.handshake(socket, SHOW_GROUP, [], SHOW_GROUP);
@@ -3536,7 +3681,7 @@ export class ChunkClient {
             phase: "protocol", command: SHOW_GROUP,
           });
           if (!inspect(hello, status)) return false;
-          if (this.watchMember) {
+          if (this.watchMember && !this.watchMember.moves) {
             this.watchMember.id ??= hello.identity;
             if (this.watchMember.id !== hello.identity) {
               throw new ChunkProtocolError(`WATCH member changed to ${hello.memberId} with identity ${hello.identity}. Open a new watch`, {
@@ -4012,12 +4157,13 @@ export class ChunkClient {
       if (areaShape === undefined) { const raw = rawAreaReplyOptions(statement); areaShape = raw.shape; areaLimit = raw.limit; }
       replyLimits = this.areaReplyLimits(areaShape, areaLimit);
     }
-    onConnection?.(socket, performance.now() + this.options.commandTimeoutMs);
+    const timeoutMs = TRANSFER.test(statement) ? Math.max(this.options.commandTimeoutMs, TRANSFER_TIMEOUT_MS) : this.options.commandTimeoutMs;
+    onConnection?.(socket, performance.now() + timeoutMs);
     // Before COMMIT a transaction's statements roll back with the connection.
     const mayApply = command === "COMMIT" || (tx === undefined && this.rawTransaction === null && command !== "BEGIN");
     const write = mayApply && !isRead(command);
     const written = this.writeRequest(socket, wire, command, mayApply,
-      this.watchAreaTimer === undefined ? this.options.commandTimeoutMs : undefined, replyLimits, endsRawTransaction);
+      this.watchAreaTimer === undefined ? timeoutMs : undefined, replyLimits, endsRawTransaction);
     const replyPromise = this.positions.carry && (write || latest) ? this.positions.follow(written, write) : written;
     if (main && turn?.release !== undefined) {
       turn.release();
@@ -4104,7 +4250,10 @@ export class ChunkClient {
         continue;
       }
       const reason = reply.type === "error" ? parseErrorFields(reply.message).keys.reason : undefined;
-      const terminal = reply.type === "error" && closesConnection(reply.code, reason);
+      // not_leader ends an open slot watch. No ACK is refused with it.
+      const moved = this.watchStarted && reply.type === "error" && reply.code === "INVALID_ARGUMENT" && reason === "not_leader";
+      if (moved) this.options.managedGroup?.invalidate(this.groupGeneration);
+      const terminal = reply.type === "error" && (moved || closesConnection(reply.code, reason));
       if (reply.type === "error" && !terminal && this.unconfirmedWatchAcks > 0 && this.watchAckError !== null &&
           (reply.code === "INVALID_ARGUMENT" || (reply.code === "BUSY" && reason === "user_admission_memory") || (reply.code === "RATE_LIMITED" &&
           (reason === undefined || reason === "rate_limited" || reason === "statements_per_sec")))) {

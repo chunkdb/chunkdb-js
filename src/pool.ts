@@ -80,6 +80,10 @@ import type {
   ChunkAreaMetadata,
   ChunkStatus,
   ChunkReplicationGroup,
+  ChunkReplicationGroupOptions,
+  ChunkMemberChangeOptions,
+  ChunkReplaceMemberOptions,
+  ChunkLeadershipTransfer,
   ChunkArea,
   ChunkAreaEntry,
   ChunkAreaRawEntry,
@@ -383,7 +387,9 @@ export class ChunkPool {
 
   showStatus(): Promise<ChunkStatus> { return this.withLease((client) => client.showStatus()); }
 
-  showReplicationGroup(): Promise<ChunkReplicationGroup> { return this.withLease((client) => client.showReplicationGroup()); }
+  showReplicationGroup(options: ChunkReplicationGroupOptions = {}): Promise<ChunkReplicationGroup> {
+    return this.withLease((client) => client.showReplicationGroup(options));
+  }
 
   getBlockWithMetadata(x: number, y: number, options: ChunkReadOptions = {}): Promise<ChunkBlockMetadata> {
     return this.withLease((client) => client.getBlockWithMetadata(x, y, options));
@@ -675,12 +681,20 @@ export class ChunkPool {
     return this.withLease((client) => client.setChunks(chunks, options));
   }
 
-  addReplicationMember(memberId: string): Promise<void> {
-    return this.withLease((client) => client.addReplicationMember(memberId));
+  addReplicationMember(memberId: string, options: ChunkMemberChangeOptions = {}): Promise<void> {
+    return this.withLease((client) => client.addReplicationMember(memberId, options));
   }
 
-  removeReplicationMember(memberId: string): Promise<void> {
-    return this.withLease((client) => client.removeReplicationMember(memberId));
+  removeReplicationMember(memberId: string, options: ChunkMemberChangeOptions = {}): Promise<void> {
+    return this.withLease((client) => client.removeReplicationMember(memberId, options));
+  }
+
+  replaceReplicationMember(memberId: string, options: ChunkReplaceMemberOptions = {}): Promise<void> {
+    return this.withLease((client) => client.replaceReplicationMember(memberId, options));
+  }
+
+  transferReplicationLeadership(memberId?: string): Promise<ChunkLeadershipTransfer> {
+    return this.withLease((client) => client.transferReplicationLeadership(memberId));
   }
 
   scanChunks(options: ChunkScanOptions = {}): Promise<ChunkScanPage> {

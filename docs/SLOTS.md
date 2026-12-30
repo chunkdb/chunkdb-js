@@ -67,6 +67,43 @@ On the first manual attachment, the client checks that the slot has not advanced
 
 With partition support, the client uses a second connection to the same endpoint for `SHOW SLOTS` during attachment. Each held partition is checked against its own starting acknowledgment and your applied position. An unexplained advance on even one partition requires a rebuild.
 
+## Follow the leader of a group
+
+In a [managed replication group](CONNECTIONS.md#managed-replication-groups) every member keeps the slot, and the leader delivers it. `watchResumable` with a `slot` moves to the next leader by itself after a failover, a transfer of the leadership or a lost connection. It goes on after the last ACK that the group has saved, so changes can come again. No change is left out.
+
+This consumer works with one server and with a group:
+
+```ts docs-check
+await client.createSlot("world_js", "group_consumer");
+const groupWatch = await client.watchResumable("world_js", { slot: "group_consumer" });
+await client.setBlock(3, 0, { id: 10, light: 12 });
+for await (const event of groupWatch) {
+  if (event.kind === "resumed") {
+    console.log("changes after", event.position.revision, "can come again from", event.memberId);
+  } else if (event.kind === "change") {
+    // Apply the change so that a repeat has no second effect, then acknowledge it.
+    console.log("apply", event.blocks[0].after);
+    await groupWatch.ack(event.position);
+    break;
+  }
+}
+await client.dropSlot("world_js", "group_consumer");
+```
+
+```output
+apply { id: 10, light: 12 }
+```
+
+- The `resumed` event has the saved position and the new leader. The iterator does not return a change again that you have acknowledged on it.
+- An ACK on its way to the old leader can be lost. `ack()` keeps it and sends it to the new leader once that leader has delivered the changes up to it again. If the watch closes before that, `close()` rejects.
+- Each `next()` looks for a leader up to `maxReconnectAttempts` times. A watch whose connections keep failing without a new change ends with the last error after as many moves.
+- The watch keeps its partitions. It never takes the slot over from another consumer. If another consumer moved the slot ahead, or the table is another one now, `next()` rejects with `ChunkProtocolError`. Rebuild your state then.
+- `createSlot` and `dropSlot` go to the leader. After `ChunkOutcomeUnknownError`, look at `listSlots` or repeat them with `ifNotExists` or `ifExists`.
+
+`watch()` does not move. It opens on the leader and ends with `reason` `not_leader` when the leadership moves.
+
+A member of a slot group gets a `rebalance` event instead, because the new leader assigns the partitions again. Call `rejoin()` as after any rebalance.
+
 ## Filters and deadlines
 
 Set `channels: ["world.edit"]` to select commits publishing on that channel. On a slot watch, an omitted channel list inherits the persisted list, and an explicit list must match the slot's channels. The options also work with `watchSlotMember`.
@@ -142,7 +179,7 @@ assigned 0, 1, 2, 3
 { id: 9, light: 11 }
 ```
 
-A `rebalance` event ends the old assignment and reports the lowest saved position of its partitions. A change can already be buffered when the rebalance arrives. An ACK fenced by the rebalance rejects with `ChunkSlotRebalancedError`, whose `position` gives the saved position. Continue reading to receive the terminal event. If that saved position is below a requested ACK, `close()` rejects with `ChunkSlotAckUnconfirmedError` even after you read the event. Its `requestedRevision` and `position` identify what may replay. Rejoin with the same member name and timeout for a fresh assignment. A server rejection of an already sent ACK can still surface through `next()`. A lost connection can reserve its assignment for the ACK timeout. See [server member groups](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/feed/member-groups.md).
+A `rebalance` event ends the old assignment and reports the lowest saved position of its partitions. A change can already be buffered when the rebalance arrives. An ACK fenced by the rebalance rejects with `ChunkSlotRebalancedError`, whose `position` gives the saved position. Continue reading to receive the terminal event. If that saved position is below a requested ACK, `close()` rejects with `ChunkSlotAckUnconfirmedError` even after you read the event. Its `requestedRevision` and `position` identify what may replay. Call `await memberWatch.rejoin()` for a new watch with the same member name and timeout and a fresh assignment. A server rejection of an already sent ACK can still surface through `next()`. A lost connection can reserve its assignment for the ACK timeout. In a managed group a lost connection or a new leader also ends the watch with a `rebalance` event, and `rejoin()` looks for the leader for up to 30 seconds and one `ackTimeoutMs`. Pass `{ signal }` to stop it. See [server member groups](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/feed/member-groups.md).
 
 ## If it fails
 

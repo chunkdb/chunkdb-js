@@ -75,15 +75,15 @@ The client probes the seeds and learned voters, incoming voters and learners. A 
 | `"leader"` (default) | Serving leader |
 | `"follower"` | Follower or learner only |
 | `"prefer_follower"` | Follower or learner, falling back to the serving leader |
-| `"any"` | First eligible member, including a bootstrapped reader without election metadata |
+| `"any"` | First eligible member: leader, follower or learner |
 
-Follower and learner reads can lag. To see your own writes there, [require their position](#read-your-own-writes). Writes, mixed transactions, `SHOW COMMIT` and unrecognized statements go to a leader with both group fences clear. A leader can still refuse a specific operation with `INVALID_ARGUMENT reason=replication_fenced`, for example a table write on a server that replicates membership changes only. The client returns that error without a retry. Groups without elections support reads with `"any"`. Use a direct connection to inspect a standalone server or an incomplete bootstrap.
+Follower and learner reads can lag. To see your own writes there, [require their position](#read-your-own-writes). Writes, mixed transactions, `SHOW COMMIT` and unrecognized statements go to a leader with both group fences clear. So do all changes of tables, indexes, slots, users, features and members, and `migrate`. A leader can still refuse a specific operation with `INVALID_ARGUMENT reason=replication_fenced`, for example `promoteTable`. The client returns that error without a retry. Use a direct connection to inspect a standalone server or one that still waits for its group. Discovery skips such a server.
 
 One client can use every table of the group, and `ifVersion` works because the members share table epochs and chunk versions. The client drains a pipeline before changing routes and refreshes cached schemas on the destination. A transaction stays on its original connection. `pool.withClient` pins the callback to one leader session, including its reads. If the session fails, end the callback and acquire another lease. Connection IDs belong to one member. Use a direct connection to that member for `cancel`, `killConnection` and `promoteTable`.
 
-Dedicated watches use the leader. A resumable watch stops with `ChunkProtocolError` if the replacement leader is a different member. A member that returns with a new disk counts as a different one, also under its old ID. Check the new source and open a new watch before continuing.
+Dedicated watches use the leader. A resumable watch of a slot [follows the leader](SLOTS.md#follow-the-leader-of-a-group). Any other resumable watch stops with `ChunkProtocolError` if the replacement leader is a different member. A member that returns with a new disk counts as a different one, also under its old ID. Check the new source and open a new watch before continuing.
 
-After a disconnect, the next operation rediscovers the group. The client handles a managed write's error by its meaning:
+After a disconnect, the next operation rediscovers the group. The client handles the error of a write or a change by its meaning:
 
 | Server error | Meaning | Client behavior |
 | --- | --- | --- |
@@ -211,13 +211,83 @@ Closing a client or pool is final. Create a new instance afterward.
 
 ## Managed replication
 
-On a managed server, `client.serverInfo()?.replication?.group` reports the group state, write and election fences and available identity fields. Call `showReplicationGroup()` on a client or pool with MONITOR or ADMIN on `*`. A `standalone` server returns only its state. A group in `bootstrap_required` has an empty voter list. A `bootstrapped` group includes `groupId`, `memberId`, `identity`, `genesis`, `configurationIndex` and `voters`. When the server reports them, `commitTerm` and `commitIndex` are exact bigint values. With elections, both views add `term`, `role`, `leaderId` and `leaderEndpoint`, and `showReplicationGroup()` adds `votedFor`, `lastTerm`, `lastIndex` and `appliedIndex`. `votedFor` is a member ID, an empty string without a vote, or the identity of a member that has left. It lists `learners` and `incomingVoters` once the group has learners or elections. A group without elections can report `term` alone. To route by this state, use [group discovery](#managed-replication-groups).
+`showReplicationGroup()` on a client or pool with MONITOR or ADMIN on `*` works on any server:
 
-`configurationIndex` is a bigint. It is 1 for the members of the bootstrap and rises with each committed change of the members. Each entry of `voters`, `incomingVoters` and `learners` has `memberId`, `identity` and `endpoint`. The `identity` names one data directory for good, so a member with a new disk has a new one. While a new member takes over the vote of another one, its entry has `replaces` with the identity of that voter, and both can have the same `memberId`. Use `identity` as the key. A removed member leaves the three lists at once and reports the `role` `removed`.
+```ts docs-check
+import { connect } from "@chunkdb/client";
 
-A server that supports writes with a quorum reports `mode`: `"synchronous"` when the leader takes writes to tables, or `"membership"` when it takes only membership changes. In `"synchronous"` mode `showReplicationGroup()` adds `durableIndex` and `appliedDurableIndex`, and on the leader `failuresTolerated` and `progress`. `failuresTolerated` is the number of voters that can fail now before writes stop. Each entry of `progress` describes another member with `memberId`, `identity`, `connected`, `matchedIndex`, `appliedIndex` and `needsSnapshot`.
+const member = await connect({ uri: process.env.CHUNKDB_URI });
+try {
+  const group = await member.showReplicationGroup();
+  switch (group.state) {
+    case "bootstrapped":
+      console.log(group.memberId, group.role, "of", group.voters.length, "voters, leader", group.leaderId);
+      break;
+    case "standalone":
+      console.log("this server is in no group");
+      break;
+    default:
+      console.log("waiting for a group:", group.reason);
+  }
+} finally {
+  await member.close();
+}
+```
 
-`addReplicationMember(id)` makes a caught-up learner a voter and `removeReplicationMember(id)` removes a voter for good. Both need ADMIN on `*` and run on the leader. Errors are `ChunkInvalidArgumentError` with a `reason` such as `not_leader`, `membership_pending`, `unknown_member` or `learner_behind`. A removed member is unknown to the group and cannot return. After `ChunkOutcomeUnknownError`, inspect `voters` before you make another change.
+```output
+this server is in no group
+```
+
+| `state` | Server |
+| --- | --- |
+| `standalone` | It is in no group. |
+| `waiting`, `joining` | It looks for its group, or a group admits it. `reason` and `detail` say what it waits for. It refuses other statements. |
+| `bootstrapped` | It is a member. |
+| `other` | A state that this client does not know. `reported` has its name. |
+
+In a managed group the read preference selects the server. `showReplicationGroup({ leader: true })` always asks the leader, which alone reports `progress`, `joining` and `failuresTolerated`.
+
+- `voters`, `incomingVoters` and `learners` are the committed members. Each entry has `memberId`, `identity` and `endpoint`. A removed member leaves the three lists at once.
+- `identity` names one data directory for good, so a member with a new disk has a new one. While a new member takes over the vote of another one, its entry has `replaces` with the identity of that voter, and both can have the same `memberId`. Use `identity` as the key.
+- `role` is `leader`, `follower`, `candidate`, `learner`, `joining`, `removed` or `fenced`. A `joining` member still copies its first directory and serves no data. Later servers can report other roles.
+- `joining` lists the servers that wait to replace the member with the same ID.
+- `failuresTolerated` is the number of voters that can fail now before writes stop.
+- Each entry of `progress` describes another member with `memberId`, `identity`, `connected`, `matchedIndex`, `appliedIndex` and `needsSnapshot`.
+- `configurationIndex` rises with each committed change of the members. All indexes and terms are bigint values.
+- `votedFor` is a member ID, an empty string without a vote, or the identity of a member that has left.
+
+`client.serverInfo()?.replication?.group` has the state, fences, identity, term, role and leader at login. To route by them, use [group discovery](#managed-replication-groups).
+
+### Change the members
+
+These calls need ADMIN on `*` and run on the leader.
+
+```js
+const group = await client.showReplicationGroup({ leader: true });
+await client.transferReplicationLeadership("b");
+// d is a learner that has caught up. It takes the vote of a.
+await client.replaceReplicationMember("a", { successor: "d", atConfiguration: group.configurationIndex });
+```
+
+| Call | Effect |
+| --- | --- |
+| `addReplicationMember(id)` | Gives a learner a vote. |
+| `removeReplicationMember(id)` | Takes a voter or a learner out for good. |
+| `replaceReplicationMember(id, { successor })` | Moves the vote to a learner. Without `successor` the leader admits the server that waits under the same ID. |
+| `transferReplicationLeadership(id?)` | Lets the named voter lead and resolves `{ leaderId, leaderEndpoint, term }`. Without an ID the leader chooses. |
+
+The first three take `atConfiguration`. The leader then makes the change only while the members are the ones that you have read. Otherwise it refuses with `configuration_changed`.
+
+| Error | What to do |
+| --- | --- |
+| `reason` `leader_removal` | Transfer the leadership, then repeat the change. |
+| `would_lose_quorum`, `learner_behind`, `membership_pending` | Wait until the voters are connected, the learner has caught up or the present change is complete. |
+| `member_alive`, `no_replacement`, `ambiguous_replacement` | For a replacement under the same ID, stop the old server, start the new one, and stop a wrong one. |
+| `transfer_failed` | Nothing changed, and the old leader goes on. The message says why. |
+| `ChunkOutcomeUnknownError` with `stage` `replication_membership` | Look at `showReplicationGroup({ leader: true })`. A change with `atConfiguration` can also be repeated: it does nothing twice. |
+| `ChunkOutcomeUnknownError` with `stage` `replication_transfer`, or a lost reply | Repeat a transfer to a named member. It answers with the same result if that member leads already. Without a name each repeat moves the leadership again, so look first. |
+
+A removed member cannot return. All [errors of the server](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/replication-group.md#membership-writes)
 
 ## HELLO parameters
 

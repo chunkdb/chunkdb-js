@@ -152,26 +152,36 @@ export interface ChunkConnectionInfo {
 /** Group identity and write/election fences reported at login. */
 export type ChunkReplicationGroupInfo =
   | { state: "standalone" }
-  | { state: "bootstrap_required"; writesFenced: boolean; electionsFenced: boolean }
+  /** The server looks for its group, or a group admits it. It refuses every statement except `PING` and `SHOW REPLICATION GROUP`. */
+  | { state: "waiting" | "joining"; memberId?: string; endpoint?: string;
+      /** Why it still waits, for example `peer_unreachable` or `name_in_use`. */
+      reason?: string;
+      /** The same for people. Only `showReplicationGroup` has it. */
+      detail?: string }
+  /** A state that this client does not know. No statement goes there. */
+  | { state: "other"; reported: string; reason?: string }
+  /** A member of a group. */
   | { state: "bootstrapped"; writesFenced: boolean; electionsFenced: boolean;
       groupId: string; memberId: string;
       /** Names the data directory of this member for good. A member with a new disk has another one. */
       identity: string;
       genesis: string;
-      /** Index of the last committed log entry that changed the members, or 1 for the members of the bootstrap. */
+      /** Index of the last committed log entry that changed the members. Pass it as `atConfiguration`. */
       configurationIndex: bigint;
       /** Local persisted term. Can be ahead of the committed entry's `commitTerm`. */
       term?: bigint;
       /**
-       * Present after the member enabled elections, with `leaderId` and `leaderEndpoint`.
+       * Present while the member takes part in elections, with `leaderId` and `leaderEndpoint`.
+       * A `learner` has no vote. A `joining` member still copies its first directory and serves no data.
        * `removed` means that this member's log or another member says that it left the group.
+       * Later servers can report other roles.
        */
-      role?: "leader" | "follower" | "candidate" | "learner" | "removed" | "fenced";
-      /** Advisory leader, empty while unknown. */
+      role?: "leader" | "follower" | "candidate" | "learner" | "joining" | "removed" | "fenced" | (string & {});
+      /** Advisory leader, empty while unknown. After a transfer it can name a member that is not elected yet. */
       leaderId?: string;
       leaderEndpoint?: string;
-      /** `synchronous` when the leader also takes writes to tables, otherwise `membership`. */
-      mode?: "membership" | "synchronous" };
+      /** `synchronous`: a quorum confirms every write. */
+      mode?: "synchronous" | (string & {}) };
 
 /** One member of a group. A member and the voter it replaces can share `memberId`, so tell them apart by `identity`. */
 export interface ChunkReplicationVoter {
@@ -193,29 +203,59 @@ export interface ChunkReplicationProgress {
   needsSnapshot: boolean;
 }
 
-/** SHOW REPLICATION GROUP. Optional fields need configured learners or elections on that server. */
+/** SHOW REPLICATION GROUP. Optional fields need elections on that server. */
 export type ChunkReplicationGroup =
-  | { state: "standalone" }
-  | (Exclude<ChunkReplicationGroupInfo, { state: "standalone" }> & {
+  | Exclude<ChunkReplicationGroupInfo, { state: "bootstrapped" }>
+  | (Extract<ChunkReplicationGroupInfo, { state: "bootstrapped" }> & {
       voters: ChunkReplicationVoter[];
       /** The proposed voter set while a membership change is in progress. */
       incomingVoters?: ChunkReplicationVoter[];
       learners?: ChunkReplicationVoter[];
+      /** On the leader: the servers that wait to replace the member with the same ID. */
+      joining?: ChunkReplicationVoter[];
       commitTerm?: bigint;
       commitIndex?: bigint;
       lastTerm?: bigint;
       lastIndex?: bigint;
       appliedIndex?: bigint;
-      /** With synchronous writes: the ends of the synced log and of the entries the tables hold durably. */
+      /** The ends of the synced log and of the entries that the tables hold durably. */
       durableIndex?: bigint;
       appliedDurableIndex?: bigint;
-      /** With synchronous writes, on the leader: how far each other member is. Empty elsewhere. */
+      /** On the leader: how far each other member is. Empty elsewhere. */
       progress?: ChunkReplicationProgress[];
-      /** With synchronous writes, on the leader: how many voters can fail now before writes stop. */
+      /** On the leader: how many voters can fail now before writes stop. */
       failuresTolerated?: number;
       /** Member ID, an empty string without a vote, or the identity of a member that has left the group. */
       votedFor?: string;
     });
+
+export interface ChunkReplicationGroupOptions {
+  /**
+   * Ask the leader, which alone reports `progress`, `joining` and `failuresTolerated`.
+   * A managed client finds it whatever the read preference. A direct client rejects unless its server leads.
+   */
+  leader?: boolean;
+}
+
+export interface ChunkMemberChangeOptions {
+  /**
+   * Make the change only while this is the present `configurationIndex`. Otherwise the leader
+   * refuses it with `configuration_changed`, so a repeat after an unknown outcome does nothing twice.
+   */
+  atConfiguration?: bigint;
+}
+
+export interface ChunkReplaceMemberOptions extends ChunkMemberChangeOptions {
+  /** A learner that has caught up and takes the vote. By default the server that waits under the same member ID. */
+  successor?: string;
+}
+
+/** The leader after a transfer and its term. */
+export interface ChunkLeadershipTransfer {
+  leaderId: string;
+  leaderEndpoint: string;
+  term: bigint;
+}
 
 /** The server's `HELLO 3` reply. */
 export interface ChunkServerInfo {
@@ -417,7 +457,7 @@ export interface ChunkSlotMemberOptions extends ChunkWatchAreas {
   ackTimeoutMs: number;
 }
 
-/** The assignment for this WATCH only. Open a new watch to obtain a new assignment. */
+/** The assignment for this WATCH only. Call `rejoin()` or open a new watch to obtain a new assignment. */
 export interface ChunkSlotAssignment {
   readonly generation: string;
   readonly partitions: readonly number[];
@@ -724,14 +764,29 @@ export interface ChunkReplicationCompactEvent {
   wire?: Buffer;
 }
 
-/** Terminal event for a slot member. Its position is the lowest saved position in the old assignment. */
+/**
+ * Terminal event for a slot member. Its position is the lowest saved position in the old assignment.
+ * In a managed group a member watch also ends with it when its leader changes or its connection is lost.
+ * The position is then where the watch started. Call `rejoin()` for a new assignment.
+ */
 export interface ChunkRebalanceEvent {
   kind: "rebalance";
   position: ChunkPosition;
 }
 
+/**
+ * A resumable slot watch in a managed group goes on over a new connection, on `memberId`.
+ * Every change after `position`, the saved position of the slot, comes again, also one that the
+ * iterator has returned already, except the changes that you have acknowledged. No change is left out.
+ */
+export interface ChunkResumedEvent {
+  kind: "resumed";
+  position: ChunkPosition;
+  memberId: string;
+}
+
 export type ChunkWatchEvent = ChunkChangeEvent | ChunkSchemaEvent | ChunkResyncEvent | ChunkProgressEvent | ChunkChunksEvent | ChunkCatalogEvent
-  | ChunkReplicationEvent | ChunkReplicationCollectEvent | ChunkReplicationCompactEvent | ChunkRebalanceEvent;
+  | ChunkReplicationEvent | ChunkReplicationCollectEvent | ChunkReplicationCompactEvent | ChunkRebalanceEvent | ChunkResumedEvent;
 
 export type ChunkColumnType =
   | { readonly kind: "u"; readonly bits: number }

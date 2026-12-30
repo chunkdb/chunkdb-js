@@ -61,15 +61,49 @@ test("a mixed pipeline drains before changing roles and fetches schema on the de
   assert.deepEqual(lines("b"), ["DESCRIBE t", "SET BLOCK 1 0 IN t h = $1"]);
 });
 
-test("a membership-only server can serve any reads, never leader statements", async (t) => {
-  const { state, options, lines } = await group(t);
-  state.legacy = true;
+test("a group without a leader can serve any reads, never leader statements", async (t) => {
+  const { options, lines } = await group(t, "");
   const client = new ChunkClient({ ...options, managedGroup: { readPreference: "any", maxReconnectAttempts: 0 } });
   t.after(() => client.close());
   assert.equal(await client.ping(), "PONG");
   await assert.rejects(client.setBlock(1, 0, { h: 1 }), /no eligible replication group member for leader/);
   assert.deepEqual(lines("a"), ["PING"]);
   assert.deepEqual(lines("b"), []);
+});
+
+for (const waiting of ["waiting", "joining", "later_state"]) {
+  test(`a seed in the state ${waiting} does not hide the group`, async (t) => {
+    const { state, options, address, lines } = await group(t);
+    state.modify = (member, _, entries) => {
+      if (member !== "a") return;
+      for (const name of Object.keys(entries)) if (!name.endsWith("_fenced")) delete entries[name];
+      Object.assign(entries, { state: bulk(waiting), writes_fenced: flag(true), elections_fenced: flag(true), reason: bulk("no_leader") });
+    };
+    const client = await connect({ ...options, addresses: [address("a"), address("b")] });
+    t.after(() => client.close());
+    assert.equal(await client.ping(), "PONG");
+    assert.deepEqual(lines("b"), ["PING"]);
+    await assert.rejects(connect(options), (error: Error) =>
+      error instanceof ChunkConnectionError && (error.cause as Error).message.includes(`state ${waiting}, reason no_leader`));
+  });
+}
+
+test("a member with an unknown role or without its first copy serves nothing", async (t) => {
+  const { state, options, address } = await group(t);
+  for (const role of ["joining", "later_role"]) {
+    state.modify = (member, _, entries) => {
+      entries.later_field = "*0\r\n";
+      if (member !== "a") return;
+      entries.role = bulk(role);
+      // Its lists are not the ones of the group yet.
+      if (role === "joining" && "voters" in entries) Object.assign(entries, { voters: "*0\r\n", configuration_index: index(99) });
+    };
+    const client = new ChunkClient({ ...options, addresses: [address("a"), address("b")], managedGroup: { ...fast, readPreference: "prefer_follower" } });
+    t.after(() => client.close());
+    assert.equal(await client.ping(), "PONG");
+    const info = client.serverInfo()?.replication?.group;
+    assert.equal(info?.state === "bootstrapped" && info.memberId, "b");
+  }
 });
 
 for (const reason of ["stale_term", "no_quorum", "not_leader", "not_leader leader_id= leader_endpoint=",
@@ -533,7 +567,7 @@ test("contradictory election fields are malformed", async (t) => {
   const client = new ChunkClient({ ...options, managedGroup: { maxReconnectAttempts: 0 } });
   t.after(() => client.close());
   for (const [name, value, message] of [
-    ["role", bulk("witness"), /role/], ["leader_id", bulk("a"), /election fields/], ["term", ":0\r\n", /election fields/],
+    ["role", bulk("follower"), /fences/], ["leader_id", bulk("a"), /election fields/], ["term", ":0\r\n", /election fields/],
     ["elections_fenced", flag(true), /fences/], ["last_term", undefined, /last_term/], ["learners", bulk("a"), /learners/],
     ["applied_index", bulk("6"), /applied_index/], ["identity", bulk("0".repeat(32)), /identity/], ["configuration_index", index(0), /configuration_index/],
   ] as const) {

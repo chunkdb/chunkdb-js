@@ -74,9 +74,10 @@ A chunk version identifies committed state and orders writes within the same tab
 | `watchCatalogResumable({ after?, maxReconnectAttempts?, initialReconnectDelayMs?, maxReconnectDelayMs? }?)` | `ChunkResumableWatch` async iterator that rebuilds the [catalog view](CHANGE_FEED.md#watch-the-catalog) on reconnect |
 | `createSlot(table, name, slotOptions?)`, `dropSlot(table, name, { ifExists?, ifEpoch? }?)`, `listSlots(table?, prefix?)` | slot administration / `ChunkSlot[]` |
 | `enableFeature(name)`, `showStatus()` | feature activation with ADMIN on `*` / [server status](PROTOCOL.md#explicit-features) with MONITOR or ADMIN on `*` |
-| `showReplicationGroup()` | `ChunkReplicationGroup` with local membership and election state when available. Requires MONITOR or ADMIN on `*`. [Fields](CONNECTIONS.md#managed-replication) and [group discovery](CONNECTIONS.md#managed-replication-groups) |
+| `showReplicationGroup({ leader? }?)` | `ChunkReplicationGroup` with local membership and election state when available, or the view of the leader. Requires MONITOR or ADMIN on `*`. [Fields](CONNECTIONS.md#managed-replication) and [group discovery](CONNECTIONS.md#managed-replication-groups) |
 | `readPosition()` | `{ text, index, groupId }` of the highest position seen, or `undefined`. `afterPosition(text, fn)` and `afterLatest(fn)` make the reads of `fn` require a state. [Read your own writes](CONNECTIONS.md#read-your-own-writes) |
-| `addReplicationMember(id)`, `removeReplicationMember(id)` | [change the voters of a group](CONNECTIONS.md#managed-replication) with ADMIN on `*` |
+| `addReplicationMember(id, { atConfiguration? }?)`, `removeReplicationMember(id, { atConfiguration? }?)`, `replaceReplicationMember(id, { successor?, atConfiguration? }?)` | [change the members of a group](CONNECTIONS.md#change-the-members) with ADMIN on `*` |
+| `transferReplicationLeadership(id?)` | [move the leadership](CONNECTIONS.md#change-the-members), `{ leaderId, leaderEndpoint, term }` |
 | `execute(statement, parameters?)` | `ChunkReply` |
 | `ping()`, `flushWal()`, `metrics()` | `"PONG"` / durable prior WAL writes / Prometheus text |
 | `backup(destination, { skipDamaged? }?)`, `restoreTable(table, backup, { as?, allowSplit? }?)` | [Backup summary or restored table identity](BACKUP.md) |

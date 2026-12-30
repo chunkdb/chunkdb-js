@@ -187,6 +187,12 @@ export async function startServer(options: {
   tlsCertificate?: TestCertificateKind;
   /** `--auth-channel-binding`. */
   authChannelBinding?: "allow" | "require";
+  /** An existing directory that `stop` keeps for the next start. */
+  dataDir?: string;
+  /** Selects the port instead of a free one. */
+  port?: number;
+  /** Further server flags. */
+  args?: readonly string[];
 } = {}): Promise<StartedServer> {
   const tlsEnabled = options.tls ?? false;
   const binary = path.resolve(resolveServerBinary(tlsEnabled));
@@ -195,13 +201,14 @@ export async function startServer(options: {
   const auth = options.auth ?? "users";
   const user = auth === "users" ? "admin" : "";
   const password = auth === "users" ? "admin p@ss:word/1" : "";
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "chunkdb-node-sdk-"));
+  const dataDir = options.dataDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "chunkdb-node-sdk-"));
+  const cleanUp = () => { if (options.dataDir === undefined) removeServerFiles(dataDir); };
   const scheme = tlsEnabled ? "chunks" : "chunk";
   const credentials = user === "" ? "" : `${user}:${encodeURIComponent(password)}@`;
 
   const args = [
     "--listen-uri",
-    `${scheme}://${host}:0/`,
+    `${scheme}://${host}:${options.port ?? 0}/`,
     "--data-dir",
     dataDir,
     "--durability",
@@ -219,6 +226,7 @@ export async function startServer(options: {
     if (value !== undefined) args.push(flag, String(value));
   }
   if (options.authChannelBinding !== undefined) args.push("--auth-channel-binding", options.authChannelBinding);
+  args.push(...options.args ?? []);
 
   if (auth === "users") {
     // Outside the data directory, which must start empty.
@@ -254,7 +262,7 @@ export async function startServer(options: {
       child.kill("SIGKILL");
       await exited;
     }
-    removeServerFiles(dataDir);
+    cleanUp();
     throw new Error(`failed to start chunkdb test server ${binary}`, { cause: error });
   }
 
@@ -281,7 +289,7 @@ export async function startServer(options: {
       } finally {
         clearTimeout(timer);
       }
-      removeServerFiles(dataDir);
+      cleanUp();
     },
   };
 }
