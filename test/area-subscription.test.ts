@@ -53,7 +53,12 @@ async function settle(subscription: ChunkAreaSubscription, fake: FakeWorld): Pro
   return events;
 }
 
-/** Runs \`act\` once, at the first statement with this start. */
+/** Waits for a state that the test can observe. The test's own timeout bounds it. */
+async function until(reached: () => boolean): Promise<void> {
+  while (!reached()) await timers.setTimeout(1);
+}
+
+/** Runs `act` once, at the first statement with this start. */
 function once(start: string, act: (line: string) => void | string | null | Promise<void | string | null>) {
   let ran = false;
   return (line: string) => {
@@ -220,6 +225,29 @@ test("moves and changes during a load keep the shared part", { timeout }, async 
   }
 });
 
+test("the cache is not consistent while a move is on its way", { timeout }, async (t) => {
+  const fake = await world(t);
+  fake.commit([0, 0, 1], [3, 0, 4]);
+  const subscription = await subscribe(t, fake);
+  // The server follows the new areas from its reply on. The change of chunk 0
+  // is outside them, and the progress past it comes in the same read.
+  fake.before = once("WATCH AREA", (line) => {
+    const reply = fake.reply(line, [...fake.watchers][0].socket);
+    fake.commit([0, 0, 9]);
+    return reply + fake.progressFrame();
+  });
+  subscription.move(row(3, 5));
+  while (subscription.areas.area!.cx0 !== 3) {
+    await subscription.next();
+    if (subscription.consistent) {
+      const { cx0, cx1 } = subscription.areas.area!;
+      assert.deepEqual(cached(subscription), fake.area(text(Number(cx0), Number(cx1))));
+    }
+  }
+  await settle(subscription, fake);
+  assert.deepEqual(cached(subscription), { "3,0": 4 });
+});
+
 test("resync, a new epoch and a new schema load the area again", { timeout }, async (t) => {
   const fake = await world(t);
   fake.commit([0, 0, 1], [1, 0, 2]);
@@ -244,6 +272,8 @@ test("resync, a new epoch and a new schema load the area again", { timeout }, as
     fake.chunks.set("0,0", { point: [0n, 0n], version: 30, id: 88 });
     fake.revision = 30;
     fake.resync("b".repeat(32));
+    // The page waits until the client has seen the new epoch in the feed.
+    return until(() => subscription.position.epoch === fake.epoch);
   });
   assert.deepEqual((await next(subscription, "load")).chunks.map(({ version }) => version), [15n]);
   assert.equal((await next(subscription, "reset")).reason, "epoch");
@@ -280,7 +310,7 @@ test("a lost connection resumes after the last event", { timeout }, async (t) =>
   await next(subscription, "change");
   let missed = false;
   // The server sends what the watch missed after its position.
-  fake.after = (line) => { if (line.includes(" AFTER ") && line.startsWith("WATCH") && !missed) { missed = true; setTimeout(() => fake.commit([1, 0, 4]), 5); } };
+  fake.after = (line) => { if (line.includes(" AFTER ") && line.startsWith("WATCH") && !missed) { missed = true; fake.commit([1, 0, 4]); } };
   subscription.move(row(1, 4));
   fake.commit([4, 0, 8]);
   fake.disconnect();
@@ -295,7 +325,7 @@ test("a reconnect that the server cannot continue loads the area again", { timeo
   const fake = await world(t);
   fake.commit([0, 0, 1]);
   const subscription = await subscribe(t, fake);
-  fake.after = (line) => { if (line.startsWith("WATCH t")) setImmediate(() => fake.resync()); };
+  fake.after = (line) => { if (line.startsWith("WATCH t")) fake.resync(); };
   fake.disconnect();
   fake.commit([0, 0, null], [1, 0, 5]);
   assert.equal((await next(subscription, "reset")).reason, "resync");
@@ -383,15 +413,17 @@ test("too many changes during a page read it again", { timeout }, async (t) => {
   const fake = await world(t);
   const size = fake.form(1, 1).length + 256;
   fake.commit([0, 0, 1], [1, 0, 2]);
+  const pages = () => fake.lines.filter((line) => line.includes("WITH DATA"));
   // Three chunks change while the page is read, which is above the bound.
-  // Two of them are empty again before the next page.
+  // They are empty again before the next page.
   fake.after = once(`SCAN CHUNKS FROM t ${text(0, 5)} LIMIT`, async () => {
     fake.commit([2, 0, 3], [3, 0, 4], [4, 0, 5]);
-    await timers.setTimeout(20);
+    // The client gives the page up and asks for another one.
+    await until(() => pages().length === 2);
     fake.commit([2, 0, null], [3, 0, null], [4, 0, null]);
   }) as (line: string) => Promise<void>;
   const subscription = await subscribe(t, fake, { ...row(0, 5), maxCacheBytes: 2 * size + 100 });
-  assert.equal(fake.lines.filter((line) => line.includes("WITH DATA")).length, 2);
+  assert.equal(pages().length, 2);
   await settle(subscription, fake);
   assert.deepEqual(cached(subscription), { "0,0": 1, "1,0": 2 });
 });
@@ -425,13 +457,17 @@ test("a projection follows a renamed column", { timeout }, async (t) => {
     const fake = await world(t);
     fake.commit([0, 0, 1], [1, 0, 2]);
     // The rename happens between two pages. Its schema push can come later.
-    fake.before = once(`SCAN CHUNKS FROM t ${text(0, 3)} AFTER 0 0 LIMIT`, () => {
+    const rename = once(`SCAN CHUNKS FROM t ${text(0, 3)} AFTER 0 0 LIMIT`, () => {
       fake.hold = late;
       fake.alter("height");
-      if (late) setTimeout(() => fake.flush(), 10);
       return "-ERR INVALID_ARGUMENT unknown column h\r\n";
     });
-    const subscription = await subscribe(t, fake, { columns: ["h"], pageSize: 1, maxReconnectDelayMs: 20 });
+    fake.before = (line) => {
+      // The late push follows once the client has read the new schema.
+      if (line === "DESCRIBE t" && fake.schemaVersion === 2) fake.flush();
+      return rename(line);
+    };
+    const subscription = await subscribe(t, fake, { columns: ["h"], pageSize: 1, maxReconnectAttempts: 1000 });
     await settle(subscription, fake);
     assert.deepEqual([...subscription.chunks()].map((chunk) => Object.keys(chunk.decode().columns)), [["height"], ["height"]]);
     await subscription.close();
@@ -457,7 +493,7 @@ test("closing ends a load, a reconnect and an iteration", { timeout }, async (t)
   const lost = await subscribe(t, fake, { initialReconnectDelayMs: 60_000, maxReconnectDelayMs: 60_000 });
   fake.disconnect();
   const reconnecting = lost.next();
-  await timers.setTimeout(20);
+  await until(() => !lost.complete);
   await lost.close();
   assert.equal((await reconnecting).done, true);
 

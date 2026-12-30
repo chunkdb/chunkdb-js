@@ -156,9 +156,14 @@ export class ChunkAreaSubscription implements AsyncIterableIterator<ChunkAreaEve
   /**
    * True when the cached chunks equal the area on the server at `position`.
    * Loaded chunks can be newer than the feed. The value is then false until
-   * the feed passes them, which a progress event reports.
+   * the feed passes them, which a progress event reports. It is also false
+   * between a move() and its event.
    */
-  get consistent(): boolean { return this.watch !== null && this.state.consistent; }
+  get consistent(): boolean {
+    // While WATCH AREA is on its way, the server can already follow the new
+    // areas only. The feed then passes changes to chunks that are still cached.
+    return this.watch !== null && !this.moving && this.state.consistent;
+  }
 
   /** The number of cached chunks. */
   get size(): number { return this.cached.size; }

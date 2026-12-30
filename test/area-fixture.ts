@@ -84,7 +84,8 @@ export class FakeWorld {
     return revision;
   }
 
-  progress(revision = this.revision): void { this.send(() => push(bulk("progress"), bulk(this.epoch), integer(revision))); }
+  progressFrame(revision = this.revision): string { return push(bulk("progress"), bulk(this.epoch), integer(revision)); }
+  progress(revision = this.revision): void { this.send(() => this.progressFrame(revision)); }
   resync(epoch = this.epoch): void {
     this.epoch = epoch;
     this.send(() => push(bulk("resync"), bulk(epoch), integer(this.revision), NULL, NULL));
