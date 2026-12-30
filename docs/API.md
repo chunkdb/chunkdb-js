@@ -15,6 +15,7 @@ A chunk version identifies committed state and orders writes within the same tab
 | `getBlocksByValue(where, options?)` | Matching block rows and an opaque cursor. `options.allowScan` permits a [table-wide scan](INDEXES.md#table-wide-lookups) |
 | `getBlocksInRange(range, where?, options?)` | Block-range chunk forms and a chunk cursor. `options.allowScan` permits [scan fallback with `where`](INDEXES.md#rectangular-lookups) |
 | `getBlocksInRangeUnpaged(range, where?, options?)` | All matching chunk forms in one bounded response with a schema version. Accepts the same [scan option](INDEXES.md#rectangular-lookups) |
+| `explain.getBlocksByValue(where, options?)` and the same for other reads | `ChunkReadPlan`: [how the read finds its blocks](INDEXES.md#check-how-a-read-runs), without reading a chunk |
 | `getBlockWithMetadata(x, y, readOptions?)` | `{ version: bigint | null, schemaVersion: bigint, row }` |
 | `setBlock(x, y, values, { table?, ifVersion?, condition?, args? }?)` | written chunk version (`bigint`) |
 | `deleteBlock(x, y, { table?, ifVersion?, condition?, args? }?)` | written chunk version |
