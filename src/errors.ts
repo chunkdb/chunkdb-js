@@ -328,6 +328,7 @@ export class ChunkSchemaMismatchError extends ChunkServerError {
 /**
  * `CONFLICT`: a transaction ended without writing anything; running it
  * again may succeed. `transaction()` runs its callback again by itself.
+ * `copyArea` and `moveArea` can also reject with it outside a transaction.
  */
 export class ChunkConflictError extends ChunkServerError {
   /** `chunk_changed`, `duration`, `history_limit` or `table_changed`. */

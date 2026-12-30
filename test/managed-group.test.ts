@@ -175,6 +175,23 @@ for (const reason of ["stale_term", "no_quorum", "not_leader", "not_leader leade
   });
 }
 
+test("a refused area copy goes to the new leader once", async (t) => {
+  const { state, options, lines } = await group(t, "a");
+  state.features = ["area_copy"];
+  state.respond = (member, line) => {
+    if (!line.startsWith("MOVE")) return undefined;
+    if (member === "b") return map({ chunks: ":0\r\n", blocks: ":0\r\n", versions: "*0\r\n" });
+    state.leader = "b";
+    state.term++;
+    return refused("not_leader");
+  };
+  const client = new ChunkClient({ ...options, managedGroup: { ...fast, readPreference: "follower" } });
+  t.after(() => client.close());
+  assert.equal((await client.moveArea({ cx: 0, cy: 0, radius: 0 }, [4, 0])).chunks, 0n);
+  assert.deepEqual(lines("a"), ["DESCRIBE t", "MOVE AREA AROUND 0 0 RADIUS 0 IN t AT 4 0"]);
+  assert.deepEqual(lines("b"), lines("a"));
+});
+
 test("a term change during login needs a new HELLO, with bounded exponential backoff", async (t) => {
   const { state, options, lines } = await group(t, "a");
   let probes = 0;

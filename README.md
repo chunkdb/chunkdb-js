@@ -65,14 +65,14 @@ For `getBlocksInRange` and `getBlocksInRangeUnpaged` with a `where` filter, scan
 
 ## Write many blocks at once
 
-`setArea` updates the blocks of an area or a block box in one commit, `deleteArea` deletes them, and `setChunks` replaces whole chunks.
+`setArea` updates the blocks of an area or a block box in one commit, `deleteArea` deletes them, and `setChunks` replaces whole chunks. `copyArea` copies blocks to another position or table, and `moveArea` moves them.
 
 ```js
 const result = await client.setArea({ blocks: [[0, 0], [31, 31]] }, { light: 15 }, { where: { text: "EXISTS AND light < $1", args: [{ column: "light", value: 15 }] } });
 console.log(result.blocks, "blocks in", result.chunks, "chunks");
 ```
 
-[Area writes](https://github.com/chunkdb/chunkdb-js/blob/main/docs/VALUES.md#write-an-area)
+[Area writes](https://github.com/chunkdb/chunkdb-js/blob/main/docs/VALUES.md#write-an-area) · [Copy or move an area](https://github.com/chunkdb/chunkdb-js/blob/main/docs/VALUES.md#copy-or-move-an-area)
 
 ## Repeat a write safely
 

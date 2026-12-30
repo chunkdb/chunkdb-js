@@ -211,6 +211,8 @@ export type {
   ChunkValue,
   ChunkVerifierOptions,
   ChunkWriteOptions,
+  ChunkAreaCopyOptions,
+  ChunkAreaMoveOptions,
   ChunkAreaWriteSelector,
   ChunkAreaWriteOptions,
   ChunkAreaWriteResult,

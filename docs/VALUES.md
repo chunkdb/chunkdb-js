@@ -321,6 +321,30 @@ If one condition fails, nothing is written and `ChunkVersionMismatchError` gives
 These methods accept `table` and `tag`. They take no request ID: to repeat them safely, run them in a [transaction with an ID](TRANSACTIONS.md#repeat-after-a-lost-reply).
 [Server limits](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/chunks/area-writes.md#results-and-limits)
 
+## Copy or move an area
+
+`copyArea(selector, at, options?)` places the selected blocks at another position, in the same table or in another one. `moveArea(selector, at, options?)` does the same inside one table and removes the blocks from their old place. Each call is one commit. The server must advertise `area_copy`.
+
+```js
+const copied = await client.copyArea({ blocks: [[0, 0], [9, 4]] }, [-5, 30], {
+  from: "plans",
+  into: "world",
+  where: { text: "id > $1", args: [{ column: "id", value: 0 }] },
+});
+console.log(copied.chunks, copied.blocks, copied.versions);
+await client.moveArea({ blocks: [[-5, 30], [4, 34]] }, [-3, 31], { table: "world" });
+```
+
+- The selectors are those of `setArea`. `at` is the block that receives the lowest corner of the selection.
+- `from` and `into` default to the client's table, and so does `table` of `moveArea`.
+- An absent block of the selection leaves its target position alone. `clearAbsent: true` deletes the block there.
+- `where` reads the source table, and its `args` have the types of the source columns. A block that it refuses is not copied, and `moveArea` leaves it in place.
+- Columns pair by name. If the target lacks a column of the source or has it with another type, you get `ChunkInvalidArgumentError` with the `reason` `incompatible_columns`.
+- The result describes the target table, and `returning` gives its changed blocks at their new positions.
+- If a table is dropped or replaced meanwhile, you get `ChunkConflictError` and nothing changes. Run the call again.
+
+Both accept `tag` and take no request ID. [Server rules and limits](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/chunks/copy-area.md)
+
 ## Tag a write
 
 Pass `tag: Uint8Array` to a block or chunk write to attach up to 256 bytes to its commit. An explicit tag, including an empty array, overrides the connection's `helloOptions.default_tag` for a standalone write. Tagging requires the `write_tags` feature. Change and CHUNKS events report the result as a Buffer or null.
