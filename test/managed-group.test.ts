@@ -4,12 +4,12 @@ import test from "node:test";
 import timers from "node:timers/promises";
 
 import {
-  ChunkClient, ChunkConnectionError, ChunkInvalidArgumentError, ChunkOutcomeUnknownError,
+  ChunkAuthError, ChunkClient, ChunkConnectionError, ChunkInvalidArgumentError, ChunkOutcomeUnknownError,
   ChunkPool, ChunkProtocolError, connect, connectPool, connectUri, type ChunkClientOptions,
 } from "../src/index";
 import { FakeWorld, FEATURES } from "./area-fixture";
-import { describeReply, startFakeServer, watchPosition } from "./fake-server";
-import { fast, flag, group, id, identity, index, nextTerm, refused, show, type Member } from "./group-fixture";
+import { describeReply, startFakeServer, watchPosition, type FakeServer } from "./fake-server";
+import { fast, flag, group, id, identity, index, nextTerm, refused, show, type Group, type Member } from "./group-fixture";
 import { bulk, map } from "./wire-fixtures";
 
 const epoch = "e".repeat(32);
@@ -87,6 +87,97 @@ for (const waiting of ["waiting", "joining", "later_state"]) {
       error instanceof ChunkConnectionError && (error.cause as Error).message.includes(`state ${waiting}, reason no_leader`));
   });
 }
+
+const asked = (server: FakeServer) => server.requests.filter(({ line }) => line.startsWith("HELLO")).length;
+const wrongPassword = (error: unknown) => error instanceof ChunkAuthError && error.serverCode === "AUTH_FAILED";
+
+// The server ends the connection of the client while a statement waits.
+async function lose(state: Group, client: ChunkClient): Promise<void> {
+  const respond = state.respond;
+  state.respond = (_, line, socket) => { if (line === "SHOW METRICS") socket.destroy(); return null; };
+  await assert.rejects(client.execute("SHOW METRICS"), ChunkConnectionError);
+  state.respond = respond;
+}
+
+// A member with an empty directory knows no users while it joins, and refuses
+// the right password. The others are asked, and it is asked once.
+for (const reason of [true, false]) for (const position of [0, 1, 2]) {
+  test(`a joining member that knows no users yet${reason ? " and says so" : ""} does not hide the group at position ${position}`, async (t) => {
+    const { state, options, servers, address, joining } = await group(t);
+    const joiner = await joining(reason);
+    const addresses = [address("a"), address("b")];
+    addresses.splice(position, 0, { host: "127.0.0.1", port: joiner.port });
+    const client = new ChunkClient({ ...options, addresses });
+    t.after(() => client.close());
+    for (let connection = 0; connection < 6; connection++) {
+      assert.equal(await client.setBlock(1, 0, { h: 1 }), 7n);
+      await lose(state, client);
+    }
+    // Its refusal is remembered for ten seconds, over all these connections.
+    assert.ok(asked(joiner) >= 1 && asked(joiner) <= 2 && asked(servers.b) >= 6, String([joiner, servers.b].map(asked)));
+  });
+}
+
+// It has not checked the password, so alone it says nothing about it.
+for (const change of [{ drop: ["a", "b"] }, { refuse: ["a", "b"] }] as const) {
+  test(`a server without users of the group ${"drop" in change ? "is quoted if the others are away" : "leaves the verdict to the others"}`, async (t) => {
+    const { state, options, servers, address, joining } = await group(t);
+    const joiner = await joining();
+    Object.assign(state, change);
+    const client = new ChunkClient({ ...options, addresses: [{ host: "127.0.0.1", port: joiner.port }, address("a"), address("b")] });
+    t.after(() => client.close());
+    if ("drop" in change) {
+      await assert.rejects(client.ping(), (error) => error instanceof ChunkConnectionError && /this server has no users of the group yet/.test(error.message) &&
+        error.cause instanceof ChunkAuthError && error.cause.loginReason === "no_group_users");
+      assert.equal(asked(joiner), 1);
+    } else {
+      await assert.rejects(client.ping(), (error) => wrongPassword(error) && (error as ChunkAuthError).reason !== "no_group_users");
+      assert.deepEqual([joiner, servers.a, servers.b].map(asked), [1, 1, 1]);
+    }
+  });
+}
+
+for (const [name, change] of [["all three servers", { refuse: ["a", "b"] }], ["the only server that answers", { drop: ["a", "b"] }]] as const) {
+  test(`a login refused by ${name} fails at once and reaches each server once`, async (t) => {
+    const { state, options, servers, address, joining } = await group(t);
+    const joiner = await joining(false);
+    Object.assign(state, change);
+    const client = new ChunkClient({ ...options, addresses: [address("a"), { host: "127.0.0.1", port: joiner.port }, address("b")] });
+    t.after(() => client.close());
+    await assert.rejects(client.ping(), wrongPassword);
+    assert.deepEqual([servers.a, joiner, servers.b].map(asked), [1, 1, 1]);
+  });
+}
+
+test("a client that has worked with a group goes on when members refuse its login", async (t) => {
+  const { state, options, servers, address, joining } = await group(t);
+  const joiner = await joining();
+  const client = new ChunkClient({ ...options, addresses: [address("a"), address("b"), { host: "127.0.0.1", port: joiner.port }] });
+  t.after(() => client.close());
+  assert.equal(await client.ping(), "PONG");
+  assert.equal(asked(joiner), 1);
+  const forget = () => { for (const server of [servers.a, servers.b, joiner]) server.requests.length = 0; };
+
+  // The old leader comes back with an empty directory.
+  await lose(state, client);
+  forget();
+  Object.assign(state, { leader: "a", term: state.term + 1n, refuse: ["b"] });
+  assert.equal(await client.ping(), "PONG");
+  assert.deepEqual([servers.b, joiner].map(asked), [1, 0]);
+
+  // The members that took this login are away, which says nothing about the password.
+  await lose(state, client);
+  forget();
+  Object.assign(state, { refuse: [], drop: ["a", "b"] });
+  await assert.rejects(client.ping(), (error) => error instanceof ChunkConnectionError);
+  assert.ok(asked(servers.a) > 1 && asked(joiner) === 1, String([servers.a, joiner].map(asked)));
+
+  // The password has changed.
+  Object.assign(state, { refuse: ["a", "b"], drop: [] });
+  forget();
+  await assert.rejects(client.ping(), wrongPassword);
+  assert.deepEqual([servers.a, servers.b, joiner].map(asked), [1, 1, 1]);
+});
 
 test("the fields that earlier servers sent change nothing", async (t) => {
   const { state, options, lines } = await group(t);

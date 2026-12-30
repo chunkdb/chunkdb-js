@@ -160,7 +160,8 @@ export function parseReplicationGroup(reply: ChunkReply): ChunkReplicationGroup 
       // A member and the voter it replaces can share the ID, never the identity.
       if (!MEMBER_ID.test(memberId) || seen.has(identity)) throw malformed(`invalid member in ${key}`, command);
       seen.add(identity);
-      return { memberId, identity, endpoint, ...(member.has("replaces") && { replaces: identityOf(member, "replaces", command) }) };
+      return { memberId, identity, endpoint, ...(member.has("replaces") && { replaces: identityOf(member, "replaces", command) }),
+        ...(member.has("wants_vote") && { wantsVote: booleanOf(field(member, "wants_vote", command), "wants_vote", command) }) };
     });
   };
   const voters = members("voters");

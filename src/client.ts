@@ -3671,8 +3671,9 @@ export class ChunkClient {
     const controller = new AbortController();
     this.discovery = controller;
     try {
-      return await group.discover(seeds, this.groupRoute, this.groupReconnect, controller.signal, (address, inspect) =>
+      return await group.discover(seeds, this.groupRoute, this.groupReconnect, controller.signal, (address, inspect, accepted) =>
         this.openCandidate(address, async (socket, info) => {
+          accepted();
           const hello = info.replication?.group;
           if (!info.features?.includes("quorum_failover") || hello === undefined) return false;
           if (hello.state !== "bootstrapped") {

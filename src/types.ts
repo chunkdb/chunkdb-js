@@ -191,6 +191,11 @@ export interface ChunkReplicationVoter {
   endpoint: string;
   /** Identity of the voter whose vote this member takes. */
   replaces?: string;
+  /**
+   * In `learners`: whether this member gets a vote by itself once it has caught up. Absent in the
+   * other lists and on an earlier server.
+   */
+  wantsVote?: boolean;
 }
 
 /** On the leader: how far another member is. */

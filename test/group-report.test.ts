@@ -63,8 +63,15 @@ test("a group reports versions, pending changes and secret digests, also of kind
   ]);
 });
 
+test("a learner says whether it wants a vote", async () => {
+  const group = await shown({ learners: array(member("c", old, { wants_vote: "#t\r\n" }), member("d", fresh, { wants_vote: no }), member("e", EPOCH)) });
+  assert.deepEqual(group.learners!.map((learner) => learner.wantsVote), [true, false, undefined]);
+  assert.equal("wantsVote" in group.learners![2] || "wantsVote" in group.voters[0], false);
+});
+
 test("a malformed group report is refused", async () => {
   for (const [name, extra] of Object.entries<Record<string, string>>({
+    "wish for a vote as text": { learners: array(member("c", old, { wants_vote: bulk("yes") })) },
     "negative version": { entry_version: integer(-1) },
     "features as text": { log_features: bulk("7") },
     "version of a member": { progress: array(progress({ entry_version: bulk("1") })) },

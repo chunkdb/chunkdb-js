@@ -1,5 +1,5 @@
 import timers from "node:timers/promises";
-import { ChunkBusyError, ChunkConnectionError, ChunkInternalError, ChunkInvalidArgumentError, ChunkProtocolError, ChunkRateLimitedError } from "./errors.js";
+import { ChunkAuthError, ChunkBusyError, ChunkConnectionError, ChunkInternalError, ChunkInvalidArgumentError, ChunkProtocolError, ChunkRateLimitedError } from "./errors.js";
 import { unavailableEndpoint } from "./primary-discovery.js";
 import type { ChunkManagedGroupOptions, ChunkReadPreference, ChunkReplicationGroup, ChunkReplicationGroupInfo, ChunkServerInfo } from "./types.js";
 import { parseChunkUri, resolveAddresses, type Endpoint } from "./uri.js";
@@ -7,7 +7,12 @@ import { parseChunkUri, resolveAddresses, type Endpoint } from "./uri.js";
 type Identity = Extract<ChunkReplicationGroupInfo, { state: "bootstrapped" }>;
 type Status = Extract<ChunkReplicationGroup, { state: "bootstrapped" }>;
 type Inspect = (hello: Identity, status: Status) => boolean;
-type Open = (address: Endpoint, inspect: Inspect) => Promise<ChunkServerInfo | null>;
+/** Calls `accepted` once the server has taken the login. */
+type Open = (address: Endpoint, inspect: Inspect, accepted: () => void) => Promise<ChunkServerInfo | null>;
+
+// How long discovery looks at the other members first after one of them refused
+// the login. A server bans an address that fails too often.
+const REFUSAL_MEMORY_MS = 10_000;
 
 export const SHOW_GROUP = "SHOW REPLICATION GROUP";
 export const LEADER_REFUSALS = new Set(["not_leader", "stale_term", "no_quorum"]);
@@ -46,6 +51,13 @@ function unavailableMember(error: unknown): boolean {
     error instanceof ChunkInvalidArgumentError && error.reason === "replication_fenced";
 }
 
+// This server does not take the user and password. A member that joins knows no
+// users yet. Some builds of the server answer the same there as for a wrong
+// password. A stale login is no verdict: the user changed during the login.
+function loginRefused(error: unknown): error is ChunkAuthError {
+  return error instanceof ChunkAuthError && error.serverCode === "AUTH_FAILED" && error.reason !== "stale_login";
+}
+
 export function managedGroup(options?: ChunkManagedGroupOptions): ManagedGroup | undefined {
   if (options === undefined || options instanceof ManagedGroup) return options;
   return new ManagedGroup(options);
@@ -64,6 +76,9 @@ export class ManagedGroup {
   private configurationIndex = 0n;
   private term = 0n;
   private leader?: string;
+  /** Whether a member has taken this login, and when an address refused it nevertheless. */
+  private accepted = false;
+  private readonly refusals = new Map<string, number>();
   generation = 0;
 
   constructor(options: ChunkManagedGroupOptions) {
@@ -158,35 +173,59 @@ export class ManagedGroup {
     let delay = this.initialMs;
     let cause: unknown;
     let wait = 0;
+    // Each address gets a login that it refused once. If every server that can
+    // be reached refuses it, the user or the password is wrong. A login that
+    // worked before can still work on a server that is away now.
+    const proven = this.accepted;
+    const refused = new Set<string>();
+    let refusal: unknown;
+    // The answer of a server that knows no users yet and has not checked the password.
+    let newcomer: ChunkAuthError | undefined;
+    let known = false;
     for (let pass = 0; pass <= this.maxReconnectAttempts; pass++) {
       signal.throwIfAborted();
       if (pass > 0 || reconnect) {
         await timers.setTimeout(Math.max(delay, wait), undefined, { signal });
         delay = Math.min(delay * 2, this.maxMs);
       }
-      const failures: { limited?: ChunkRateLimitedError } = {};
+      let undecided = false;
+      const failures: { limited?: ChunkRateLimitedError; banned?: ChunkRateLimitedError } = {};
       const probe = async (address: Endpoint, inspect: Inspect) => {
         signal.throwIfAborted();
         try {
-          return await open(address, inspect);
+          return await open(address, inspect, () => { known = this.accepted = true; });
         } catch (error) {
-          if (error instanceof ChunkRateLimitedError) {
-            const previous = failures.limited;
-            if (!previous || (error.retryAfterMs ?? 0n) > (previous.retryAfterMs ?? 0n)) failures.limited = error;
-          } else if (unavailableMember(error)) cause = error;
-          else throw error;
+          if (loginRefused(error)) {
+            refused.add(key(address));
+            if (error.loginReason === "no_group_users") newcomer ??= error;
+            else refusal ??= error;
+          } else if (error instanceof ChunkRateLimitedError) {
+            // A ban follows refused logins and says nothing about the other members.
+            const kind = error.reason === "auth_ban" ? "banned" : "limited";
+            if (kind === "limited") undecided = true;
+            const previous = failures[kind];
+            if (!previous || (error.retryAfterMs ?? 0n) > (previous.retryAfterMs ?? 0n)) failures[kind] = error;
+          } else if (unavailableMember(error)) {
+            cause = error;
+            if (proven || !unavailableEndpoint(error)) undecided = true;
+          } else throw error;
           return null;
         }
       };
       // Visit each seed and member address once. A probe can change the member
       // list, which adds addresses and drops those of members that have left.
       // An advisory leader_endpoint never adds an address.
-      const visited = new Set<string>();
+      const visited = new Set<string>(refused);
       const next = () => [...seeds, ...this.members.values()].find((target) => !visited.has(key(target)));
       const candidates: { address: Endpoint; identity: string; term: bigint; rank: number }[] = [];
       for (let address = next(); address !== undefined; address = next()) {
         const target = address;
         visited.add(key(target));
+        const refusedAt = pass === 0 && this.maxReconnectAttempts > 0 ? this.refusals.get(key(target)) : undefined;
+        if (refusedAt !== undefined && performance.now() - refusedAt < REFUSAL_MEMORY_MS) {
+          undecided = true; // The next pass asks it if the others do not do.
+          continue;
+        }
         await probe(target, (hello, status) => {
           const consistent = this.observe(hello, status);
           const rank = this.rank(status, route);
@@ -194,6 +233,7 @@ export class ManagedGroup {
           return false;
         });
       }
+      if (known) for (const address of refused) this.refusals.set(address, performance.now());
       // Reopen after the pass. Another probe may have seen a newer term or member list.
       const selected = candidates.filter(({ identity, term }) => term === this.term && this.members.has(identity)).sort((a, b) => b.rank - a.rank)[0];
       if (selected && !failures.limited) {
@@ -201,10 +241,14 @@ export class ManagedGroup {
           this.observe(hello, status) && selected.term === this.term && this.rank(status, route) === selected.rank);
         if (info !== null) return info;
       }
-      const { limited } = failures;
+      if (!known && refusal !== undefined && !undecided) throw refusal;
+      const { banned } = failures, limited = failures.limited ?? (known ? undefined : banned);
       if (limited && (pass === this.maxReconnectAttempts || (limited.retryAfterMs ?? 0n) > BigInt(this.maxMs))) throw limited;
-      wait = Number(limited?.retryAfterMs ?? 0n);
+      if (banned) cause = banned;
+      wait = Math.min(Number((limited ?? banned)?.retryAfterMs ?? 0n), this.maxMs);
     }
-    throw new ChunkConnectionError(`no eligible replication group member for ${route}`, { phase: "connect", cause });
+    if (refusal !== undefined && !known && !proven) throw refusal;
+    if (known || newcomer === undefined) throw new ChunkConnectionError(`no eligible replication group member for ${route}`, { phase: "connect", cause });
+    throw new ChunkConnectionError(`no eligible replication group member for ${route}: ${newcomer.message}`, { phase: "connect", cause: newcomer });
   }
 }
