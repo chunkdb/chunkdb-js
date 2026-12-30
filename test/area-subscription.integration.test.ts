@@ -35,19 +35,20 @@ async function compare(subscription: ChunkAreaSubscription, client: ChunkClient,
   for (const cached of subscription.chunks()) assert.deepEqual(cached.decode(), expected.get(`${cached.cx},${cached.cy}`));
 }
 
-/** Forwards connections to the server and reports the first page that a client reads. */
-async function firstScan(port: number, act: () => void): Promise<{ port: number; close(): void }> {
+/** Forwards connections to the server and calls `page` before it sends each page request of a client, with its number from 1. */
+async function proxyScans(port: number, page: (number: number) => Promise<void> | void): Promise<{ port: number; close(): void }> {
   const sockets = new Set<net.Socket>();
-  let seen = false;
+  let pages = 0;
   const proxy = net.createServer((client) => {
     const server = net.connect(port, "127.0.0.1");
     for (const [from, to] of [[client, server], [server, client]]) {
       sockets.add(from);
       from.on("error", () => {});
       from.on("close", () => { to.destroy(); });
+      let sent = Promise.resolve();
       from.on("data", (bytes: Buffer) => {
-        if (!seen && from === client && bytes.includes("SCAN CHUNKS")) { seen = true; act(); }
-        to.write(bytes);
+        const scans = from === client && bytes.includes("SCAN CHUNKS");
+        sent = sent.then(async () => { if (scans) await page(pages += 1); to.write(bytes); });
       });
     }
   });
@@ -59,7 +60,11 @@ test("area subscription: writes and deletes during loads leave the server's stat
   const server = await startServer();
   const client = await connectUri(server.uri), writer = await connectUri(server.uri);
   let subscription: ChunkAreaSubscription | undefined, writes = 0, atFirstPage = -1;
-  const proxy = await firstScan(server.port, () => { atFirstPage = writes; });
+  // The second request waits for two commits after the first one. The second of them began after the first page did.
+  const proxy = await proxyScans(server.port, async (number) => {
+    if (number === 1) atFirstPage = writes;
+    while (number === 2 && writes < atFirstPage + 2) await new Promise((resolve) => { setTimeout(resolve, 1); });
+  });
   const reader = await connectUri(server.uri.replace(`:${server.port}/`, `:${proxy.port}/`));
   try {
     await client.createTable(table, { columns: [{ name: "n", type: "u32" }, { name: "label", type: "text(16)", nullable: true }], chunk: { width: 4, height: 4 } });
@@ -102,7 +107,6 @@ test("area subscription: writes and deletes during loads leave the server's stat
       // Small pages, so that writes commit between two of them.
       if (subscription === undefined) {
         subscription = await reader.subscribeArea(table, { area, pageSize: 8, ...fast });
-        // The second of two commits after the first page began after it too.
         assert.ok(atFirstPage >= 0 && writes >= atFirstPage + 2, "no write ran during the first load");
         for (const { cx, cy, version } of subscription.chunks()) versions.set(`${cx},${cy}`, version);
       } else {
