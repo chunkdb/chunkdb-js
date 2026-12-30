@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import type { Socket } from "node:net";
 import test from "node:test";
 import timers from "node:timers/promises";
+import { inspect } from "node:util";
 
 import {
   ChunkAuthError, ChunkClient, ChunkConnectionError, ChunkInvalidArgumentError, ChunkOutcomeUnknownError,
   ChunkPool, ChunkProtocolError, ChunkRateLimitedError, connect, connectPool, connectUri, type ChunkClientOptions,
 } from "../src/index";
+import { managedGroup } from "../src/managed-group";
 import { FakeWorld, FEATURES } from "./area-fixture";
 import { describeReply, startFakeServer, watchPosition, type FakeServer } from "./fake-server";
 import { fast, flag, group, id, identity, index, nextTerm, refused, show, type Group, type Member } from "./group-fixture";
@@ -198,6 +200,27 @@ test("a changed password is told while a member is down", { timeout: 20_000 }, a
   await assert.rejects(watch.next(), wrongPassword);
   for (let call = 0; call < 20; call++) await assert.rejects(client.ping(), wrongPassword);
   assert.ok(asked(servers.a) >= 1 && asked(servers.a) <= 2, String(asked(servers.a)));
+});
+
+// The clients of a pool share the group, and one of them changes the password.
+// The refusals of the old password say nothing about the new one.
+test("refusals of an old password do not lock out the new one", { timeout: 20_000 }, async (t) => {
+  const { state, options, servers, address, lines } = await group(t, "a");
+  state.respond = (_, line) => line.startsWith("ALTER USER") ? "+OK\r\n" : undefined;
+  const managed = managedGroup(options.managedGroup);
+  const [client, other] = [1, 2].map(() => new ChunkClient({ ...options, managedGroup: managed, addresses: [address("a"), address("b")] }));
+  t.after(() => Promise.all([client.close(), other.close()]));
+  assert.equal(await other.ping(), "PONG");
+  await client.rotatePassword("new-password");
+  state.password = "new-password"; // The old one is dropped.
+  await lose(state, client);
+  await lose(state, other);
+  for (const server of [servers.a, servers.b]) server.requests.length = 0;
+  for (let call = 0; call < 5; call++) await assert.rejects(other.ping(), wrongPassword);
+  assert.deepEqual([servers.a, servers.b].map(asked), [1, 1]);
+  assert.equal(await client.setBlock(1, 0, { h: 1 }), 7n);
+  assert.equal(lines("a").at(-1), "SET BLOCK 1 0 IN t h = $1");
+  assert.doesNotMatch(inspect(managed, { depth: 6, showHidden: true }), /new-password|secret"|'secret'/);
 });
 
 for (const works of [true, false]) {

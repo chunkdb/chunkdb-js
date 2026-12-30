@@ -1,3 +1,4 @@
+import { createHmac, randomBytes } from "node:crypto";
 import timers from "node:timers/promises";
 import { ChunkAuthError, ChunkBusyError, ChunkConnectionError, ChunkInternalError, ChunkInvalidArgumentError, ChunkProtocolError, ChunkRateLimitedError } from "./errors.js";
 import { unavailableEndpoint } from "./primary-discovery.js";
@@ -24,6 +25,16 @@ export function refusedByLeader(error: unknown): boolean {
   return error instanceof ChunkInvalidArgumentError && error.reason !== undefined && LEADER_REFUSALS.has(error.reason) &&
     (error.keys.applied === undefined || error.keys.applied === "false");
 }
+
+/** How the servers answer one user and password, by address. rotatePassword changes that of one client only. */
+class Logins {
+  /** Addresses of members that took the login, and of servers that refused it. */
+  readonly accepted = new Set<string>();
+  readonly refusals = new Map<string, Refusal>();
+  /** The login on its way to each address. It resolves an error if the server could not be reached. */
+  readonly asking = new Map<string, Promise<unknown>>();
+}
+type Credentials = () => { user: string; password: string };
 
 function invalid(message: string): never {
   throw new ChunkProtocolError(message, { phase: "protocol", command: SHOW_GROUP });
@@ -95,11 +106,9 @@ export class ManagedGroup {
   private leader?: string;
   /** Where the members say that the leader of `term` is. */
   private leaderAddress?: string;
-  /** Addresses of members that took the login, and of servers that refused it. */
-  private readonly accepted = new Set<string>();
-  private readonly refusals = new Map<string, Refusal>();
-  /** The login on its way to each address. It resolves an error if the server could not be reached. */
-  private readonly asking = new Map<string, Promise<unknown>>();
+  /** The answers to each user and password that the clients of the group log in with, by a digest under a random secret. */
+  private readonly secret = randomBytes(32);
+  private readonly logins = new Map<string, Logins>();
   generation = 0;
 
   constructor(options: ChunkManagedGroupOptions) {
@@ -190,42 +199,53 @@ export class ManagedGroup {
     return 0;
   }
 
+  private loginsOf(credentials: Credentials): Logins {
+    const { user, password } = credentials();
+    const id = createHmac("sha256", this.secret).update(JSON.stringify([user, password])).digest("base64");
+    let logins = this.logins.get(id);
+    if (logins === undefined) this.logins.set(id, logins = new Logins());
+    return logins;
+  }
+
   // The refusal of an address that must not be asked again now.
-  private refusalOf(address: string): Refusal | undefined {
-    const refusal = this.refusals.get(address);
+  private refusalOf(logins: Logins, address: string): Refusal | undefined {
+    const refusal = logins.refusals.get(address);
     const promoted = refusal !== undefined && address === this.leaderAddress && this.term > refusal.term;
     return refusal === undefined || promoted || performance.now() - refusal.at >= REFUSAL_MEMORY_MS ? undefined : refusal;
   }
 
   // Sends the login, unless another caller learns meanwhile that the address refuses it.
-  private async login(address: Endpoint, inspect: Inspect, signal: AbortSignal, open: Open, accepted: () => void): Promise<ChunkServerInfo | null> {
-    const id = key(address), asking = this.asking.get(id);
+  private async login(credentials: Credentials, address: Endpoint, inspect: Inspect, signal: AbortSignal, open: Open, accepted: () => void): Promise<ChunkServerInfo | null> {
+    const logins = this.loginsOf(credentials);
+    const id = key(address), asking = logins.asking.get(id);
+    // If the password has changed meanwhile, nobody knows which one was sent.
+    const same = () => this.loginsOf(credentials) === logins;
     let done: (away?: unknown) => void = () => {};
     if (asking === undefined) {
-      this.asking.set(id, new Promise((resolve) => { done = (away) => { this.asking.delete(id); done = () => {}; resolve(away); }; }));
+      logins.asking.set(id, new Promise((resolve) => { done = (away) => { logins.asking.delete(id); done = () => {}; resolve(away); }; }));
     } else {
       const away = await new Promise((resolve, reject) => {
         const abort = () => { reject(signal.reason); };
         signal.addEventListener("abort", abort, { once: true });
         void asking.then((value) => { signal.removeEventListener("abort", abort); resolve(value); });
       });
-      const refusal = this.refusalOf(id);
+      const refusal = this.refusalOf(logins, id);
       if (refusal !== undefined) throw refusal.error;
       if (away !== undefined) throw away;
     }
     try {
       return await open(address, inspect, (info) => {
-        this.refusals.delete(id);
+        if (same()) logins.refusals.delete(id);
         if (knowsUsers(info)) {
-          this.accepted.add(id);
+          if (same()) logins.accepted.add(id);
           accepted();
         }
         done();
       });
     } catch (error) {
-      if (loginRefused(error)) {
-        this.refusals.set(id, { at: performance.now(), term: this.term, error, address });
-        if (error.loginReason === "no_group_users") this.accepted.delete(id); // It has a new directory.
+      if (loginRefused(error) && same()) {
+        logins.refusals.set(id, { at: performance.now(), term: this.term, error, address });
+        if (error.loginReason === "no_group_users") logins.accepted.delete(id); // It has a new directory.
       }
       if (!signal.aborted && unavailableEndpoint(error)) done(error);
       throw error;
@@ -235,17 +255,17 @@ export class ManagedGroup {
   }
 
   async discover(seeds: readonly Endpoint[], route: ChunkReadPreference, reconnect: boolean,
-    signal: AbortSignal, open: Open): Promise<ChunkServerInfo> {
+    signal: AbortSignal, credentials: Credentials, open: Open): Promise<ChunkServerInfo> {
     let delay = this.initialMs;
     let cause: unknown;
     let wait = 0;
     // If every server that can be reached refuses the login, the user or the
     // password is wrong. A login that worked before can still work on a member
     // that is away now, unless one that took it refuses it now.
-    const proven = this.accepted.size !== 0;
+    let logins = this.loginsOf(credentials), proven = logins.accepted.size !== 0;
     let known = false;
     const targets = () => [...seeds, ...this.members.values()];
-    const refusals = () => [...new Set(targets().map(key))].flatMap((id) => this.refusalOf(id) ?? []);
+    const refusals = () => [...new Set(targets().map(key))].flatMap((id) => this.refusalOf(logins, id) ?? []);
     const wrong = () => refusals().filter(({ error }) => error.loginReason !== "no_group_users");
     for (let pass = 0; pass <= this.maxReconnectAttempts; pass++) {
       signal.throwIfAborted();
@@ -253,12 +273,14 @@ export class ManagedGroup {
         await timers.setTimeout(Math.max(delay, wait), undefined, { signal });
         delay = Math.min(delay * 2, this.maxMs);
       }
+      logins = this.loginsOf(credentials);
+      proven = logins.accepted.size !== 0;
       let undecided = false;
       const failures: { limited?: ChunkRateLimitedError; banned?: ChunkRateLimitedError } = {};
       const probe = async (address: Endpoint, inspect: Inspect) => {
         signal.throwIfAborted();
         try {
-          return await this.login(address, inspect, signal, open, () => { known = true; });
+          return await this.login(credentials, address, inspect, signal, open, () => { known = true; });
         } catch (error) {
           if (loginRefused(error)) {
             // The refusal is remembered.
@@ -279,7 +301,7 @@ export class ManagedGroup {
       // list, which adds addresses and drops those of members that have left.
       // An advisory leader_endpoint never adds an address.
       const visited = new Set<string>();
-      const next = () => targets().find((target) => !visited.has(key(target)) && this.refusalOf(key(target)) === undefined);
+      const next = () => targets().find((target) => !visited.has(key(target)) && this.refusalOf(logins, key(target)) === undefined);
       const candidates: { address: Endpoint; identity: string; term: bigint; rank: number }[] = [];
       for (let address = next(); address !== undefined; address = next()) {
         const target = address;
@@ -299,7 +321,7 @@ export class ManagedGroup {
         if (info !== null) return info;
       }
       if (!known) {
-        const changed = wrong().find(({ address }) => this.accepted.has(key(address)));
+        const changed = wrong().find(({ address }) => logins.accepted.has(key(address)));
         if (changed) throw changed.error;
         if (!proven && !undecided && wrong().length !== 0) throw wrong()[0].error;
       }

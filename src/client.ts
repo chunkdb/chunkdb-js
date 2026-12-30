@@ -3671,7 +3671,7 @@ export class ChunkClient {
     const controller = new AbortController();
     this.discovery = controller;
     try {
-      return await group.discover(seeds, this.groupRoute, this.groupReconnect, controller.signal, (address, inspect, accepted) =>
+      return await group.discover(seeds, this.groupRoute, this.groupReconnect, controller.signal, () => this.options, (address, inspect, accepted) =>
         this.openCandidate(address, async (socket, info) => {
           accepted(info);
           const hello = info.replication?.group;
