@@ -50,11 +50,12 @@ import { captureAreaPage, decodeAreaPage, rawAreaReplyOptions, type AreaPageRequ
 import { parseSectionedForm } from "./chunk-sections.js";
 import { checkRoutedStatement, statusShowsPrimary, unavailableEndpoint } from "./primary-discovery.js";
 import { LEADER_REFUSALS, managedGroup, SHOW_GROUP, type ManagedGroup } from "./managed-group.js";
-import { decodeChunkScanPage, scanAllChunks, scanAllChunks3D } from "./chunk-scan.js";
+import { decodeChunkScanPage, kScanForms, scanAllChunks, scanAllChunks3D, type ChunkScanFormEntry } from "./chunk-scan.js";
 import { BLOCK_LOOKUP, blockLookupOptions, blockRangeRequest, blockBounds, blockPointClause, blockPointsClause, decodeBlockLookup, decodeBlockPoints, decodeBlockRead } from "./block-lookup.js";
 import { ChunkExpr, encodeArgs, whereClause } from "./conditions.js";
 import { countParameters, encodeStatement, isWatchPushKind, MAX_WATCH_MESSAGE_BYTES, ReplyReader, type ChunkParameter, type ChunkReply, type ErrorReply, type PushReply, type ReplyLimits } from "./protocol.js";
-import { filterClause, ChunkWatch, kWatchAck, kWatchArea, kWatchPause, kWatchSibling, kWatchStream } from "./watch.js";
+import { filterClause, ChunkWatch, kWatchAck, kWatchArea, kWatchPause, kWatchPeer, kWatchSibling, kWatchStream } from "./watch.js";
+import { ChunkAreaSubscription } from "./area-subscription.js";
 import { frameHead, replicationFrame } from "./replication.js";
 import { idRetriesOf, isUnknownOutcome, refusesNewId, repeatable, repeatPause, requestIdBytes, requestIdWindowMs } from "./request-id.js";
 import { ChunkResumableWatch } from "./resumable-watch.js";
@@ -200,6 +201,7 @@ import type {
   ChunkResumableReplicationWatchOptions,
   ChunkResumableWatchOptions,
   ChunkResumableWatchPositionOptions,
+  ChunkAreaSubscriptionOptions,
   ParsedChunkUri,
 } from "./types.js";
 import {
@@ -1087,6 +1089,15 @@ export class ChunkClient {
     return ChunkResumableWatch.open(this.watchFactory(table), table, options, "table", this.options.addresses !== undefined);
   }
 
+  /**
+   * Loads the chunks of an area and follows their changes on dedicated
+   * connections. The area can move. Close the subscription separately.
+   */
+  subscribeArea(table: string, options: ChunkAreaSubscriptionOptions): Promise<ChunkAreaSubscription> {
+    if (this.disposed) return Promise.reject(new ChunkConnectionError("client is closed", { phase: "connect" }));
+    return ChunkAreaSubscription.open(() => this.watchFactory(table), table, options, this.options.addresses !== undefined);
+  }
+
   private watchFactory(table = this.options.table): () => ChunkClient {
     // The stream, any later schema lookups and all resume attempts belong
     // to one member. Slot positions and catalog views can be member-local.
@@ -1099,6 +1110,13 @@ export class ChunkClient {
       client.groupRoute = "leader";
       return client;
     };
+  }
+
+  /** @internal The group member, or the address, that an open connection reached. */
+  [kWatchPeer](): string | undefined {
+    const host = this.socket?.remoteAddress, group = this.info?.replication?.group;
+    if (!host) return undefined;
+    return group?.state === "bootstrapped" ? group.identity : `${host}:${this.socket!.remotePort}`;
   }
 
   /** @internal Verify watch metadata on the selected server, preserving its TLS identity. */
@@ -1918,7 +1936,17 @@ export class ChunkClient {
     return scanAllChunks3D(this, options);
   }
 
-  private async scanChunksDataOp(options: Omit<ChunkScanOptions2D | ChunkScanOptions3D, "after">, dims: 2 | 3, after: readonly bigint[] | undefined): Promise<ChunkScanPage3D> {
+  /** @internal A page with the encoded forms, and the layout that they follow. */
+  [kScanForms](options: Omit<ChunkScanOptions2D | ChunkScanOptions3D, "after">, dims: 2 | 3, after?: readonly bigint[]): Promise<{ page: Omit<ChunkScanPage3D, "chunks"> & { chunks: ChunkScanFormEntry[] }; layout: TableLayout }> {
+    return this.enqueueRead(async () => {
+      const raw: { layout?: TableLayout } = {};
+      const page = await this.scanChunksDataOp(options, dims, after, raw);
+      return { page, layout: raw.layout! };
+    });
+  }
+
+  private async scanChunksDataOp(options: Omit<ChunkScanOptions2D | ChunkScanOptions3D, "after">, dims: 2 | 3, after: readonly bigint[] | undefined,
+    raw?: { layout?: TableLayout }): Promise<ChunkScanPage3D> {
     const command = "SCAN CHUNKS", table = this.tableOf(options);
     if (options.area !== undefined && options.blocks !== undefined) throw requestError("AREA and BLOCKS exclude each other", command);
     const filtered = options.where !== undefined || options.blocks !== undefined;
@@ -1943,7 +1971,8 @@ export class ChunkClient {
       statement += filter;
       if (options.withData) statement += ` WITH DATA${columnsClause(options.columns ?? [])}`;
       const reply = await this.run(statement, encodeArgs(layout, options.where?.args, command), command);
-      return decodeChunkScanPage(layout, reply, { dims, after, since: options.since, limit: options.limit, withData: options.withData === true, epoch, indexes, filtered });
+      if (raw !== undefined) raw.layout = layout;
+      return decodeChunkScanPage(layout, reply, { dims, after, since: options.since, limit: options.limit, withData: options.withData === true, epoch, indexes, filtered, raw: raw !== undefined });
     });
   }
 

@@ -9,15 +9,20 @@ import { repoRoot, startServer } from "./server-harness";
 const run = promisify(execFile);
 const root = repoRoot();
 const guide = fs.readFileSync(path.join(root, "docs/CHANGE_FEED.md"), "utf8");
-const output = /^## Fill an area and watch a change\n[\s\S]*?^```output\n([\s\S]*?)^```/m.exec(guide)?.[1];
+const outputOf = (page: string, heading: string) =>
+  new RegExp(`^## ${heading}\\n[\\s\\S]*?^\`\`\`output\\n([\\s\\S]*?)^\`\`\``, "m").exec(page)?.[1];
+const areas = fs.readFileSync(path.join(root, "docs/AREA_SUBSCRIPTIONS.md"), "utf8");
 
-test("world example prints the change feed guide's output on every run", { timeout: 20000 }, async () => {
-  assert.ok(output, "docs/CHANGE_FEED.md: missing the world example's output");
+for (const [name, output] of [
+  ["world", outputOf(guide, "Fill an area and watch a change")],
+  ["moving-player", outputOf(areas, "Follow a moving player")],
+]) test(`${name} example prints its guide's output on every run`, { timeout: 20000 }, async () => {
+  assert.ok(output, "the guide lacks the output of the example");
   const server = await startServer();
   try {
     for (let attempt = 0; attempt < 2; attempt++) {
       // `@chunkdb/client` resolves to this package's build (npm run build).
-      const { stdout, stderr } = await run(path.join(root, "node_modules/.bin/tsx"), ["examples/world.ts"], {
+      const { stdout, stderr } = await run(path.join(root, "node_modules/.bin/tsx"), [`examples/${name}.ts`], {
         cwd: root, env: { ...process.env, CHUNKDB_URI: `${server.uri}world_js` }, timeout: 8000,
       });
       assert.equal(stderr, "");

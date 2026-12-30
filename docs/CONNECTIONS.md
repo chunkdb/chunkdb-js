@@ -242,6 +242,7 @@ On TLS 1.2 a server certificate signed with Ed25519 or Ed448 defines no binding,
 | `ChunkSlotLostError` | The slot was dropped, or its retained history or a projected column is gone. Inspect `slotReason` for the loss cause and rebuild state before recreating the slot. |
 | `ChunkResyncRequiredError` | The `since` revision is below the retained deletion floor; rescan without `since`. `reason` and `floor` describe it. |
 | `ChunkBadRequestError`, `ChunkServerProtocolError`, `ChunkInternalError` | The server refused the framing, the protocol negotiation, or failed; fatal retry classes. |
+| `ChunkAreaCacheError` | The chunks of an [area subscription](AREA_SUBSCRIPTIONS.md#memory) exceed `maxCacheBytes`. `bytes` is what the area needs at least. |
 | `ChunkUnknownCommandError` | Check command spelling and server capabilities. |
 | `ChunkMigrationError` | Inspect the failed step, earlier results and cause. |
 | `ChunkServerError` | Any other or future code: inspect `serverCode` and `serverMessage`. Every class above extends it. |

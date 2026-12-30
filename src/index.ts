@@ -2,10 +2,12 @@ export { ChunkClient, connect, connectUri } from "./client.js";
 export { ChunkPool, connectPool } from "./pool.js";
 export { ChunkWatch } from "./watch.js";
 export { ChunkResumableWatch } from "./resumable-watch.js";
+export { ChunkAreaChunk, ChunkAreaSubscription } from "./area-subscription.js";
 export { ChunkRowMapper, type ChunkMapFormOptions, type ChunkMappedChunk, type ChunkMappedRow, type ChunkRowColumns, type ChunkRowColumnType, type ChunkRowDescription } from "./row-mapper.js";
 export { ChunkExpr, expr } from "./conditions.js";
 export { emptyChunk } from "./chunk-form.js";
 export {
+  ChunkAreaCacheError,
   ChunkAuthError,
   ChunkConditionFailedError,
   ChunkBusyError,
@@ -130,6 +132,15 @@ export type {
   ChunkWatchAreas,
   ChunkResumableWatchOptions,
   ChunkResumableWatchPositionOptions,
+  ChunkAreaSubscriptionOptions,
+  ChunkAreaCoord,
+  ChunkAreaChange,
+  ChunkAreaEvent,
+  ChunkAreaLoadEvent,
+  ChunkAreaChangeEvent,
+  ChunkAreaMoveEvent,
+  ChunkAreaResetEvent,
+  ChunkAreaProgressEvent,
   ChunkSchemaEvent,
   ChunkResyncEvent,
   ChunkPosition,

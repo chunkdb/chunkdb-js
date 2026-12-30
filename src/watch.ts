@@ -27,6 +27,8 @@ import { ChunkBits, checkChannel, checkInt64Coordinate, checkName, requestError,
 // Internal stream access; ordinary operations never switch their connection to WATCH.
 export const kWatchStream = Symbol("watchStream");
 export const kWatchSibling = Symbol("watchSibling");
+export const kWatchPeer = Symbol("watchPeer");
+export const kWatchSession = Symbol("watchSession");
 export const kWatchSlotFloors = Symbol("watchSlotFloors");
 export const kWatchPause = Symbol("watchPause");
 export const kWatchAck = Symbol("watchAck");
@@ -456,6 +458,9 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
 
   /** @internal */
   [kWatchProjection](): WatchProjection | undefined { return this.projection; }
+
+  /** @internal The stream's client. Its sibling reads from the same server. */
+  [kWatchSession](): ChunkClient { return this.stream; }
 
   /**
    * Drains earlier pushes; for slots, UNWATCH persists accepted ACKs before OK.

@@ -61,6 +61,7 @@ A chunk version identifies committed state and orders writes within the same tab
 | `migrate(units)` | ordered `ChunkMigrationResult[]` |
 | `listMigrations()` | `{ name, appliedMs, user, statement, outcome?, steps? }[]` in applied order |
 | `watch(table, watchOptions?)` | `ChunkWatch` async iterator |
+| `subscribeArea(table, subscriptionOptions)` | `ChunkAreaSubscription` async iterator with the [chunks of an area and their changes](AREA_SUBSCRIPTIONS.md) |
 | `watchSlotMember(table, slot, member, { ackTimeoutMs })` | [Dedicated slot member with its assigned partitions](SLOTS.md#join-a-slot-member-group) |
 | `watchCatalog({ after? }?)`, `watchReplication(table, { after?, dims? }?)` | dedicated [catalog and replication streams](CHANGE_FEED.md#watch-the-catalog) |
 | `applyReplication(wire)` | `"applied"` or `"skipped"` for the [frame of a replication event](CHANGE_FEED.md#apply-replication) |
@@ -92,6 +93,7 @@ Block and chunk writes accept a binary [commit tag](VALUES.md#tag-a-write) throu
 Block and chunk writes accept `publish: { channel, payload }` to attach an application message to the commit. See [change feed](CHANGE_FEED.md).
 `watchOptions` accepts `slot`, `partitions`, `area`, `area3D`, `areas`, `areas3D`, `after`, `columns`, `noBefore`, `chunks`, `channels`, `ackTimeoutMs` and `takeover`.
 `watchResumable` also accepts `maxReconnectAttempts`, `initialReconnectDelayMs` and `maxReconnectDelayMs`.
+`subscriptionOptions` accepts `area`, `area3D`, `areas`, `areas3D`, `columns`, `maxCacheBytes`, `pageSize` and the reconnect options of `watchResumable`. `ChunkAreaSubscription` has `move(areas)`, `get(cx, cy, cz?)`, `chunks()`, `size`, `cacheBytes`, `areas`, `position`, `complete`, `consistent` and `close()`.
 Both watch iterators expose `start` and `close()`. An ordinary table watch also supports `replaceAreas(areas)`.
 For a slot, `ChunkWatch.ack(revision)` takes a bigint and `ChunkResumableWatch.ack(position)` takes the event's epoch and revision.
 `slotOptions` accepts `area`, `area3D`, `areas`, `areas3D`, `columns`, `noBefore`, `chunks`, `channels`, `ifNotExists`, `ifEpoch`, `partitions` and `owner`.

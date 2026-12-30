@@ -3,7 +3,12 @@ import type { ChunkReply } from "./protocol.js";
 import { epochOf, isInt64, mapOf, uint64Of } from "./schema.js";
 import type { TableLayout } from "./schema.js";
 import type { ChunkCoord, ChunkCoord3D, ChunkScanEntry3D, ChunkScanDataPage, ChunkScanOptions, ChunkScanOptions3D, ChunkScanPage3D } from "./types.js";
+import { parseSectionedForm } from "./chunk-sections.js";
 import { checkDecodedChunkCells, decodeSectionedChunk } from "./sectioned-chunk.js";
+import { StaleSchemaError } from "./values.js";
+
+/** @internal Scan pages with encoded forms, for a cache that decodes on demand. */
+export const kScanForms = Symbol("scanForms");
 
 export interface ScanDecodeOptions {
   dims: 2 | 3;
@@ -15,7 +20,12 @@ export interface ScanDecodeOptions {
   indexes: readonly number[];
   /** The scan has WHERE or BLOCKS: the reply carries `after` and a page may be empty. */
   filtered?: boolean;
+  /** Keep the encoded forms and leave their decoding to the caller. */
+  raw?: boolean;
 }
+
+/** A raw scan entry has `form` in place of `chunk`. */
+export interface ChunkScanFormEntry extends ChunkScanEntry3D { form?: Buffer | null }
 
 function bad(message: string): never { throw new ChunkProtocolError(message, { phase: "protocol", command: "SCAN CHUNKS" }); }
 
@@ -40,14 +50,14 @@ export function decodeChunkScanPage(layout: TableLayout, reply: ChunkReply, opti
   if (options.limit !== undefined && rows.items.length > options.limit) bad("scan page exceeds the requested limit");
   const frontier = position.type === "null" ? null : uint64Of(position, "completed frontier", command);
   const formIndex = options.dims + 1;
-  if (options.withData) {
+  if (options.withData && options.raw !== true) {
     let forms = 0;
     for (const row of rows.items) {
       if (row.type === "array" && row.items[formIndex]?.type === "bulk") forms += 1;
     }
     checkDecodedChunkCells(layout, options.indexes, forms, command);
   }
-  const chunks: ChunkScanEntry3D[] = [];
+  const chunks: ChunkScanFormEntry[] = [];
   let previous = options.after;
   for (const row of rows.items) {
     if (row.type !== "array" || row.items.length < formIndex + (options.withData ? 1 : 0)) bad("invalid scan entry arity");
@@ -56,13 +66,20 @@ export function decodeChunkScanPage(layout: TableLayout, reply: ChunkReply, opti
     previous = point;
     const version = uint64Of(row.items[options.dims], "retained chunk version", command, false);
     if (options.since !== undefined && version <= options.since) bad("scan entry does not advance the requested revision");
-    const entry: ChunkScanEntry3D = { cx: point[0], cy: point[1], cz: options.dims === 3 ? point[2] : 0n, version };
+    const entry: ChunkScanFormEntry = { cx: point[0], cy: point[1], cz: options.dims === 3 ? point[2] : 0n, version };
     if (options.withData) {
       const form = row.items[formIndex];
       entry.deleted = form.type === "null";
       if (form.type === "null") {
         if (options.since === undefined) bad("ordinary scan contains a tombstone");
-        entry.chunk = null;
+        if (options.raw) entry.form = null;
+        else entry.chunk = null;
+      } else if (options.raw) {
+        if (form.type !== "bulk") bad("scan data is neither a form nor a tombstone");
+        const header = parseSectionedForm(form.value);
+        if (header.schemaVersion !== BigInt(layout.schema.version)) throw new StaleSchemaError("chunk form schema version mismatch", { phase: "protocol" });
+        if (header.version !== version) bad("chunk form and scan version differ");
+        entry.form = form.value;
       } else {
         if (form.type !== "bulk") bad("scan data is neither a form nor a tombstone");
         entry.chunk = decodeSectionedChunk(layout, form.value, options.indexes);

@@ -7,6 +7,7 @@ import {
   ChunkClient, ChunkConnectionError, ChunkInvalidArgumentError, ChunkOutcomeUnknownError,
   ChunkPool, ChunkProtocolError, connect, connectPool, connectUri, type ChunkClientOptions,
 } from "../src/index";
+import { FakeWorld, FEATURES } from "./area-fixture";
 import { describeReply, scramResponder, startFakeServer, watchPosition, type FakeServer } from "./fake-server";
 import { testTlsPem } from "./tls-cert";
 
@@ -774,4 +775,61 @@ test("a write with an ID and idRetries is repeated on the next leader after an u
   assert.equal(await next.setBlock(1, 2, { h: 1 }, { id: "x", idRetries: 4 }), 9n);
   assert.deepEqual(lines("b").filter((line) => line === write), [write, write]);
   assert.deepEqual(lines("a").filter((line) => line === write), [write]);
+});
+
+test("an area subscription reads its pages from the member of its watch", { timeout: 10_000 }, async (t) => {
+  const { state, options, servers, address } = await group(t);
+  const worlds = { a: new FakeWorld(), b: new FakeWorld() };
+  worlds.b.commit([0, 0, 1], [1, 0, 2]);
+  // The next leader is ahead. A position of the old one says nothing about it.
+  worlds.a.commit([0, 0, 1], [1, 0, 2]);
+  worlds.a.commit([1, 0, null], [2, 0, 3]);
+  state.features = FEATURES;
+  state.respond = (member, line, socket) => {
+    if (!/^(DESCRIBE|WATCH|SCAN|UNWATCH)/.test(line)) return undefined;
+    const reply = worlds[member].reply(line, socket);
+    for (const watcher of worlds[member].watchers) watcher.early = undefined;
+    return reply;
+  };
+  const client = await connect({ ...options, addresses: [address("a"), address("b")] });
+  t.after(() => client.close());
+  const ids = () => [...subscription.chunks()].map(({ cx, version }) => [cx, version]).sort();
+  const subscription = await client.subscribeArea("t", { area: { cx0: 0, cy0: 0, cx1: 3, cy1: 0 }, ...fast, maxReconnectAttempts: 5 });
+  t.after(() => subscription.close());
+  assert.deepEqual(ids(), [[0n, 11n], [1n, 11n]]);
+  assert.equal(servers.a.requests.some(({ line }) => line.startsWith("SCAN") || line.startsWith("WATCH")), false);
+  worlds.b.commit([0, 0, 5]);
+  const change = await subscription.next();
+  assert.equal(change.value?.kind, "change");
+
+  state.leader = "a";
+  state.term += 1n;
+  worlds.b.disconnect();
+  const reset = await subscription.next();
+  assert.deepEqual(reset.value, { kind: "reset", reason: "server", position: { epoch: worlds.a.epoch, revision: 12n } });
+  const load = await subscription.next();
+  assert.equal(load.value?.kind, "load");
+  assert.deepEqual(ids(), [[0n, 11n], [2n, 12n]]);
+  assert.equal(servers.a.requests.filter(({ line }) => line.startsWith("SCAN")).length, 2);
+
+  // The address of the watch answers as another member when the pages are
+  // about to be read. They are read from the member of the next watch.
+  const before = servers.a.requests.length;
+  let replaced = false, watches = 0;
+  const respond = state.respond;
+  state.respond = (member, line, socket) => {
+    if (line.startsWith("WATCH")) { watches += 1; replaced = watches === 1; }
+    return respond(member, line, socket);
+  };
+  state.modify = (_, hello, entries) => {
+    if (!hello || !replaced) return;
+    replaced = false;
+    entries.identity = bulk(identity("a", 3));
+  };
+  const second = await client.subscribeArea("t", { area: { cx0: 0, cy0: 0, cx1: 3, cy1: 0 }, ...fast, maxReconnectAttempts: 5 });
+  t.after(() => second.close());
+  assert.equal(second.size, 2);
+  assert.equal(watches, 2);
+  // The page of the other member was read once and not used.
+  assert.equal(servers.a.requests.slice(before).filter(({ line }) => line.startsWith("SCAN")).length, 3);
 });

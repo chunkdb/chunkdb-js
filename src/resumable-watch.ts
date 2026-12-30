@@ -5,10 +5,10 @@ import type { ChunkPosition, ChunkReplicationWatchOptions, ChunkResumableWatchOp
 import { requestError } from "./values.js";
 import { ChunkWatch, copyWatchAreas, kWatchAck, kWatchArea, kWatchCleanup, kWatchProjection, kWatchReplicationDimensions, kWatchSlotFloors } from "./watch.js";
 
-interface ReconnectPolicy { attempts: number; initialMs: number; maxMs: number }
+export interface ReconnectPolicy { attempts: number; initialMs: number; maxMs: number }
 type ResumableMode = "table" | "catalog" | "replication";
 
-function reconnectPolicy(options: ChunkResumableWatchPositionOptions): ReconnectPolicy {
+export function reconnectPolicy(options: ChunkResumableWatchPositionOptions): ReconnectPolicy {
   const attempts = options.maxReconnectAttempts ?? 8;
   const initialMs = options.initialReconnectDelayMs ?? 50;
   const maxMs = options.maxReconnectDelayMs ?? 2000;
@@ -19,7 +19,7 @@ function reconnectPolicy(options: ChunkResumableWatchPositionOptions): Reconnect
   return { attempts, initialMs, maxMs };
 }
 
-function shouldReconnect(error: unknown, attached: boolean): boolean {
+export function shouldReconnect(error: unknown, attached: boolean): boolean {
   if (connectionLost(error)) return true;
   if (attached) return error instanceof ChunkInternalError && error.command === "WATCH";
   return error instanceof ChunkServerError && (error.retryClass === "backoff" || error instanceof ChunkSlotBusyError);
