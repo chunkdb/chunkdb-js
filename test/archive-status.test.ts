@@ -8,7 +8,7 @@ test("SHOW STATUS decodes archive commit-time bounds alongside revision-only sea
   const status = map({
     directory: map({ enabled: array(bulk("wal_archive_time")), compat: integer(0), ro_compat: integer(0), incompat: integer(0) }),
     tables: array(), activation_pending: "#f\r\n",
-    archive: map({ mode: bulk("dir"), last_seal_ms: integer(1700000000000), error: NULL, staged_bytes: integer(0),
+    archive: map({ mode: bulk("dir"), last_seal_ms: integer(1700000000000), last_txn: integer(0), error: NULL, staged_bytes: integer(0),
       tables: array(
         map({ name: bulk("modern"), revision: integer(43), time_bound_ms: integer(1700000000000) }),
         map({ name: bulk("revision_only"), revision: integer(42), time_bound_ms: integer(0) }),
@@ -22,7 +22,9 @@ test("SHOW STATUS decodes archive commit-time bounds alongside revision-only sea
   });
   const client = new ChunkClient({ port: server.port });
   try {
-    assert.deepEqual((await client.showStatus()).archive?.tables, [
+    const archive = (await client.showStatus()).archive;
+    assert.equal(archive?.lastTxn, 0n);
+    assert.deepEqual(archive?.tables, [
       { name: "modern", revision: 43n, timeBoundMs: 1700000000000n },
       { name: "revision_only", revision: 42n, timeBoundMs: 0n },
       { name: "older_server", revision: 41n },

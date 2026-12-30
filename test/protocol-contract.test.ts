@@ -590,7 +590,7 @@ test("SHOW STATUS decodes frozen tables and both WAL archive modes", async () =>
     directory: map(features), tables: array(map({ name: bulk("t"), state: bulk("frozen"), reason: bulk(reason), ...features })),
     fenced: array(), activation_pending: { type: "boolean", value: false } as const };
   const archive = (mode: string, error: ChunkReply) => map({
-    mode: bulk(mode), last_seal_ms: integer(10n), error, staged_bytes: integer(9007199254740993n),
+    mode: bulk(mode), last_seal_ms: integer(10n), last_txn: integer(9007199254740995n), error, staged_bytes: integer(9007199254740993n),
     tables: array(map({ name: bulk("t"), revision: integer(21n) })),
   });
   const replies = [map(status), map({ ...status, directory, archive: archive("dir", nullReply) }),
@@ -606,7 +606,7 @@ test("SHOW STATUS decodes frozen tables and both WAL archive modes", async () =>
     assert.equal(first.archive, undefined);
     assert.equal(first.tables[0].state, "frozen");
     assert.equal(first.tables[0].reason, reason);
-    const expected = { lastSealMs: 10n, stagedBytes: 9007199254740993n, tables: [{ name: "t", revision: 21n }] };
+    const expected = { lastSealMs: 10n, lastTxn: 9007199254740995n, stagedBytes: 9007199254740993n, tables: [{ name: "t", revision: 21n }] };
     assert.deepEqual((await client.showStatus()).archive, { mode: "dir", error: null, ...expected });
     assert.deepEqual((await client.showStatus()).archive, { mode: "command", error: "archive command failed", ...expected });
   } finally { await client.close(); await server.close(); }

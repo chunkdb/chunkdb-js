@@ -446,6 +446,7 @@ export function parseStatus(reply: ChunkReply): ChunkStatus {
     status.archive = {
       mode,
       lastSealMs: uint64Of(field(archive, "last_seal_ms", command), "last_seal_ms", command),
+      lastTxn: uint64Of(field(archive, "last_txn", command), "last_txn", command),
       error: error.type === "null" ? null : textOf(error, "archive error", command),
       stagedBytes: uint64Of(field(archive, "staged_bytes", command), "staged_bytes", command),
       tables: sealed.items.map((item) => {
