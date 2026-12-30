@@ -249,14 +249,7 @@ this server is in no group
 
 In a managed group the read preference selects the server. `showReplicationGroup({ leader: true })` always asks the leader, which alone reports `progress`, `joining`, `failuresTolerated` and `pendingChanges`.
 
-```ts
-const group = await client.showReplicationGroup({ leader: true });
-if (group.state === "bootstrapped") {
-  for (const { kind, memberId, state } of group.pendingChanges ?? []) console.log(kind, memberId, state);
-}
-```
-
-- `pendingChanges` lists the changes of the members that are not complete. Stop no member while one of them has another state than `waiting`. The list is empty if there is none, and absent on another member or an earlier server. Later servers can report other kinds and states. `fromConfiguration` is the `configurationIndex` before the change, so you can recognize your own `atConfiguration`.
+- `pendingChanges` lists the changes of the members that are not complete, each with `kind`, `state`, `memberId` and `identity`. Stop no member while one of them has another state than `waiting`. The list is empty if there is none, and absent on another member or an earlier server. Later servers can report other kinds and states. `fromConfiguration` is the `configurationIndex` before the change, so you can recognize your own `atConfiguration`.
 - `entryVersion` and `knownFeatures` say what the program of a member knows, `logEntryVersion` and `logFeatures` what its log and directory need. Compare them on every member before you go back to an old program. All four are absent on an earlier server. [Meaning of the numbers](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/replication-group.md#versions-of-the-members)
 - `peerSecretDigests` has a digest of each peer secret that this member accepts, first the one that it sends. Members with the same secret show the same digest. Only a user with ADMIN on `*` gets it. An empty list means that the member cannot read its file.
 - `voters`, `incomingVoters` and `learners` are the committed members. Each entry has `memberId`, `identity` and `endpoint`. A removed member leaves the three lists at once. `wantsVote` of a learner tells whether it gets a vote by itself once it has caught up. It is absent on an earlier server.
