@@ -19,7 +19,14 @@ export function checkRoutedStatement(statement: string, command: string, table?:
   }
   if (table === undefined) return;
   let target: string | undefined;
-  if (verb === "SET" || verb === "DELETE" || verb === "GET" || verb === "SCAN" || verb === "AGGREGATE") {
+  if (verb === "COPY" || verb === "MOVE") {
+    const index = tokens.findIndex((word) => word.toUpperCase() === (verb === "COPY" ? "FROM" : "IN"));
+    target = tokens[index + 1];
+    if (index < 0 || verb === "COPY" && tokens[index + 2]?.toUpperCase() !== "INTO") {
+      throw requestError("cannot verify the table for multi-address discovery", command);
+    }
+    if (verb === "COPY" && target === table) target = tokens[index + 3] ?? "";
+  } else if (verb === "SET" || verb === "DELETE" || verb === "GET" || verb === "SCAN" || verb === "AGGREGATE") {
     const keyword = verb === "SET" ? "IN" : "FROM";
     const index = tokens.findIndex((word) => word.toUpperCase() === keyword);
     if (index < 0) throw requestError("cannot verify the table for multi-address discovery", command);

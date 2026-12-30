@@ -125,6 +125,8 @@ import type {
   ChunkAxis,
   ChunkArea3D,
   ChunkArea2D,
+  ChunkAreaCopyOptions,
+  ChunkAreaMoveOptions,
   ChunkAreaWriteOptions,
   ChunkAreaWriteResult,
   ChunkAreaWriteSelector,
@@ -354,7 +356,7 @@ export function trimSpacesAndTabs(text: string): string {
 function commandOf(statement: string): string {
   const words = statement.trim().split(/\s+/, 2).map((word) => word.toUpperCase());
   if (words[0] === "APPLY" && (words[1] === "CATALOG" || words[1] === "GROUP")) return words.join(" ");
-  return ["GET", "SET", "DELETE", "CREATE", "ALTER", "DROP", "SHOW", "SCAN", "FLUSH", "KILL", "CHECK", "PROMOTE", "REPLICATION"].includes(words[0])
+  return ["GET", "SET", "DELETE", "CREATE", "ALTER", "DROP", "SHOW", "SCAN", "FLUSH", "KILL", "CHECK", "PROMOTE", "REPLICATION", "COPY", "MOVE"].includes(words[0])
     ? words.join(" ")
     : words[0];
 }
@@ -1627,6 +1629,21 @@ export class ChunkClient {
     return this.enqueue(() => this.areaWriteOp(selector, null, options));
   }
 
+  /**
+   * `COPY AREA` or `COPY BLOCKS`: places the selected blocks of `from` in
+   * `into`, in one commit. `at` is the block that receives the lowest corner
+   * of the selection's box. The result describes `into`. Rejects with
+   * `ChunkConflictError`, with nothing changed, when a table is replaced meanwhile.
+   */
+  copyArea(selector: ChunkAreaWriteSelector, at: ChunkBlockPoint, options: ChunkAreaCopyOptions = {}): Promise<ChunkAreaWriteResult> {
+    return this.enqueue(() => this.areaCopyOp("COPY", selector, at, options));
+  }
+
+  /** `MOVE AREA` or `MOVE BLOCKS`: like `copyArea` inside one table, and removes the blocks from their old place. */
+  moveArea(selector: ChunkAreaWriteSelector, at: ChunkBlockPoint, options: ChunkAreaMoveOptions = {}): Promise<ChunkAreaWriteResult> {
+    return this.enqueue(() => this.areaCopyOp("MOVE", selector, at, options));
+  }
+
   /** `SET CHUNKS`: replaces whole chunks in one commit. A failed `ifVersion` or `ifAbsent` refuses the whole batch. */
   setChunks(chunks: readonly ChunkReplacement[], options: ChunkReplaceOptions = {}): Promise<ChunkAreaWriteResult> {
     return this.enqueue(() => this.setChunksOp(chunks, options));
@@ -2432,6 +2449,43 @@ export class ChunkClient {
     return this.decodeWrite(layout, () => parseAreaWrite(layout, returning, reply, command));
   }
 
+  // COPY or MOVE of an area or a block box. The condition reads the source
+  // table, and the reply describes the target.
+  private async areaCopyOp(verb: "COPY" | "MOVE", selector: ChunkAreaWriteSelector, at: ChunkBlockPoint,
+    options: ChunkAreaCopyOptions & ChunkAreaMoveOptions): Promise<ChunkAreaWriteResult> {
+    const command = `${verb} ${"blocks" in selector ? "BLOCKS" : "AREA"}`, move = verb === "MOVE";
+    noRequestId(options, command);
+    if ("chunk" in selector) throw requestError(`${command} selects an area or blocks`, command);
+    if (move ? options.from !== undefined || options.into !== undefined : options.table !== undefined) {
+      throw requestError(move ? "moveArea takes one table" : "copyArea names its tables with from and into", command);
+    }
+    const source = this.tableOf(move ? options : { table: options.from }), target = move ? source : this.tableOf({ table: options.into });
+    const { where } = options, area = aggregateSelector(selector, command), point = blockPointClause(at);
+    const dims = "blocks" in selector ? selector.blocks[0].length : "cz" in selector || "cz0" in selector ? 3 : 2;
+    if (at.length !== dims) throw requestError("the target position and the selection have different dimensions", command);
+    const returning = options.returning === undefined ? undefined : returningClause(options.returning, false, command);
+    const text = `${verb} ${area} ${move ? `IN ${source}` : `FROM ${source} INTO ${target}`} AT ${point}` +
+      `${options.clearAbsent === true ? " CLEAR ABSENT" : ""}${whereClause(where, command)}${returning?.suffix ?? ""}`;
+    // Only parameters need the source's columns.
+    const first = where?.args === undefined ? target : source;
+    try {
+      const { reply, layout } = await this.withLayout(first, async (known) => {
+        await this.requireFeature("area_copy", command);
+        const layout = first === target ? known : await this.layoutOf(target);
+        const parameters = encodeArgs(known, where?.args, command);
+        const statement = statementWithWriteOptions(text, { tag: options.tag }, parameters, command);
+        return { reply: await this.run(statement, parameters, command), layout };
+      });
+      return this.decodeWrite(layout, () => parseAreaWrite(layout, returning, reply, command));
+    } catch (error) {
+      if (error instanceof ChunkNoTableError || error instanceof ChunkConflictError && error.reason === "table_changed") {
+        this.forget(source);
+        this.forget(target);
+      }
+      throw error;
+    }
+  }
+
   private async setChunksOp(chunks: readonly ChunkReplacement[], options: ChunkReplaceOptions): Promise<ChunkAreaWriteResult> {
     const command = "SET CHUNKS";
     noRequestId(options, command);
@@ -2896,6 +2950,8 @@ export class ChunkClient {
     return {
       setArea: (selector, values, options = {}) => call(() => this.areaWriteOp(selector, values, options)),
       deleteArea: (selector, options = {}) => call(() => this.areaWriteOp(selector, null, options)),
+      copyArea: (selector, at, options = {}) => call(() => this.areaCopyOp("COPY", selector, at, options)),
+      moveArea: (selector, at, options = {}) => call(() => this.areaCopyOp("MOVE", selector, at, options)),
       setChunks: async (chunks, options = {}) => {
         for (const { ifVersion, ifAbsent } of chunks) noIfVersion({ ifVersion, ifAbsent }, "SET CHUNKS");
         return call(() => this.setChunksOp(chunks, options));

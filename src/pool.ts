@@ -48,6 +48,8 @@ import type {
   ChunkAxis,
   ChunkArea3D,
   ChunkAreaReadOptions,
+  ChunkAreaCopyOptions,
+  ChunkAreaMoveOptions,
   ChunkAreaWriteOptions,
   ChunkAreaWriteResult,
   ChunkAreaWriteSelector,
@@ -621,6 +623,14 @@ export class ChunkPool {
 
   deleteArea(selector: ChunkAreaWriteSelector, options: ChunkAreaWriteOptions = {}): Promise<ChunkAreaWriteResult> {
     return this.withLease((client) => client.deleteArea(selector, options));
+  }
+
+  copyArea(selector: ChunkAreaWriteSelector, at: ChunkBlockPoint, options: ChunkAreaCopyOptions = {}): Promise<ChunkAreaWriteResult> {
+    return this.withLease((client) => client.copyArea(selector, at, options));
+  }
+
+  moveArea(selector: ChunkAreaWriteSelector, at: ChunkBlockPoint, options: ChunkAreaMoveOptions = {}): Promise<ChunkAreaWriteResult> {
+    return this.withLease((client) => client.moveArea(selector, at, options));
   }
 
   setChunks(chunks: readonly ChunkReplacement[], options: ChunkReplaceOptions = {}): Promise<ChunkAreaWriteResult> {

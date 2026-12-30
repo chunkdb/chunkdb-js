@@ -31,7 +31,7 @@ The transaction handle exposes `describe(table?)` at the snapshot revision. In a
 - The first executable statement captures a snapshot of the tables you can read. Reads use that snapshot and see the transaction's own writes.
 - A transaction can write [several tables](#write-several-tables).
 - Methods accept `table`. With multiple addresses, use the configured table throughout the transaction. Transaction writes exclude `ifVersion` and `id`.
-- You can use block, chunk and area methods, including raw forms, `setArea`, `deleteArea` and `setChunks`.
+- You can use block, chunk and area methods, including raw forms, `setArea`, `deleteArea`, `copyArea`, `moveArea` and `setChunks`.
 - Use a read-only transaction for snapshot scans. Run schema changes outside transactions.
 - A commit with writes checks block and whole-chunk dependencies across participating tables. A concurrent change to a dependency can cause a conflict.
 
