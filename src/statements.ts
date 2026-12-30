@@ -26,11 +26,15 @@ const AGGREGATE = "AGGREGATE";
 const AGGREGATE_FUNCTIONS = new Set(["count", "sum", "min", "max", "avg"]);
 
 export const RAW_SESSION_STATEMENT = /^[ \t]*(?:BEGIN|COMMIT|ROLLBACK|WATCH|UNWATCH|ACK|HELLO|AUTH)\b/i;
-export const RAW_PEER_STATEMENT = /^[ \t]*REPLICATION[ \t]+(?:HELLO|FETCH|VOTE|APPEND)\b/i;
+export const RAW_PEER_STATEMENT = /^[ \t]*REPLICATION\b/i;
 export const RAW_BACKUP_STREAM = /^[ \t]*BACKUP[ \t]+STREAM\b/i;
 
 export function unsupportedBackupStream(): ChunkProtocolError {
   return requestError("BACKUP STREAM is unsupported by execute(). Use backup(destination) for server-side backup", "BACKUP STREAM");
+}
+
+export function unsupportedPeerStatement(): ChunkProtocolError {
+  return requestError("statements between group members are not available in this client", "REPLICATION");
 }
 
 const TABLE_STATEMENT = /^[ \t]*(?:CREATE[ \t]+TABLE[ \t]+(?:IF[ \t]+NOT[ \t]+EXISTS[ \t]+)?|ALTER[ \t]+TABLE[ \t]+|DROP[ \t]+TABLE[ \t]+(?:IF[ \t]+EXISTS[ \t]+)?|(?:PROMOTE|RECOVER)[ \t]+TABLE[ \t]+)([a-z_][a-z0-9_]*)/i;

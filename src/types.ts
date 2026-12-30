@@ -318,6 +318,8 @@ export interface ChunkTableStatus extends ChunkFeatureStatus {
 export interface ChunkArchiveStatus {
   mode: "dir" | "command";
   lastSealMs: bigint;
+  /** The last transaction ID at the last seal, zero before the first. Every table in `tables` has all commits through it. */
+  lastTxn: bigint;
   error: string | null;
   stagedBytes: bigint;
   tables: Array<{

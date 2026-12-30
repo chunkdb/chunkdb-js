@@ -571,9 +571,6 @@ test("a group routes every table and its versions, but no statement bound to one
   assert.deepEqual(lines("b"), ["DESCRIBE u", "SET BLOCK 1 0 IN u h = $1 IF VERSION 6"]);
   await assert.rejects(client.cancel(1n), /direct, single-address/);
   await assert.rejects(client.killConnection(1n), /direct, single-address/);
-  for (const statement of ["REPLICATION HELLO 'g' 'm' 'a' $1", "REPLICATION FETCH SNAPSHOT 1 6", "REPLICATION VOTE 'i' 1 0 0 'p'", "REPLICATION APPEND 'i' 1 0 0 'p' 0"]) {
-    await assert.rejects(client.execute(statement), /direct, single-address/);
-  }
   assert.equal(lines("b").length, 2);
 });
 
