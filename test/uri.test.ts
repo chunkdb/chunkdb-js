@@ -1,4 +1,5 @@
 import test from "node:test";
+import { inspect } from "node:util";
 import assert from "node:assert/strict";
 
 import { ChunkClient, formatChunkUri, parseChunkUri, tableFromUriPath } from "../src/index";
@@ -38,9 +39,9 @@ test("URI credentials are percent-decoded", () => {
 test("URI errors show the expected form", () => {
   const form = /chunk:\/\/user:password@host:4242\/table/;
   assert.throws(() => parseChunkUri("127.0.0.1:47421"), (error: Error) => /invalid chunk URI/.test(error.message) && form.test(error.message));
-  assert.throws(() => parseChunkUri("localhost:4242"), /unsupported chunk URI scheme: localhost; use chunk:\/\/ or chunks:\/\/ \(TLS\)/);
-  assert.throws(() => parseChunkUri("http://127.0.0.1:4242/"), /scheme: http; use chunk:\/\/ or chunks:\/\//);
-  assert.throws(() => parseChunkUri("chunk://127.0.0.1:0/"), /port: 0; use a port from 1 to 65535/);
+  assert.throws(() => parseChunkUri("localhost:4242"), /unsupported chunk URI scheme; use chunk:\/\/ or chunks:\/\/ \(TLS\)/);
+  assert.throws(() => parseChunkUri("http://127.0.0.1:4242/"), /scheme; use chunk:\/\/ or chunks:\/\//);
+  assert.throws(() => parseChunkUri("chunk://127.0.0.1:0/"), /port; use a port from 1 to 65535/);
   assert.throws(() => parseChunkUri("chunk://bot:50%@127.0.0.1/"), /percent-encode reserved characters, for example % as %25/);
   assert.throws(() => tableFromUriPath("/a/b"), form);
 });
@@ -125,4 +126,41 @@ test("an IPv6 URI host is the address without brackets", () => {
   assert.equal(formatChunkUri(uri), "chunks://bot:secret@[::1]:4243/world");
   assert.equal(parseChunkUri("chunk://[2001:db8::7]/").host, "2001:db8::7");
   assert.equal(new ChunkClient({ uri: "chunk://[::1]:4242/" }).uri(), "chunk://[::1]:4242/");
+});
+
+test("no URI error shows a part of the password", async () => {
+  // A log can keep an error, with its cause, its fields and its stack.
+  const shown = (error: unknown) => {
+    const texts: string[] = [];
+    for (let at = error; at instanceof Error; at = at.cause) texts.push(at.message, String(at.stack), JSON.stringify(at), ...Object.getOwnPropertyNames(at).map((name) => String(Reflect.get(at, name))));
+    return [...texts, inspect(error, { depth: null, showHidden: true })].join("\n");
+  };
+  const forms = ["chunk://admin:%s@127.0.0.1:4242/world", "chunks://admin:%s@a.example,b.example:1/world", "chunk://admin:%s@/world",
+    "chunk://admin:%s@127.0.0.1:88888/world", "chunk://admin:%s@127.0.0.1/a/b", "chunk://admin:%s@127.0.0.1/Bad-Table",
+    "admin:%s@127.0.0.1:4242", "http://admin:%s@127.0.0.1", "chunk:/admin:%s@127.0.0.1", "%s://admin@127.0.0.1", "chunk://:%s@127.0.0.1",
+    "chunk://%s@127.0.0.1", "chunk://admin%3A%s@127.0.0.1", "chunk://admin:%s", "chunk://admin:%s/world", "chunk://127.0.0.1/%s", "%s"];
+  const parts = ["Se3", "cR8", "se3", "cr8", "4711", "99999"];
+  let refused = 0;
+  const check = (uri: string, run: () => unknown) => {
+    try { run(); } catch (error) {
+      refused += 1;
+      const text = shown(error), part = parts.find((value) => text.includes(value));
+      assert.equal(part, undefined, `the error of ${JSON.stringify(uri)} shows a part of the password: ${text}`);
+    }
+  };
+  for (let code = 1; code < 128; code += 1) for (const [first, last] of [["Se3", "cR8"], ["4711", "cR8"], ["se3", "cr8"], ["99999", "cR8"]]) for (const form of forms) {
+    // Replaced by a function: $ has a meaning in a replacement text.
+    const uri = form.replace("%s", () => first + String.fromCharCode(code) + last);
+    check(uri, () => { tableFromUriPath(parseChunkUri(uri).path); });
+    let client: ChunkClient | undefined;
+    check(uri, () => { client = new ChunkClient({ uri }); });
+    // Without a password connect() fails before it dials.
+    if (client === undefined || parseChunkUri(uri).user === "" || parseChunkUri(uri).password !== "") continue;
+    const error = await client.connect().then(() => undefined, (reason: unknown) => reason);
+    check(uri, () => { throw error; });
+  }
+  assert.ok(refused > 5000, String(refused));
+  // A reserved character must not turn the password into a port and a path.
+  for (const reserved of ["/", "?", "#"]) assert.throws(() => parseChunkUri(`chunk://admin:12${reserved}x@host/world`), /invalid chunk URI/);
+  assert.equal(parseChunkUri("chunk://admin:12%2Fx%3F%23@host/world").password, "12/x?#");
 });

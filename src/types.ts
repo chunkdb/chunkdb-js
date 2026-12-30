@@ -419,6 +419,8 @@ export interface ChunkAreaSubscriptionOptions extends ChunkWatchAreas, Omit<Chun
   maxCacheBytes?: number;
   /** Chunks per page while loading, 1 to 1024. Default 256. */
   pageSize?: number;
+  /** Ends the call while the area is loading. It has no effect on the open subscription. */
+  signal?: AbortSignal;
 }
 
 /** Exact chunk coordinates; `cz` is present for three-dimensional tables. */

@@ -8,6 +8,9 @@ This client uses CQL protocol 3 with chunkdb 2.x; see the server's [compatibilit
 
 Version 2 works with chunkdb 2.x servers only. The "Breaking" section lists what to change in an application that used 1.x, and [Upgrade to chunkdb 2.0](https://github.com/chunkdb/chunkdb/blob/main/docs/UPGRADING.md) describes the server side.
 
+### Security
+- Errors of a connection URI contain no part of the URI, also not in `cause`. `/`, `?` and `#` in a password must be percent-encoded, and the client refuses a URI where they are not. The table in the URI path is checked when the client is created.
+
 ### Changed
 - Multi-address clients and pools restrict data operations to the configured table. Use a single address for `IF VERSION`, `CANCEL` and `KILL CONNECTION`. Replication peers need a dedicated client.
 - `scanChunks` and `scanAllChunks` refuse three-axis tables. `scanAllChunks` checks the first page's epoch on subsequent pages.
@@ -15,7 +18,7 @@ Version 2 works with chunkdb 2.x servers only. The "Breaking" section lists what
 - Document the fixed-width index key limit, the prefix required for text and bytes indexes, when to restart a table-wide lookup, and when to pass `allowScan` for table-wide and rectangular queries. ([chunkdb#147](https://github.com/chunkdb/chunkdb/issues/147), [chunkdb#151](https://github.com/chunkdb/chunkdb/issues/151))
 
 ### Added
-- `subscribeArea` on clients and pools loads the chunks of an area and returns every later change, without a gap or a repeated change. The area can move, the cache has a memory bound, and the subscription loads the area again after a resync, a new epoch or schema, or a connection to another server. ([chunkdb#491](https://github.com/chunkdb/chunkdb/issues/491))
+- `subscribeArea` on clients and pools loads the chunks of an area and returns the later changes, without a gap or a repeated change. The area can move, the cache has a memory bound, and the subscription loads the area again after a resync, a new epoch or schema, or a connection to another server. ([chunkdb#491](https://github.com/chunkdb/chunkdb/issues/491))
 - Write several tables in one transaction. `transactionWithResult` resolves the commit ID and the revision of each table. Change, chunks and replication events report `txn` and `txnTables`.
 - Give block writes, chunk writes and transactions a request `id`, so that the server applies them once. `idRetries` repeats them after a lost reply or an unknown outcome, and `showCommit` looks a result up.
 - Write areas with `setArea` and `deleteArea`, and replace several chunks with `setChunks`, each in one commit with counts and versions. A refused batch names its chunk in `ChunkVersionMismatchError.chunk`.

@@ -1,6 +1,6 @@
 # Subscribe to an area
 
-`client.subscribeArea(table, options)` loads the chunks of an area and then reports every change to them.
+`client.subscribeArea(table, options)` loads the chunks of an area and then reports the changes to them.
 The subscription keeps the chunks in a cache that follows the server. The area can move.
 You need READ on the table. The pool has the same method.
 
@@ -27,9 +27,9 @@ chunks: 1
 id: 7
 ```
 
-The promise resolves when the area is loaded. `chunks()` then iterates over the present chunks, and `get(cx, cy)` or `get(cx, cy, cz)` returns one of them. No change is missing or repeated between the loaded chunks and the first event.
+The promise resolves when the area is loaded. `chunks()` then iterates over the present chunks, and `get(cx, cy)` or `get(cx, cy, cz)` returns one of them. No change is missing or repeated between the loaded chunks and the first event. Changes that happen during a load are part of the loaded chunks: a chunk that changes several times has its newest state.
 
-Give the area as `area` or `areas` for two axes, and as `area3D` or `areas3D` for three. Bounds are inclusive chunk coordinates, with up to 64 areas. `columns` limits the block columns.
+Give the area as `area` or `areas` for two axes, and as `area3D` or `areas3D` for three. Bounds are inclusive chunk coordinates, with up to 64 areas. `columns` limits the block columns. An `AbortSignal` in `signal` ends the call while the area is loading.
 
 ## Read the events
 
@@ -47,11 +47,13 @@ Each chunk has its `version`, its encoded `form` and `decode()`, which returns a
 A reader that falls behind can receive several commits as one `change` with the newest state of each chunk. A commit with a tag, and one that wrote several tables, has its own event.
 Messages from `publish` are not part of a subscription. Use a [watch](CHANGE_FEED.md) for them.
 
-`position` is the table epoch and the last revision that the feed passed. `consistent` is true when the cached chunks equal the area on the server at `position`. After a load it can be false until the feed passes the loaded chunks, about a second at the default server settings. It is also false while a move waits for the server.
+`position` is the table epoch and the last revision that the feed passed. `consistent` is true when the cached chunks equal the area on the server at `position`. After a load it can be false until the feed passes the loaded chunks, about a second at the default server settings.
 
 ## Move the area
 
-`world.move({ area })` returns at once. A `move` event reports the chunks that left, and `load` events bring the new ones. Chunks inside both areas stay and are not read again. Only the last of several quick calls counts. You can call `move` at any time, also while chunks are loading.
+`world.move({ area })` returns at once. A `move` event reports the chunks that left, and `load` events bring the new ones. Chunks inside both areas stay and are not read again. Only the last of several quick calls counts. You can call `move` at any time, also while chunks are loading. A move to the current areas changes nothing.
+
+The last move always gives a `move` event. The events come in the order in which the cache changes. If a reconnect applies the move and has to load the area again, `move` comes first and `reset` second. A `resync` or `schema` reset that the server sent before it switched the areas comes before the `move`.
 
 ## Follow a moving player
 
@@ -81,6 +83,8 @@ After a lost connection the subscription continues from its last position if the
 ## Memory
 
 `maxCacheBytes` (default 256 MiB) bounds the encoded chunks in the cache, counted with 256 bytes more for each chunk. `cacheBytes` shows the current use. If the area does not fit, `subscribeArea` or `next()` fails with `ChunkAreaCacheError`. Choose the limit for the largest area that you move to. Changes that arrive during a load count too. If only they exceed the limit, the page is read again.
+
+The limit does not count the page that is being read, up to 64 pushes that wait until you read the next event, and what `decode()` returns.
 
 `pageSize` (default 256, at most 1024) is the number of chunks for each request while loading.
 

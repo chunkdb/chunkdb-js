@@ -802,14 +802,22 @@ test("an area subscription reads its pages from the member of its watch", { time
   const change = await subscription.next();
   assert.equal(change.value?.kind, "change");
 
+  // The reconnect applies the move and loads again from the other member.
+  // The caller hears of both: first the move, then the reset.
+  subscription.move({ area: { cx0: 1, cy0: 0, cx1: 3, cy1: 0 } });
   state.leader = "a";
   state.term += 1n;
   worlds.b.disconnect();
+  const move = await subscription.next();
+  assert.equal(move.value?.kind, "move");
+  assert.deepEqual(move.value.released, [{ cx: 0n, cy: 0n }]);
+  assert.deepEqual(ids(), [[1n, 11n]]);
+  assert.equal(subscription.position.revision, 12n);
   const reset = await subscription.next();
   assert.deepEqual(reset.value, { kind: "reset", reason: "server", position: { epoch: worlds.a.epoch, revision: 12n } });
   const load = await subscription.next();
   assert.equal(load.value?.kind, "load");
-  assert.deepEqual(ids(), [[0n, 11n], [2n, 12n]]);
+  assert.deepEqual(ids(), [[2n, 12n]]);
   assert.equal(servers.a.requests.filter(({ line }) => line.startsWith("SCAN")).length, 2);
 
   // The address of the watch answers as another member when the pages are

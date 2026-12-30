@@ -83,7 +83,11 @@ export class ChunkAreaSubscription implements AsyncIterableIterator<ChunkAreaEve
   private watch: ChunkWatch | null = null;
   private released: Promise<void> = Promise.resolve();
   private receiving = false;
+  // A new target is on its way to the server: with WATCH AREA or a new watch.
   private moving = false;
+  private attaching = false;
+  // A second event of the same step. It changes the cache when it is returned.
+  private followUp?: () => ChunkAreaEvent | null;
   // Identifies the page being read. A reset or an overflow starts another one.
   private page: object | null = null;
   private reader: ChunkClient | null = null;
@@ -129,18 +133,34 @@ export class ChunkAreaSubscription implements AsyncIterableIterator<ChunkAreaEve
     const subscription = new ChunkAreaSubscription(factory, table, dims, target, options.columns?.slice(), reconnectPolicy(options),
       integerOption(options.maxCacheBytes, DEFAULT_CACHE_BYTES, Number.MAX_SAFE_INTEGER, "maxCacheBytes"),
       integerOption(options.pageSize, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, "pageSize"), describeOnStream);
+    const { signal } = options;
+    signal?.throwIfAborted();
+    // An unfinished subscription ends at once, without the reply to UNWATCH.
+    const abandon = () => {
+      subscription.stop.abort();
+      void subscription.watch?.[kWatchSession]().close();
+      subscription.wake?.();
+    };
+    signal?.addEventListener("abort", abandon, { once: true });
     try {
       const watch = await subscription.openWatch(target);
       const features = watch[kWatchSession]().serverInfo()?.features ?? [];
       const missing = NEEDED_FEATURES.find((name) => !features.includes(name));
       subscription.attach(watch, target, undefined);
       if (missing !== undefined) throw requestError(`the server does not support ${missing}`, COMMAND);
-      while (!subscription.complete) await subscription.step();
+      while (!subscription.complete) {
+        await subscription.step();
+        signal?.throwIfAborted();
+      }
       subscription.exposed = true;
       return subscription;
     } catch (error) {
+      abandon();
       await subscription.close();
+      signal?.throwIfAborted();
       throw error;
+    } finally {
+      signal?.removeEventListener("abort", abandon);
     }
   }
 
@@ -156,14 +176,9 @@ export class ChunkAreaSubscription implements AsyncIterableIterator<ChunkAreaEve
   /**
    * True when the cached chunks equal the area on the server at `position`.
    * Loaded chunks can be newer than the feed. The value is then false until
-   * the feed passes them, which a progress event reports. It is also false
-   * between a move() and its event.
+   * the feed passes them, which a progress event reports.
    */
-  get consistent(): boolean {
-    // While WATCH AREA is on its way, the server can already follow the new
-    // areas only. The feed then passes changes to chunks that are still cached.
-    return this.watch !== null && !this.moving && this.state.consistent;
-  }
+  get consistent(): boolean { return this.watch !== null && this.state.consistent; }
 
   /** The number of cached chunks. */
   get size(): number { return this.cached.size; }
@@ -183,15 +198,17 @@ export class ChunkAreaSubscription implements AsyncIterableIterator<ChunkAreaEve
   /**
    * Moves the subscription to new areas. The call returns at once. A `move`
    * event then lists the chunks that left, and `load` events bring the new
-   * ones. Chunks inside both areas stay. Only the last of several calls counts.
+   * ones. Chunks inside both areas stay. Only the last of several calls counts,
+   * and a move to the current areas changes nothing.
    */
   move(areas: ChunkWatchAreas): void {
     if (this.stop.signal.aborted) throw new ChunkConnectionError("subscription is closed", { phase: "request", command: COMMAND });
     if (this.failure !== undefined) throw this.failure.error;
     const { dims, ...target } = targetOf(areas);
     if (dims !== this.dims) throw requestError(`this subscription takes areas of ${this.dims} dimensions`, COMMAND);
-    // A repeated call for the current area only takes back an earlier move.
-    this.wanted = !this.moving && target.clause === this.target.clause ? undefined : target;
+    // A call for the current areas only takes back an earlier one, unless that
+    // one is on its way to the server.
+    this.wanted = !this.moving && !this.attaching && target.clause === this.target.clause ? undefined : target;
     this.post(this.session, () => null);
   }
 
@@ -238,6 +255,11 @@ export class ChunkAreaSubscription implements AsyncIterableIterator<ChunkAreaEve
   // Starts what can run and handles one result, so that the caller sees
   // every state between two events.
   private async step(): Promise<ChunkAreaEvent | null> {
+    const { followUp } = this;
+    if (followUp !== undefined) {
+      this.followUp = undefined;
+      return followUp();
+    }
     if (this.watch === null) return this.reattach();
     this.receive(this.watch);
     this.requestMove(this.watch);
@@ -339,11 +361,15 @@ export class ChunkAreaSubscription implements AsyncIterableIterator<ChunkAreaEve
     const target = this.wanted;
     if (target === undefined || this.moving) return;
     this.moving = true;
-    const { signal } = this.session;
-    this.run(this.retry(signal, () => watch[kWatchArea](target.areas), () => false), () => {
+    const { session } = this;
+    // The move happens at its place in the stream. Every push before it is of
+    // the old areas, and a push after it says nothing about chunks that left.
+    const reached = () => this.post(session, () => {
       this.moving = false;
       return this.moved(target);
-    }, (error) => this.lost(error));
+    });
+    this.run(this.retry(session.signal, () => watch[kWatchArea](target.areas, undefined, reached), () => false),
+      () => null, (error) => this.lost(error));
   }
 
   // The watch covers the new areas before any of their pages is read.
@@ -505,7 +531,7 @@ export class ChunkAreaSubscription implements AsyncIterableIterator<ChunkAreaEve
       // The stream or its pages cannot be continued. Attach without a position.
       if (this.restarts === this.policy.attempts) throw error;
       this.restarts += 1;
-      this.restart = error instanceof SourceChangedError ? "epoch" : "resync";
+      this.restart = "resync";
     } else if (!shouldReconnect(error, attached)) throw error;
     this.loss = error;
   }
@@ -536,11 +562,14 @@ export class ChunkAreaSubscription implements AsyncIterableIterator<ChunkAreaEve
     const target = this.wanted ?? this.target;
     const after = this.restart === undefined ? this.position : undefined;
     let watch: ChunkWatch;
+    this.attaching = true;
     try {
       watch = await this.openWatch(target, after);
     } catch (error) {
       this.noteLoss(error, false);
       return null;
+    } finally {
+      this.attaching = false;
     }
     if (signal.aborted) {
       await watch.close();
@@ -574,16 +603,20 @@ export class ChunkAreaSubscription implements AsyncIterableIterator<ChunkAreaEve
     }
     const restart = this.restart;
     this.restart = undefined;
-    if (after !== undefined && watch.start.epoch === after.epoch) {
-      if (target === this.target) return null;
-      return this.moved(target);
-    }
-    if (this.wanted === target) this.wanted = undefined;
-    this.target = target;
-    const names = this.names;
-    const event = this.reset(!sameSource || restart === "server" ? "server" : watch.start.epoch !== this.epoch ? "epoch" : restart ?? "resync", watch.start);
-    this.names = names;
-    return event;
+    const moved = target.clause === this.target.clause ? null : this.moved(target);
+    if (this.wanted?.clause === this.target.clause) this.wanted = undefined;
+    if (after !== undefined && watch.start.epoch === after.epoch) return moved;
+    const reason = !sameSource || restart === "server" ? "server" : watch.start.epoch !== this.epoch ? "epoch" : restart ?? "resync";
+    const { names } = this;
+    const reset = () => {
+      const event = this.reset(reason, watch.start);
+      this.names = names;
+      return event;
+    };
+    if (moved === null) return reset();
+    // The caller hears of the move first, with the chunks that left.
+    this.followUp = reset;
+    return moved;
   }
 
   private keep(form: AreaForm): ChunkAreaChunk {

@@ -214,6 +214,7 @@ import {
   encodeParameter,
   formatColumnType,
   formatLiteral,
+  isName,
   parseColumnType,
   requestError,
   valueFromReply,
@@ -392,9 +393,8 @@ function resolveOptions(options: ChunkClientOptions = {}): ResolvedOptions {
   if (user === "" && password !== "") {
     throw new ChunkConnectionError("a password needs a user; set the user option, or use the form chunk://user:password@host:4242/table", { phase: "connect" });
   }
-  if (user !== "") {
-    checkName(user, "a user name");
-  }
+  // The user and the table of a URI can hold a part of a mistyped password.
+  if (user !== "" && !isName(user)) throw requestError("a user name must match [a-z_][a-z0-9_]*");
   const verifierIterations = options.verifierIterations ?? MIN_SCRAM_ITERATIONS;
   if (!Number.isSafeInteger(verifierIterations) || verifierIterations < MIN_SCRAM_ITERATIONS) {
     throw new TypeError(`verifierIterations must be an integer of at least ${MIN_SCRAM_ITERATIONS}`);
@@ -410,8 +410,9 @@ function resolveOptions(options: ChunkClientOptions = {}): ResolvedOptions {
   if (channelBinding === "require" && user === "") {
     throw new ChunkConnectionError('channelBinding "require" needs a user: only a login with a user can be bound', { phase: "connect" });
   }
-  const named =
-    options.table !== undefined && options.table !== "" ? options.table : tableFromUriPath(parsed?.path ?? "/");
+  const fromUri = options.table === undefined || options.table === "";
+  const named = fromUri ? tableFromUriPath(parsed?.path ?? "/") : options.table!;
+  if (fromUri && named !== null && !isName(named)) throw requestError("the table in the chunk URI path must match [a-z_][a-z0-9_]*");
   const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_TIMEOUT_MS;
   if (discovery !== undefined) {
     if (!group && named === null) throw new ChunkConnectionError("several addresses require a table in the URI path or table option", { phase: "connect" });
@@ -846,6 +847,8 @@ export class ChunkClient {
   private watchFeedWire = false;
   private unconfirmedWatchAcks = 0;
   private watchAreaReply: ((reply: ChunkReply) => void) | null = null;
+  // Set while a patient WATCH AREA counts its own time.
+  private watchAreaTimer?: NodeJS.Timeout;
   private watchFailure: ((error: Error) => void) | null = null;
   private watchPaused = false;
   private watchStarted = false;
@@ -899,7 +902,7 @@ export class ChunkClient {
     // Refused before connecting: a login without a password always fails.
     if (this.options.user !== "" && this.options.password === "") {
       throw new ChunkConnectionError(
-        `the connection names user ${this.options.user} without a password; use chunk://${this.options.user}:PASSWORD@host:4242/ or the password option`,
+        "the connection names a user without a password; use chunk://USER:PASSWORD@host:4242/ or the password option",
         { phase: "connect" },
       );
     }
@@ -1177,15 +1180,34 @@ export class ChunkClient {
   }
 
   /** @internal Registers the cut in wire order, before further pushes are parsed. */
-  [kWatchArea](statement: string, receive: (reply: ChunkReply) => void): Promise<void> {
+  [kWatchArea](statement: string, receive: (reply: ChunkReply) => void, patient = false): Promise<void> {
     return this.enqueue(async () => {
       this.watchAreaReply = receive;
+      const timer = patient ? this.timeWatchArea() : undefined;
+      this.watchAreaTimer = timer;
       try {
         await this.run(statement, [], "WATCH AREA");
       } finally {
+        clearInterval(timer);
+        this.watchAreaTimer = undefined;
         this.watchAreaReply = null;
       }
     }, true);
+  }
+
+  // The reply follows the pushes of the old areas. While a slow consumer has
+  // paused the reader, the server is not late, so that time does not count.
+  private timeWatchArea(): NodeJS.Timeout {
+    const timeoutMs = this.options.commandTimeoutMs, tick = Math.max(1, Math.min(100, timeoutMs / 20));
+    let left = timeoutMs;
+    return setInterval(() => {
+      const socket = this.socket;
+      if (this.watchPaused || socket === null) return;
+      left -= tick;
+      if (left > 0) return;
+      this.clearConnectionState(new ChunkTimeoutError(`WATCH AREA command timeout after ${timeoutMs}ms`, { phase: "timeout", command: "WATCH AREA" }));
+      socket.destroy();
+    }, tick);
   }
 
   /** @internal */
@@ -3772,8 +3794,8 @@ export class ChunkClient {
     onConnection?.(socket, performance.now() + this.options.commandTimeoutMs);
     // Before COMMIT a transaction's statements roll back with the connection.
     const mayApply = command === "COMMIT" || (tx === undefined && this.rawTransaction === null && command !== "BEGIN");
-    const replyPromise = this.writeRequest(socket, wire, command, mayApply, this.options.commandTimeoutMs,
-      replyLimits, endsRawTransaction);
+    const replyPromise = this.writeRequest(socket, wire, command, mayApply,
+      this.watchAreaTimer === undefined ? this.options.commandTimeoutMs : undefined, replyLimits, endsRawTransaction);
     if (main && turn?.release !== undefined) {
       turn.release();
       turn.release = undefined;
@@ -4122,7 +4144,7 @@ export async function connect(options: ChunkClientOptions = {}): Promise<ChunkCl
 export async function connectUri(uri: string, overrides: Partial<ChunkClientOptions> = {}): Promise<ChunkClient> {
   if (typeof uri !== "string" || uri === "") {
     throw new ChunkConnectionError(
-      `connectUri needs a chunk URI, got ${uri === "" ? "an empty string" : String(uri)}; check the variable or setting that holds it, for example chunk://user:password@host:4242/table`,
+      `connectUri needs a chunk URI, got ${uri === "" ? "an empty string" : uri === null ? "null" : typeof uri}; check the variable or setting that holds it, for example chunk://user:password@host:4242/table`,
       { phase: "connect" },
     );
   }

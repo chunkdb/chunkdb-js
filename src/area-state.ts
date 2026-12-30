@@ -33,6 +33,14 @@ export function comparePoints(left: AreaPoint, right: AreaPoint): number {
   return 0;
 }
 
+// A buffer of the shared pool keeps its whole block of 8 KiB alive.
+function owned(form: Buffer): Buffer {
+  if (form.buffer.byteLength === form.length) return form;
+  const copy = Buffer.allocUnsafeSlow(form.length);
+  form.copy(copy);
+  return copy;
+}
+
 function contains(box: AreaBox, point: AreaPoint): boolean {
   return point.every((value, axis) => value >= box.first[axis] && value <= box.last[axis]);
 }
@@ -148,14 +156,14 @@ export class AreaState {
     if (page.through > this.through) this.through = page.through;
     const waiting = [...this.waiting.values()];
     this.cancel();
-    for (const push of waiting) if (this.apply(push)) loaded.add(areaKey(push.point));
+    for (const push of waiting) if (this.apply(push) !== undefined) loaded.add(areaKey(push.point));
     this.settle();
     return [...loaded].flatMap((key) => this.chunks.get(key) ?? []);
   }
 
   /** Applies a push and returns the chunks that it changed. */
   push(revision: bigint, pushes: readonly AreaPush[]): AreaPush[] {
-    const changes = pushes.filter((push) => this.apply(push));
+    const changes = pushes.flatMap((push) => this.apply(push) ?? []);
     this.advance(revision);
     return changes;
   }
@@ -196,21 +204,21 @@ export class AreaState {
     return released;
   }
 
-  private apply(push: AreaPush): boolean {
+  private apply(push: AreaPush): AreaPush | undefined {
     const part = this.parts.find(({ box }) => contains(box, push.point));
-    if (part === undefined) return false;
+    if (part === undefined) return undefined;
     const key = areaKey(push.point);
     if (!part.done && (part.after === undefined || comparePoints(push.point, part.after) > 0)) {
       // The next page starts after this push arrived and includes it. Only the
       // page being read can be older. The newest form replaces earlier ones.
       if (this.reading?.includes(part)) this.wait(key, push);
-      return false;
+      return undefined;
     }
     const known = this.chunks.get(key);
-    if (known !== undefined ? push.version <= known.version : push.form === null || push.version <= this.bound(part, push.point, key)) return false;
-    if (push.form === null) this.remove(key);
-    else this.put({ point: push.point, version: push.version, form: push.form });
-    return true;
+    if (known !== undefined ? push.version <= known.version : push.form === null || push.version <= this.bound(part, push.point, key)) return undefined;
+    if (push.form !== null) return this.put({ point: push.point, version: push.version, form: push.form });
+    this.remove(key);
+    return push;
   }
 
   // The newest version that the page of an absent chunk already accounts for.
@@ -227,14 +235,15 @@ export class AreaState {
     const known = this.waiting.get(key);
     if (known !== undefined && known.version >= push.version) return;
     this.waitingBytes += (push.form?.length ?? 0) - (known === undefined ? -CHUNK_OVERHEAD : known.form?.length ?? 0);
-    this.waiting.set(key, push);
+    this.waiting.set(key, push.form === null ? push : { ...push, form: owned(push.form) });
   }
 
-  private put(form: AreaForm): void {
-    const key = areaKey(form.point);
+  private put({ point, version, form }: AreaForm): AreaForm {
+    const key = areaKey(point), kept = { point, version, form: owned(form) };
     this.remove(key);
-    this.chunks.set(key, form);
-    this.bytes += form.form.length + CHUNK_OVERHEAD;
+    this.chunks.set(key, kept);
+    this.bytes += form.length + CHUNK_OVERHEAD;
+    return kept;
   }
 
   private remove(key: string): void {

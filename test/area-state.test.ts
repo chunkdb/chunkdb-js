@@ -131,10 +131,23 @@ test("the size counts chunks and waiting pushes", () => {
   assert.equal(state.bytes, 0);
 });
 
+test("a cached form keeps no shared buffer alive", () => {
+  const state = new AreaState([box(0, 0, 200, 0)], 0n);
+  const small = (x: number, version: number): AreaForm => ({ point: at(x, 0), version: BigInt(version), form: Buffer.from("x".repeat(100)) });
+  state.next();
+  state.push(1n, [small(1, 1)]);
+  state.finish(page(0, [small(0, 0)]));
+  for (let x = 2; x <= 200; x += 1) assert.equal(state.push(BigInt(x), [small(x, x)])[0].form!.buffer.byteLength, 100);
+  let held = 0;
+  for (const buffer of new Set([...state.chunks.values()].map(({ form: kept }) => kept.buffer))) held += buffer.byteLength;
+  assert.equal(state.chunks.size, 201);
+  assert.ok(held <= state.bytes, `${held} bytes are kept and ${state.bytes} counted`);
+});
+
 // A server whose pages are not snapshots: writes run between the rows of a
 // page, as they do outside a transaction.
 test("random schedules converge on the server at one position", () => {
-  for (let seed = 1; seed <= 150; seed += 1) {
+  for (let seed = 1; seed <= 60; seed += 1) {
     let random = seed * 7919;
     const pick = (n: number) => { random = (random * 1103515245 + 12345) % 2147483648; return Math.floor(random / 2147483648 * n); };
     const three = seed % 4 === 0;

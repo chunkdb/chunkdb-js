@@ -225,7 +225,7 @@ test("moves and changes during a load keep the shared part", { timeout }, async 
   }
 });
 
-test("the cache is not consistent while a move is on its way", { timeout }, async (t) => {
+test("a move takes effect at its place in the stream", { timeout }, async (t) => {
   const fake = await world(t);
   fake.commit([0, 0, 1], [3, 0, 4]);
   const subscription = await subscribe(t, fake);
@@ -246,6 +246,99 @@ test("the cache is not consistent while a move is on its way", { timeout }, asyn
   }
   await settle(subscription, fake);
   assert.deepEqual(cached(subscription), { "3,0": 4 });
+});
+
+test("a loss right after a move does not hide a change outside of it", { timeout }, async (t) => {
+  const fake = await world(t);
+  fake.commit([0, 0, 1], [3, 0, 4]);
+  const subscription = await subscribe(t, fake);
+  fake.before = once("WATCH AREA", (line) => {
+    const reply = fake.reply(line, [...fake.watchers][0].socket);
+    fake.commit([0, 0, 9]);
+    return reply + fake.progressFrame();
+  });
+  subscription.move(row(3, 5));
+  // Progress past the change of chunk 0 must not come while it is cached.
+  await next(subscription, "move");
+  fake.disconnect();
+  subscription.move(row(0, 3));
+  await until(() => fake.watchers.size === 0);
+  await settle(subscription, fake);
+  while (subscription.areas.area!.cx0 !== 0) await subscription.next();
+  await settle(subscription, fake);
+  assert.deepEqual(cached(subscription), { "0,0": 9, "3,0": 4 });
+});
+
+test("the last move counts while a reconnect applies an earlier one", { timeout }, async (t) => {
+  const fake = await world(t);
+  fake.commit([0, 0, 1], [6, 0, 7]);
+  const subscription = await subscribe(t, fake);
+  fake.disconnect();
+  subscription.move(row(5, 8));
+  fake.before = once("WATCH t", () => { subscription.move(row(0, 3)); });
+  assert.equal((await next(subscription, "move")).areas.area!.cx0, 5);
+  const ticks = setInterval(() => fake.progress(), 1);
+  try {
+    let events = 0;
+    while (subscription.areas.area!.cx0 !== 0) {
+      assert.ok(events < 100, "the last move was lost");
+      events += 1;
+      fake.commit([6, 0, events]);
+      await subscription.next();
+    }
+  } finally { clearInterval(ticks); }
+  await settle(subscription, fake);
+  assert.deepEqual(cached(subscription), { "0,0": 1 });
+});
+
+test("a slow caller does not end a move", { timeout: 30_000 }, async (t) => {
+  const fake = await world(t);
+  fake.commit([0, 0, 1], [3, 0, 4]);
+  const client = new ChunkClient({ port: fake.server.port, commandTimeoutMs: 1000 });
+  t.after(() => client.close());
+  const subscription = await client.subscribeArea("t", { ...row(0, 3), ...fast });
+  t.after(() => subscription.close());
+  // More pushes of the old area than the client reads ahead precede the reply.
+  fake.before = once("WATCH AREA", () => { for (let id = 1; id <= 200; id += 1) fake.commit([0, 0, id]); });
+  subscription.move(row(3, 5));
+  assert.equal((await next(subscription, "change")).chunks.length, 1);
+  await timers.setTimeout(2500);
+  let changes = 1;
+  for (; ;) {
+    const { value } = await subscription.next();
+    if (value.kind === "move") break;
+    assert.equal(value.kind, "change");
+    changes += 1;
+  }
+  assert.equal(changes, 200);
+  assert.equal(fake.lines.filter((line) => line.startsWith("WATCH t")).length, 1);
+  assert.equal((await next(subscription, "load")).complete, true);
+  // A server that does not answer still ends the attachment.
+  fake.before = once("WATCH AREA", () => null);
+  subscription.move(row(2, 5));
+  assert.equal((await next(subscription, "move")).areas.area!.cx0, 2);
+  assert.equal(fake.lines.filter((line) => line.startsWith("WATCH t")).length, 2);
+});
+
+test("a signal ends the call while the area is loading", { timeout }, async (t) => {
+  const fake = await world(t);
+  const client = new ChunkClient({ port: fake.server.port, commandTimeoutMs: 60_000 });
+  t.after(() => client.close());
+  const stop = new AbortController(), reason = new Error("enough");
+  // The server answers neither the page nor UNWATCH.
+  fake.before = (line) => {
+    if (line.startsWith("SCAN")) stop.abort(reason);
+    return line.startsWith("SCAN") || line === "UNWATCH" ? null : undefined;
+  };
+  await assert.rejects(client.subscribeArea("t", { ...row(0, 3), signal: stop.signal }), (error) => error === reason);
+  await assert.rejects(client.subscribeArea("t", { ...row(0, 3), signal: stop.signal }), (error) => error === reason);
+  assert.equal(fake.lines.filter((line) => line.startsWith("WATCH t")).length, 1);
+  fake.before = () => {};
+  const open = new AbortController();
+  const subscription = await subscribe(t, fake, { signal: open.signal });
+  open.abort();
+  fake.commit([0, 0, 1]);
+  await next(subscription, "change");
 });
 
 test("resync, a new epoch and a new schema load the area again", { timeout }, async (t) => {
@@ -371,6 +464,12 @@ test("pages of another table or server are not accepted", { timeout }, async (t)
   };
   const subscription = await subscribe(t, fake);
   assert.deepEqual(cached(subscription), { "0,0": 1 });
+  // A page behind the feed. The table is the same, so the reset does not name another epoch.
+  fake.before = once("SCAN", (line) => fake.reply(line, undefined as unknown as Socket).replace(`position\r\n:${fake.revision}`, "position\r\n:3"));
+  subscription.move(row(0, 4));
+  await next(subscription, "move");
+  assert.equal((await next(subscription, "reset")).reason, "resync");
+  await next(subscription, "load");
   fake.before = (line) => { if (line.startsWith("SCAN")) return fake.reply(line, undefined as unknown as Socket).replace(`position\r\n:${fake.revision}`, "position\r\n:3"); };
   await assert.rejects(subscribe(t, fake, { maxReconnectAttempts: 2 }), (error) => error instanceof ChunkProtocolError && /one server directly/.test(error.message));
 });

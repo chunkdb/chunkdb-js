@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import net from "node:net";
 import test from "node:test";
 
 import { connectUri, type ChunkAreaEvent, type ChunkAreaSubscription, type ChunkClient, type ChunkState } from "../src/index";
@@ -34,17 +35,39 @@ async function compare(subscription: ChunkAreaSubscription, client: ChunkClient,
   for (const cached of subscription.chunks()) assert.deepEqual(cached.decode(), expected.get(`${cached.cx},${cached.cy}`));
 }
 
+/** Forwards connections to the server and reports the first page that a client reads. */
+async function firstScan(port: number, act: () => void): Promise<{ port: number; close(): void }> {
+  const sockets = new Set<net.Socket>();
+  let seen = false;
+  const proxy = net.createServer((client) => {
+    const server = net.connect(port, "127.0.0.1");
+    for (const [from, to] of [[client, server], [server, client]]) {
+      sockets.add(from);
+      from.on("error", () => {});
+      from.on("close", () => { to.destroy(); });
+      from.on("data", (bytes: Buffer) => {
+        if (!seen && from === client && bytes.includes("SCAN CHUNKS")) { seen = true; act(); }
+        to.write(bytes);
+      });
+    }
+  });
+  await new Promise<void>((resolve) => { proxy.listen(0, "127.0.0.1", resolve); });
+  return { port: (proxy.address() as net.AddressInfo).port, close: () => { proxy.close(); for (const socket of sockets) socket.destroy(); } };
+}
+
 test("area subscription: writes and deletes during loads leave the server's state", { timeout: 60000 }, async () => {
   const server = await startServer();
   const client = await connectUri(server.uri), writer = await connectUri(server.uri);
-  let subscription: ChunkAreaSubscription | undefined;
+  let subscription: ChunkAreaSubscription | undefined, writes = 0, atFirstPage = -1;
+  const proxy = await firstScan(server.port, () => { atFirstPage = writes; });
+  const reader = await connectUri(server.uri.replace(`:${server.port}/`, `:${proxy.port}/`));
   try {
     await client.createTable(table, { columns: [{ name: "n", type: "u32" }, { name: "label", type: "text(16)", nullable: true }], chunk: { width: 4, height: 4 } });
     // One block in every second chunk of 24 by 24, so that a delete empties a chunk.
     for (let cy = 0; cy < 24; cy += 1) {
       await writer.transaction(async (tx) => { for (let cx = cy % 2; cx < 24; cx += 2) await tx.setBlock(cx * 4, cy * 4, { n: 1 }, { table }); });
     }
-    let stop = false, last = 0n, writes = 0;
+    let stop = false, last = 0n;
     const committed = (revision: bigint | null | undefined) => { if (revision && revision > last) last = revision; };
     const write = async () => {
       // A fixed order of positions that repeats differently for writes and deletes.
@@ -61,32 +84,48 @@ test("area subscription: writes and deletes during loads leave the server's stat
       }
     };
     let area = { cx0: 0, cy0: 0, cx1: 15, cy1: 15 };
+    // The version that the caller has of each chunk, from the first load on.
+    const versions = new Map<string, bigint>();
+    const seen = (event: ChunkAreaEvent) => {
+      if (event.kind === "load" || event.kind === "change") for (const { cx, cy, version } of event.chunks) {
+        assert.ok(version > (versions.get(`${cx},${cy}`) ?? 0n), `chunk ${cx} ${cy} repeats version ${version}`);
+        versions.set(`${cx},${cy}`, version);
+      }
+      // A chunk that comes back is loaded again, maybe at the same version.
+      if (event.kind === "move") for (const { cx, cy } of event.released) versions.delete(`${cx},${cy}`);
+      assert.notEqual(event.kind, "reset");
+    };
+    let duringMoves = 0;
     for (let round = 0; round < 6; round += 1) {
       stop = false;
-      const before = writes, writing = write();
-      // Small pages, so that many writes run between two of them.
-      if (subscription === undefined) subscription = await client.subscribeArea(table, { area, pageSize: 8, ...fast });
-      else {
+      const writing = write();
+      // Small pages, so that writes commit between two of them.
+      if (subscription === undefined) {
+        subscription = await reader.subscribeArea(table, { area, pageSize: 8, ...fast });
+        // The second of two commits after the first page began after it too.
+        assert.ok(atFirstPage >= 0 && writes >= atFirstPage + 2, "no write ran during the first load");
+        for (const { cx, cy, version } of subscription.chunks()) versions.set(`${cx},${cy}`, version);
+      } else {
         area = { cx0: round, cy0: round % 3, cx1: 15 + round, cy1: 15 + round % 3 };
         subscription.move({ area });
+        while (subscription.areas.area!.cx0 !== round) seen((await subscription.next()).value);
+        const before = last;
+        while (!subscription.complete) seen((await subscription.next()).value);
+        if (last > before) duringMoves += 1;
       }
-      const versions = new Map<string, bigint>();
-      const seen = (event: ChunkAreaEvent) => {
-        if (event.kind === "load" || event.kind === "change") for (const { cx, cy, version } of event.chunks) {
-          assert.ok(version > (versions.get(`${cx},${cy}`) ?? 0n), `chunk ${cx} ${cy} repeats version ${version}`);
-          versions.set(`${cx},${cy}`, version);
-        }
-        if (event.kind === "move") for (const { cx, cy } of event.released) versions.delete(`${cx},${cy}`);
-        assert.notEqual(event.kind, "reset");
-      };
       for (let events = 0; events < 40 || !subscription.complete; events += 1) seen((await subscription.next()).value);
       stop = true;
       await writing;
-      assert.ok(writes > before);
       await settle(subscription, last, seen);
       await compare(subscription, client, area);
     }
-  } finally { await subscription?.close(); await writer.close(); await client.close(); await server.stop(); }
+    assert.ok(duringMoves > 0, "no write ran while a move was loading");
+  } finally {
+    await subscription?.close();
+    await Promise.all([reader.close(), writer.close(), client.close()]);
+    proxy.close();
+    await server.stop();
+  }
 });
 
 test("area subscription: a lost connection, expired history and a new column", { timeout: 60000 }, async () => {

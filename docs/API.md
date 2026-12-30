@@ -93,7 +93,7 @@ Block and chunk writes accept a binary [commit tag](VALUES.md#tag-a-write) throu
 Block and chunk writes accept `publish: { channel, payload }` to attach an application message to the commit. See [change feed](CHANGE_FEED.md).
 `watchOptions` accepts `slot`, `partitions`, `area`, `area3D`, `areas`, `areas3D`, `after`, `columns`, `noBefore`, `chunks`, `channels`, `ackTimeoutMs` and `takeover`.
 `watchResumable` also accepts `maxReconnectAttempts`, `initialReconnectDelayMs` and `maxReconnectDelayMs`.
-`subscriptionOptions` accepts `area`, `area3D`, `areas`, `areas3D`, `columns`, `maxCacheBytes`, `pageSize` and the reconnect options of `watchResumable`. `ChunkAreaSubscription` has `move(areas)`, `get(cx, cy, cz?)`, `chunks()`, `size`, `cacheBytes`, `areas`, `position`, `complete`, `consistent` and `close()`.
+`subscriptionOptions` accepts `area`, `area3D`, `areas`, `areas3D`, `columns`, `maxCacheBytes`, `pageSize`, `signal` and the reconnect options of `watchResumable`. `ChunkAreaSubscription` has `move(areas)`, `get(cx, cy, cz?)`, `chunks()`, `size`, `cacheBytes`, `areas`, `position`, `complete`, `consistent` and `close()`.
 Both watch iterators expose `start` and `close()`. An ordinary table watch also supports `replaceAreas(areas)`.
 For a slot, `ChunkWatch.ack(revision)` takes a bigint and `ChunkResumableWatch.ack(position)` takes the event's epoch and revision.
 `slotOptions` accepts `area`, `area3D`, `areas`, `areas3D`, `columns`, `noBefore`, `chunks`, `channels`, `ifNotExists`, `ifEpoch`, `partitions` and `owner`.
