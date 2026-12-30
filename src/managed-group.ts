@@ -106,8 +106,8 @@ export class ManagedGroup {
   private leader?: string;
   /** Where the members say that the leader of `term` is. */
   private leaderAddress?: string;
-  /** The answers to each user and password that the clients of the group log in with, the latest last. */
-  private readonly logins: { user: string; password: string; logins: Logins }[] = [];
+  /** The answers to each user and password that the clients of the group log in with, the latest last. Private, so that nothing prints it. */
+  readonly #logins: { user: string; password: string; logins: Logins }[] = [];
   generation = 0;
 
   constructor(options: ChunkManagedGroupOptions) {
@@ -200,12 +200,12 @@ export class ManagedGroup {
 
   private loginsOf(credentials: Credentials): Logins {
     const { user, password } = credentials();
-    const known = this.logins.find((entry) => entry.user === user && entry.password === password);
+    const known = this.#logins.find((entry) => entry.user === user && entry.password === password);
     if (known !== undefined) return known.logins;
     const logins = new Logins();
-    this.logins.push({ user, password, logins });
+    this.#logins.push({ user, password, logins });
     // A client that changes its password often does not fill the memory.
-    if (this.logins.length > MAX_LOGINS) this.logins.shift();
+    if (this.#logins.length > MAX_LOGINS) this.#logins.shift();
     return logins;
   }
 
