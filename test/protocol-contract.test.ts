@@ -1222,8 +1222,10 @@ test("resumable replication reuses learned dimensions only for the same epoch", 
   } finally { await watch.close(); await client.close(); await server.close(); }
 });
 
-test("managed HELLO and SHOW REPLICATION GROUP retain fences, identities, voters and exact optional positions", async () => {
-  const fences = { writes_fenced: { type: "boolean", value: true }, elections_fenced: { type: "boolean", value: true } } as const;
+// Earlier servers sent more fields, which mean nothing to this client.
+for (const older of [false, true]) test(`managed HELLO and SHOW REPLICATION GROUP retain the write fence, identities, voters and exact optional positions${older ? " of an earlier server" : ""}`, async () => {
+  const extra: Record<string, ChunkReply> = older ? { elections_fenced: { type: "boolean", value: true }, mode: bulk("synchronous"), sync_writes: { type: "boolean", value: true } } : {};
+  const fences: Record<string, ChunkReply> = { writes_fenced: { type: "boolean", value: true }, ...extra };
   const waits = { memberId: "west", endpoint: "chunks://west.example:4242/", reason: "peer_unreachable" };
   const waiting = { state: bulk("waiting"), ...fences, member_id: bulk(waits.memberId), endpoint: bulk(waits.endpoint), reason: bulk(waits.reason) };
   const detail = "chunks://east.example:4242/ does not answer";
@@ -1233,8 +1235,7 @@ test("managed HELLO and SHOW REPLICATION GROUP retain fences, identities, voters
   const voter = { memberId: "east", identity: identity.identity, endpoint: "east.example:4242" };
   const voters = array(map({ member_id: bulk(voter.memberId), identity: bulk(voter.identity), endpoint: bulk(voter.endpoint) }));
   const commitTerm = 9007199254740993n, commitIndex = (1n << 64n) - 1n;
-  const auto = { writesFenced: true, electionsFenced: true };
-  const group = { state: "bootstrapped", ...auto, ...identity };
+  const group = { state: "bootstrapped", writesFenced: true, ...identity };
   for (const [login, shown, expectedLogin, expected] of [
     [undefined, map({ state: bulk("standalone") }), undefined, { state: "standalone" }],
     [map(waiting), map({ ...waiting, detail: bulk(detail), later: array() }), { state: "waiting", ...waits }, { state: "waiting", ...waits, detail }],

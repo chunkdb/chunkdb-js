@@ -942,7 +942,7 @@ export class ChunkClient {
    * The highest position that the client has seen in a reply, which covers all
    * writes that it has confirmed so far. Give its `text` to `afterPosition` in
    * another client or process. Undefined while none is known: only members of
-   * a replication group with synchronous writes report positions, and only to a
+   * a replication group report positions, and only to a
    * client with `readOwnWrites` or the HELLO option `positions`.
    */
   readPosition(): ChunkReadPosition | undefined {
@@ -1136,14 +1136,14 @@ export class ChunkClient {
     if (this.disposed) throw new ChunkConnectionError("client is closed", { phase: "connect" });
     const captured = { ...options, slot };
     const moves = this.options.managedGroup ? { idle: 0 } : undefined;
-    const join = async (): Promise<ChunkWatch> => {
+    const join = async (limit?: AbortSignal): Promise<ChunkWatch> => {
       const watch = await ChunkWatch.open(this.watchFactory(table, moves !== undefined), table, captured,
-        undefined, "table", this.options.addresses !== undefined, { slot, member, moves });
+        limit && { signal: limit }, "table", this.options.addresses !== undefined, { slot, member, moves });
       // The same leader keeps the place of a lost member for one ACK timeout.
       watch[kWatchRejoin] = (signal) => moves ? untilMoved(join, moves.idle, 30_000 + captured.ackTimeoutMs, signal) : join();
       return watch;
     };
-    return this.openOnLeader(slot, join);
+    return this.openOnLeader(slot, () => join());
   }
 
   // Only the leader of a group delivers a slot. Look for it once more after a
@@ -1354,7 +1354,7 @@ export class ChunkClient {
   }
 
   /**
-   * Current membership, fences and election state on the selected server. A server
+   * Current membership, write fence and election state on the selected server. A server
    * that looks for its group answers too, with the state `waiting` or `joining`.
    */
   async showReplicationGroup(options: ChunkReplicationGroupOptions = {}): Promise<ChunkReplicationGroup> {
@@ -1450,6 +1450,10 @@ export class ChunkClient {
    * Without a name the leader chooses the voter that has the most of the log. Do not repeat that
    * blindly, because each repeat moves the leadership again. The client sends it again after a
    * refusal only if the same member still leads.
+   *
+   * `transfer_failed` means that the members are the same and that the member that answers leads.
+   * If it had to win an election again, its term is a later one, and leases and transactions from
+   * before end with `stale_term`.
    */
   transferReplicationLeadership(memberId?: string): Promise<ChunkLeadershipTransfer> {
     const command = "ALTER REPLICATION GROUP";

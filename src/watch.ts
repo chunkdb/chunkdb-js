@@ -49,6 +49,8 @@ interface MemberMoves { idle: number }
 
 // A member watch whose connections keep failing before a change reports the failure in the end.
 const MAX_IDLE_MOVES = 8;
+/** A connection that lasted this long did not fail at once. */
+export const STEADY_WATCH_MS = 60_000;
 
 // The next leader, or a new connection, can deliver the slot after these.
 function leaderLost(error: Error): boolean {
@@ -275,6 +277,7 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
     return join(options.signal);
   }
 
+  private readonly openedAt = performance.now();
   private projection?: WatchProjection;
   private replicationDimensions?: ReplicationDimensions;
 
@@ -575,6 +578,8 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
 
   private fail(error: Error): void {
     if (this.ended || this.closing || this.rebalance !== null) return;
+    // A quiet slot has no changes, so only the time shows that its connection worked.
+    if (this.moves !== undefined && performance.now() - this.openedAt > STEADY_WATCH_MS) this.moves.idle = 0;
     if (this.moves !== undefined && this.failure === null && this.moves.idle < MAX_IDLE_MOVES && leaderLost(error)) {
       // The next leader assigns the partitions anew.
       this.moves.idle += 1;

@@ -119,16 +119,13 @@ function groupInfo(fields: Map<string, ChunkReply>, command: string): ChunkRepli
     const reason = optional("reason");
     return { state: "other", reported: state, ...(reason !== undefined && { reason }) };
   }
-  const fences = {
-    writesFenced: booleanOf(field(fields, "writes_fenced", command), "writes_fenced", command),
-    electionsFenced: booleanOf(field(fields, "elections_fenced", command), "elections_fenced", command),
-  };
+  const writesFenced = booleanOf(field(fields, "writes_fenced", command), "writes_fenced", command);
   const groupId = identityOf(fields, "group_id", command), identity = identityOf(fields, "identity", command);
   const memberId = text("member_id"), genesis = text("genesis");
   if (!MEMBER_ID.test(memberId) || !/^[0-9a-f]{64}$/.test(genesis) || /^0+$/.test(genesis)) {
     throw malformed("invalid replication group identity", command);
   }
-  const info: Extract<ChunkReplicationGroupInfo, { state: "bootstrapped" }> = { state, ...fences, groupId, memberId, identity, genesis,
+  const info: Extract<ChunkReplicationGroupInfo, { state: "bootstrapped" }> = { state, writesFenced, groupId, memberId, identity, genesis,
     configurationIndex: uint64Of(field(fields, "configuration_index", command), "configuration_index", command, false) };
   if (fields.has("term")) info.term = uint64Of(field(fields, "term", command), "term", command);
   if (fields.has("role")) {
@@ -140,11 +137,9 @@ function groupInfo(fields: Map<string, ChunkReply>, command: string): ChunkRepli
     }
     Object.assign(info, { role, leaderId, leaderEndpoint: text("leader_endpoint") });
   }
-  if (fields.has("mode")) info.mode = text("mode");
   // No route takes a member with a role that this client does not know.
-  if ((info.role === undefined || GROUP_ROLES.has(info.role)) &&
-      ((!info.writesFenced && (info.role !== "leader" || info.electionsFenced)) || (!info.electionsFenced && info.role === undefined))) {
-    throw malformed("invalid replication group fences", command);
+  if (!writesFenced && info.role !== "leader" && (info.role === undefined || GROUP_ROLES.has(info.role))) {
+    throw malformed("invalid replication group write fence", command);
   }
   return info;
 }

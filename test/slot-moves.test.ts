@@ -3,9 +3,10 @@ import type { Socket } from "node:net";
 import test, { type TestContext } from "node:test";
 
 import {
-  ChunkClient, ChunkConnectionError, ChunkInvalidArgumentError, ChunkProtocolError, ChunkSlotRebalancedError,
+  ChunkClient, ChunkConnectionError, ChunkInvalidArgumentError, ChunkProtocolError, ChunkSlotBusyError, ChunkSlotRebalancedError, ChunkTimeoutError,
   type ChunkResumableWatch, type ChunkWatch, type ChunkWatchEvent,
 } from "../src/index";
+import { untilMoved } from "../src/resumable-watch";
 import { describeReply, watchPosition } from "./fake-server";
 import { group, refused, type Member } from "./group-fixture";
 import { array, bulk, integer, map, NULL, push } from "./wire-fixtures";
@@ -179,6 +180,7 @@ test("a slot stops moving when no connection delivers anything new", { timeout: 
 for (const { name, stream, reply, check } of [
   { name: "a takeover", stream: "-ERR KILLED reason=slot_takeover another connection took over the slot\r\n", check: { reason: "slot_takeover" } },
   { name: "a dropped slot", stream: "-ERR SLOT_LOST reason=slot_watch_failed slot_reason=slot_dropped the slot was dropped\r\n", check: { slotReason: "slot_dropped" } },
+  { name: "a consumer that is too slow", stream: "-ERR TIMEOUT reason=ack_timeout oldest mutation was not acknowledged\r\n", check: { reason: "ack_timeout" } },
   { name: "a slot of another table", reply: watchPosition(otherEpoch, 0), check: /Rebuild state/ },
   { name: "a slot that another consumer moved", reply: watchPosition(epoch, 9), check: /advanced beyond/ },
 ]) {
@@ -251,6 +253,48 @@ for (const sameLeader of [false, true]) {
     assert.equal(state.saved, 11);
   });
 }
+
+test("a slot member that is too slow gets the error and no rebalance", { timeout: 10_000 }, async (t) => {
+  const { client, finish } = await slot(t, {
+    saved: 0, latest: 1,
+    greet: () => map({ epoch: bulk(epoch), revision: integer(0), generation: bulk("token"), partitions: array(integer(0)) }),
+  });
+  const watch = await openMember(client);
+  t.after(() => watch.close().catch(() => {}));
+  await expectChange(watch, 1);
+  finish("-ERR TIMEOUT reason=ack_timeout oldest mutation was not acknowledged\r\n");
+  for (let call = 0; call < 2; call++) await assert.rejects(watch.next(), { reason: "ack_timeout" });
+});
+
+// Each connection works for more than a minute, so the losses are no series of failures.
+test("a quiet slot member rejoins as often as its leader changes", { timeout: 10_000 }, async (t) => {
+  let joins = 0, ahead = 0;
+  const now = performance.now.bind(performance);
+  t.mock.method(performance, "now", () => now() + ahead);
+  const { client, drop } = await slot(t, {
+    saved: 0, latest: 0,
+    greet: () => map({ epoch: bulk(epoch), revision: integer(0), generation: bulk(`token-${joins++}`), partitions: array(integer(0)) }),
+  });
+  let watch = await openMember(client);
+  for (let loss = 1; loss <= 12; loss++) {
+    ahead += 61_000;
+    drop();
+    assert.equal((await next(watch)).kind, "rebalance");
+    watch = await watch.rejoin();
+    assert.equal(joins, loss + 1);
+  }
+  await watch.close();
+});
+
+for (const refusals of [0, 1]) test(`the search of a slot member ends an attempt that hangs${refusals ? " with the refusal before it" : ""}`, { timeout: 10_000 }, async () => {
+  const busy = new ChunkSlotBusyError("SLOT_BUSY", "reason=member_busy the place is reserved", { phase: "response" });
+  let attempts = 0;
+  const search = untilMoved((signal) => new Promise((_, reject) => {
+    if (attempts++ < refusals) reject(busy);
+    else signal.addEventListener("abort", () => { reject(new ChunkConnectionError("client is closed", { phase: "connect" })); });
+  }), 0, 400);
+  await assert.rejects(search, refusals ? busy : ChunkTimeoutError);
+});
 
 test("an abort ends the search of a slot member", { timeout: 10_000 }, async (t) => {
   const stop = new AbortController();

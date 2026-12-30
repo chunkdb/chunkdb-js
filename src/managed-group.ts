@@ -141,12 +141,11 @@ export class ManagedGroup {
     // HELLO binds the session to its term. An election between HELLO and
     // SHOW needs a new login, even when the same member wins.
     return (status.term ?? 0n) === this.term && hello.role === status.role && (status.role === undefined || hello.term === status.term) &&
-      hello.writesFenced === status.writesFenced && hello.electionsFenced === status.electionsFenced &&
+      hello.writesFenced === status.writesFenced &&
       local && this.members.has(status.identity);
   }
 
   private rank(status: Status, route: ChunkReadPreference): number {
-    if (status.electionsFenced) return 0;
     if (status.role === "leader" && !status.writesFenced && route !== "follower") return 1;
     if ((status.role === "follower" || status.role === "learner") && route !== "leader") {
       return route === "prefer_follower" ? 2 : 1;

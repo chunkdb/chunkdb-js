@@ -50,7 +50,6 @@ export async function group(t: TestContext, leader: Member | "" = "b") {
       state: bulk("bootstrapped"), group_id: bulk(id), member_id: bulk(member), identity: bulk(identity(member)),
       genesis: bulk("b".repeat(64)), configuration_index: index(1),
       writes_fenced: flag(member !== state.leader || !!state.fenced),
-      elections_fenced: flag(false),
       term: `:${state.term}\r\n`, role: bulk(member === state.leader ? "leader" : "follower"),
       leader_id: bulk(state.leader), leader_endpoint: bulk(state.leader ? uri(state.leader) : ""),
     };

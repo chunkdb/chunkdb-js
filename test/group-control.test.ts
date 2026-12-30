@@ -139,8 +139,9 @@ test("the leader's view of the group is read from the leader whatever the read p
   state.modify = (member, hello, entries) => {
     if (hello || member !== state.leader) return;
     const other = member === "a" ? "b" : "a";
-    Object.assign(entries, { mode: bulk("synchronous"), durable_index: index(6), applied_durable_index: index(5), failures_tolerated: index(1),
-      joining: list([other]).replace(identity(other), identity(other, 2)),
+    Object.assign(entries, { durable_index: index(6), applied_durable_index: index(5), failures_tolerated: index(1),
+      // In the order of the identities, not of the names.
+      joining: list(["b", "a"]).replace(identity("b"), identity("b", 2)).replace(identity("a"), identity("a", 3)),
       progress: `*1\r\n${map({ member_id: bulk(other), identity: bulk(identity(other)), connected: "#t\r\n", matched_index: index(6),
         applied_index: index(4), needs_snapshot: "#f\r\n", later: "_\r\n" })}` });
   };
@@ -151,7 +152,7 @@ test("the leader's view of the group is read from the leader whatever the read p
   const leader = await client.showReplicationGroup({ leader: true });
   assert.ok(leader.state === "bootstrapped" && leader.memberId === "a");
   assert.equal(leader.failuresTolerated, 1);
-  assert.deepEqual(leader.joining?.map(({ memberId, identity }) => [memberId, identity]), [["b", identity("b", 2)]]);
+  assert.deepEqual(leader.joining?.map(({ memberId, identity }) => [memberId, identity]), [["b", identity("b", 2)], ["a", identity("a", 3)]]);
   assert.equal(leader.progress?.[0].appliedIndex, 4n);
   // The open session learns from the reply that its member does not lead any more.
   state.leader = "b";

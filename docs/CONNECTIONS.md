@@ -77,7 +77,7 @@ The client probes the seeds and learned voters, incoming voters and learners. A 
 | `"prefer_follower"` | Follower or learner, falling back to the serving leader |
 | `"any"` | First eligible member: leader, follower or learner |
 
-Follower and learner reads can lag. To see your own writes there, [require their position](#read-your-own-writes). Writes, mixed transactions, `SHOW COMMIT` and unrecognized statements go to a leader with both group fences clear. So do all changes of tables, indexes, slots, users, features and members, and `migrate`. A leader can still refuse a specific operation with `INVALID_ARGUMENT reason=replication_fenced`, for example `promoteTable`. The client returns that error without a retry. Use a direct connection to inspect a standalone server or one that still waits for its group. Discovery skips such a server.
+Follower and learner reads can lag. To see your own writes there, [require their position](#read-your-own-writes). Writes, mixed transactions, `SHOW COMMIT` and unrecognized statements go to a leader that takes writes now, which is `writesFenced` false. So do all changes of tables, indexes, slots, users, features and members, and `migrate`. A leader can still refuse a specific operation with `INVALID_ARGUMENT reason=replication_fenced`, for example `promoteTable`. The client returns that error without a retry. Use a direct connection to inspect a standalone server or one that still waits for its group. Discovery skips such a server.
 
 One client can use every table of the group, and `ifVersion` works because the members share table epochs and chunk versions. The client drains a pipeline before changing routes and refreshes cached schemas on the destination. A transaction stays on its original connection. `pool.withClient` pins the callback to one leader session, including its reads. If the session fails, end the callback and acquire another lease. Connection IDs belong to one member. Use a direct connection to that member for `cancel`, `killConnection` and `promoteTable`.
 
@@ -147,7 +147,7 @@ The member waits for up to `positionWaitMs`, 1000 by default. A change of a whol
 | Server without `read_positions` | Connecting with `readOwnWrites` refuses it. Discovery skips such a member. |
 | Another group, for example after a restore | Reads fail with `position_group` or an identity error, because the restored data can lack your writes. Open a new client to go on with that group. |
 
-Positions are for groups with [synchronous writes](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/read-positions.md). They give no guarantee for the follower tables of a table-primary address list.
+Positions are for [members of a replication group](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/read-positions.md). They give no guarantee for the follower tables of a table-primary address list.
 
 ## Pipelining
 
@@ -256,7 +256,7 @@ In a managed group the read preference selects the server. `showReplicationGroup
 - `configurationIndex` rises with each committed change of the members. All indexes and terms are bigint values.
 - `votedFor` is a member ID, an empty string without a vote, or the identity of a member that has left.
 
-`client.serverInfo()?.replication?.group` has the state, fences, identity, term, role and leader at login. To route by them, use [group discovery](#managed-replication-groups).
+`client.serverInfo()?.replication?.group` has the state, write fence, identity, term, role and leader at login. To route by them, use [group discovery](#managed-replication-groups).
 
 ### Change the members
 
@@ -283,8 +283,8 @@ The first three take `atConfiguration`. The leader then makes the change only wh
 | `reason` `leader_removal` | Transfer the leadership, then repeat the change. |
 | `would_lose_quorum`, `learner_behind`, `membership_pending` | Wait until the voters are connected, the learner has caught up or the present change is complete. |
 | `member_alive`, `no_replacement`, `ambiguous_replacement` | For a replacement under the same ID, stop the old server, start the new one, and stop a wrong one. |
-| `transfer_failed` | Nothing changed, and the old leader goes on. The message says why. |
-| `ChunkOutcomeUnknownError` with `stage` `replication_membership` | Look at `showReplicationGroup({ leader: true })`. A change with `atConfiguration` can also be repeated: it does nothing twice. |
+| `transfer_failed` | The members did not change, and the member that answered leads. The message says why. If the old leader had to win an election again, leases and transactions from before can end with `stale_term`. Start them again. |
+| `ChunkOutcomeUnknownError` with `stage` `replication_membership` | Look at `showReplicationGroup({ leader: true })`. A change with `atConfiguration` can also be repeated: it does nothing twice. If the repeat answers `configuration_changed`, the first try or another change came through. Compare the `identity` of the members with the ones that you read before, because a voter and its replacement share a `memberId`. |
 | `ChunkOutcomeUnknownError` with `stage` `replication_transfer`, or a lost reply | Repeat a transfer to a named member. It answers with the same result if that member leads already. Without a name each repeat moves the leadership again, so look first. |
 
 A removed member cannot return. All [errors of the server](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/replication-group.md#membership-writes)

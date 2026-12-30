@@ -1,10 +1,10 @@
 import timers from "node:timers/promises";
 import type { ChunkClient } from "./client.js";
-import { ChunkConnectionError, ChunkInternalError, ChunkOutcomeUnknownError, ChunkServerError, ChunkSlotBusyError, ChunkStatementTimeoutError, ChunkTimeoutError, ChunkTlsError } from "./errors.js";
+import { ChunkConnectionError, ChunkInternalError, ChunkOutcomeUnknownError, ChunkServerError, ChunkSlotBusyError, ChunkTimeoutError, ChunkTlsError } from "./errors.js";
 import { refusedByLeader } from "./managed-group.js";
 import type { ChunkPosition, ChunkReplicationWatchOptions, ChunkResumableWatchOptions, ChunkResumableWatchPositionOptions, ChunkWatchAreas, ChunkWatchEvent, ChunkWatchOptions } from "./types.js";
 import { requestError } from "./values.js";
-import { ChunkWatch, copyWatchAreas, kWatchAck, kWatchArea, kWatchCleanup, kWatchProjection, kWatchReplicationDimensions, kWatchSession, kWatchSlotFloors } from "./watch.js";
+import { ChunkWatch, copyWatchAreas, kWatchAck, kWatchArea, kWatchCleanup, kWatchProjection, kWatchReplicationDimensions, kWatchSession, kWatchSlotFloors, STEADY_WATCH_MS } from "./watch.js";
 
 export interface ReconnectPolicy { attempts: number; initialMs: number; maxMs: number }
 type ResumableMode = "table" | "catalog" | "replication";
@@ -20,8 +20,6 @@ export function reconnectPolicy(options: ChunkResumableWatchPositionOptions): Re
   return { attempts, initialMs, maxMs };
 }
 
-// A connection that lasted this long did not fail at once.
-const STEADY_WATCH_MS = 60_000;
 
 /** `moves` marks a slot in a managed group, which the next leader delivers too. */
 export function shouldReconnect(error: unknown, attached: boolean, moves = false): boolean {
@@ -32,23 +30,37 @@ export function shouldReconnect(error: unknown, attached: boolean, moves = false
   return error instanceof ChunkServerError && (error.retryClass === "backoff" || error instanceof ChunkSlotBusyError);
 }
 
-/** Joins a slot group again on the leader of a managed group until `limitMs` is over. */
-export async function untilMoved(join: () => Promise<ChunkWatch>, idle: number, limitMs: number, signal?: AbortSignal): Promise<ChunkWatch> {
+/** Joins a slot group again on the leader of a managed group until `limitMs` is over. That also ends an attempt that hangs. */
+export async function untilMoved(join: (signal: AbortSignal) => Promise<ChunkWatch>, idle: number, limitMs: number, signal?: AbortSignal): Promise<ChunkWatch> {
   const deadline = performance.now() + limitMs;
   const pause = (attempt: number) => Math.min(50 * 2 ** attempt, 2000);
   if (idle > 1) await timers.setTimeout(pause(idle - 2), undefined, { signal });
+  let last: unknown;
   for (let attempt = 0; ; attempt++) {
     signal?.throwIfAborted();
     let joined: ChunkWatch;
+    const over = new AbortController();
+    const abort = () => { over.abort(); };
+    const timer = setTimeout(abort, Math.max(deadline - performance.now(), 0));
+    signal?.addEventListener("abort", abort, { once: true });
     try {
-      joined = await join();
+      joined = await join(over.signal);
     } catch (error) {
+      signal?.throwIfAborted();
+      // An attempt that was cut short says less than the one before.
+      if (over.signal.aborted) {
+        throw last ?? new ChunkTimeoutError(`no leader delivered the slot within ${limitMs}ms`, { phase: "timeout", command: "WATCH", cause: error });
+      }
       if (!shouldReconnect(error, false, true)) throw error;
+      last = error;
       const retryAfter = error instanceof ChunkServerError ? Number(error.retryAfterMs ?? 0n) : 0;
       const wait = Math.max(pause(attempt), retryAfter);
       if (performance.now() + wait >= deadline) throw error;
       await timers.setTimeout(wait, undefined, { signal });
       continue;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
     }
     if (signal?.aborted) await joined.close();
     signal?.throwIfAborted();
@@ -58,7 +70,7 @@ export async function untilMoved(join: () => Promise<ChunkWatch>, idle: number, 
 
 function connectionLost(error: unknown): boolean {
   return error instanceof ChunkConnectionError && error.phase !== "auth" || error instanceof ChunkTimeoutError ||
-    error instanceof ChunkStatementTimeoutError && error.reason === "ack_timeout" ||
+
     error instanceof ChunkTlsError && error.code !== undefined &&
       ["ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT", "ENETUNREACH", "EHOSTUNREACH", "ERR_SSL_UNEXPECTED_EOF_WHILE_READING"].includes(error.code);
 }

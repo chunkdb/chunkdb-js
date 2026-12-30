@@ -124,7 +124,7 @@ Taking over your own connection requires READ; taking over another user's connec
 The deadline starts after the first unacknowledged change or chunks frame finishes writing.
 Later mutations do not reset it; progress does not start or extend it.
 Acknowledging covered mutations leaves the oldest remaining mutation as the deadline basis.
-Expiry closes the owning connection with TIMEOUT and `reason=ack_timeout`.
+Expiry closes the owning connection with TIMEOUT and `reason=ack_timeout`. Every slot watch then ends with `ChunkStatementTimeoutError`, also `watchResumable`, because a consumer that is too slow would be too slow again. Open a new watch to go on from the saved position.
 
 ## Share a slot across consumers
 

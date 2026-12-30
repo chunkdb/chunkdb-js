@@ -149,7 +149,7 @@ export interface ChunkConnectionInfo {
   progress?: ChunkConnectionProgress | null;
 }
 
-/** Group identity and write/election fences reported at login. */
+/** Group identity and election state reported at login. */
 export type ChunkReplicationGroupInfo =
   | { state: "standalone" }
   /** The server looks for its group, or a group admits it. It refuses every statement except `PING` and `SHOW REPLICATION GROUP`. */
@@ -161,7 +161,9 @@ export type ChunkReplicationGroupInfo =
   /** A state that this client does not know. No statement goes there. */
   | { state: "other"; reported: string; reason?: string }
   /** A member of a group. */
-  | { state: "bootstrapped"; writesFenced: boolean; electionsFenced: boolean;
+  | { state: "bootstrapped";
+      /** False only on a leader that takes writes now. */
+      writesFenced: boolean;
       groupId: string; memberId: string;
       /** Names the data directory of this member for good. A member with a new disk has another one. */
       identity: string;
@@ -171,17 +173,16 @@ export type ChunkReplicationGroupInfo =
       /** Local persisted term. Can be ahead of the committed entry's `commitTerm`. */
       term?: bigint;
       /**
-       * Present while the member takes part in elections, with `leaderId` and `leaderEndpoint`.
+       * Reported with `leaderId` and `leaderEndpoint`.
        * A `learner` has no vote. A `joining` member still copies its first directory and serves no data.
        * `removed` means that this member's log or another member says that it left the group.
+       * `fenced` means that this member has failed and needs a restart.
        * Later servers can report other roles.
        */
       role?: "leader" | "follower" | "candidate" | "learner" | "joining" | "removed" | "fenced" | (string & {});
       /** Advisory leader, empty while unknown. After a transfer it can name a member that is not elected yet. */
       leaderId?: string;
-      leaderEndpoint?: string;
-      /** `synchronous`: a quorum confirms every write. */
-      mode?: "synchronous" | (string & {}) };
+      leaderEndpoint?: string };
 
 /** One member of a group. A member and the voter it replaces can share `memberId`, so tell them apart by `identity`. */
 export interface ChunkReplicationVoter {
@@ -192,7 +193,7 @@ export interface ChunkReplicationVoter {
   replaces?: string;
 }
 
-/** With synchronous writes, on the leader: how far another member is. */
+/** On the leader: how far another member is. */
 export interface ChunkReplicationProgress {
   memberId: string;
   identity: string;
@@ -203,7 +204,7 @@ export interface ChunkReplicationProgress {
   needsSnapshot: boolean;
 }
 
-/** SHOW REPLICATION GROUP. Optional fields need elections on that server. */
+/** SHOW REPLICATION GROUP. Optional fields are absent if the server does not report them. */
 export type ChunkReplicationGroup =
   | Exclude<ChunkReplicationGroupInfo, { state: "bootstrapped" }>
   | (Extract<ChunkReplicationGroupInfo, { state: "bootstrapped" }> & {
