@@ -86,6 +86,7 @@ import type {
   ChunkClientOptions,
   ChunkCoord,
   ChunkCreateUserOptions,
+  ChunkExplain,
   ChunkPoolOptions,
   ChunkReadOptions,
   ChunkReadPosition,
@@ -621,6 +622,22 @@ export class ChunkPool {
   getBlocksInRange(range: ChunkBlockRange, where?: ChunkCondition, options: ChunkBlockRangeOptions = {}): Promise<ChunkAreaPage | ChunkAreaPage3D> {
     return this.withLease((client) => client.getBlocksInRange(range, where, options));
   }
+
+  /** `ChunkClient.explain` on a pooled connection. */
+  readonly explain: ChunkExplain = {
+    getBlocksByValue: (where, options) => this.withLease((client) => client.explain.getBlocksByValue(where, options)),
+    getBlocksInRange: (range, where, options) => this.withLease((client) => client.explain.getBlocksInRange(range, where, options)),
+    getBlocksInRangeUnpaged: (range, where, options) => this.withLease((client) => client.explain.getBlocksInRangeUnpaged(range, where, options)),
+    getArea: (area, options) => this.withLease((client) => client.explain.getArea(area, options)),
+    getArea3D: (area, options) => this.withLease((client) => client.explain.getArea3D(area, options)),
+    getAreaPage: (area, options) => this.withLease((client) => client.explain.getAreaPage(area, options)),
+    getAreaPage3D: (area, options) => this.withLease((client) => client.explain.getAreaPage3D(area, options)),
+    scanChunks: (options) => this.withLease((client) => client.explain.scanChunks(options)),
+    scanChunks2D: (options) => this.withLease((client) => client.explain.scanChunks2D(options)),
+    scanChunks3D: (options) => this.withLease((client) => client.explain.scanChunks3D(options)),
+    aggregate: (selector, functions, options) => this.withLease((client) => client.explain.aggregate(selector, functions, options)),
+    aggregateByChunk: (selector, functions, options) => this.withLease((client) => client.explain.aggregateByChunk(selector, functions, options)),
+  };
 
   getBlocksByValue(where: ChunkCondition, options: ChunkBlockLookupOptions = {}): Promise<ChunkBlockLookupPage> {
     return this.withLease((client) => client.getBlocksByValue(where, options));

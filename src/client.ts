@@ -53,6 +53,7 @@ import { LEADER_REFUSALS, managedGroup, SHOW_GROUP, type ManagedGroup } from "./
 import { decodeChunkScanPage, kScanForms, scanAllChunks, scanAllChunks3D, type ChunkScanFormEntry } from "./chunk-scan.js";
 import { BLOCK_LOOKUP, blockLookupOptions, blockRangeRequest, blockBounds, blockPointClause, blockPointsClause, decodeBlockLookup, decodeBlockPoints, decodeBlockRead } from "./block-lookup.js";
 import { ChunkExpr, encodeArgs, whereClause } from "./conditions.js";
+import { EXPLAIN, ExplainedRead, parseReadPlan } from "./explain.js";
 import { countParameters, encodeStatement, isWatchPushKind, MAX_WATCH_MESSAGE_BYTES, ReplyReader, type ChunkParameter, type ChunkReply, type ErrorReply, type PushReply, type ReplyLimits } from "./protocol.js";
 import { filterClause, ChunkWatch, kWatchAck, kWatchArea, kWatchPause, kWatchPeer, kWatchSibling, kWatchStream } from "./watch.js";
 import { ChunkAreaSubscription } from "./area-subscription.js";
@@ -125,6 +126,8 @@ import type {
   ChunkTableStats,
   ChunkUserLimits,
   ChunkConnectionInfo,
+  ChunkExplain,
+  ChunkReadPlan,
   ChunkAxis,
   ChunkArea3D,
   ChunkArea2D,
@@ -268,6 +271,8 @@ interface SendTurn {
   after?: ReadRequirement;
   // Whether a refused read runs again as a whole (ChunkClient.enqueue).
   repeats?: boolean;
+  // The operation explains its read: see ChunkClient.explained.
+  explain?: boolean;
 }
 
 // One run of a transaction's callback (ChunkClient.transaction).
@@ -335,7 +340,7 @@ const DEFAULT_PIPELINE_BYTES = 256 * 1024 * 1024;
 const RAW_TRANSACTION_END = /^[ \t]*(?:COMMIT|ROLLBACK)[ \t]*$/i;
 const RAW_KILL = /^[ \t]*KILL\b/i;
 // SHOW COMMIT resolves a write's outcome, which a lagging member may not know yet.
-const RAW_GROUP_READ = /^[ \t]*(?:GET|SHOW(?![ \t]+COMMIT\b)|SCAN|AGGREGATE|DESCRIBE|PING|BEGIN[ \t]+READ[ \t]+ONLY)\b/i;
+const RAW_GROUP_READ = /^[ \t]*(?:GET|SHOW(?![ \t]+COMMIT\b)|SCAN|AGGREGATE|EXPLAIN|DESCRIBE|PING|BEGIN[ \t]+READ[ \t]+ONLY)\b/i;
 export const kPoolSchemaChanges = Symbol("poolSchemaChanges");
 export const kGroupLease = Symbol("groupLease");
 export const kPoolReusable = Symbol("poolReusable");
@@ -1816,6 +1821,9 @@ export class ChunkClient {
     return this.enqueueRead(() => this.aggregateOp(selector, functions, options, true) as Promise<ChunkAggregateRow[]>);
   }
 
+  /** How a read will find its blocks, such as `client.explain.getBlocksByValue(where)` (`EXPLAIN`). */
+  readonly explain: ChunkExplain = this.explainReads((operation) => this.enqueueRead(operation));
+
   /** One page of matching blocks, with exact coordinates and an opaque continuation cursor. */
   getBlocksByValue(where: ChunkCondition, options: ChunkBlockLookupOptions = {}): Promise<ChunkBlockLookupPage> {
     return this.enqueueRead(() => this.blockLookupOp(where, options));
@@ -2532,6 +2540,38 @@ export class ChunkClient {
     }
   }
 
+  private explainReads(schedule: (operation: () => Promise<ChunkReadPlan>) => Promise<ChunkReadPlan>): ChunkExplain {
+    const plan = (read: () => Promise<unknown>) => schedule(() => this.explained(read));
+    return {
+      getBlocksByValue: (where, options = {}) => plan(() => this.blockLookupOp(where, options)),
+      getBlocksInRange: (range, where, options = {}) => plan(() => this.blockRangeOp(range, where, options)),
+      getBlocksInRangeUnpaged: (range, where, options = {}) => plan(() => this.blockRangeOp(range, where, options, false)),
+      getArea: (area, options = {}) => plan(() => this.getAreaOp(area, options)),
+      getArea3D: (area, options = {}) => plan(() => this.getArea3DOp(area, options, false, false)),
+      getAreaPage: (area, options = {}) => this.areaPageCall(area, options, 2, false, plan),
+      getAreaPage3D: (area, options = {}) => this.areaPageCall(area, options, 3, false, plan),
+      scanChunks: (options = {}) => plan(() => this.scanChunks2DOp(options)),
+      scanChunks2D: (options = {}) => plan(() => this.scanChunks2DExactOp(options)),
+      scanChunks3D: (options = {}) => plan(() => this.scanChunks3DOp(options)),
+      aggregate: (selector, functions, options = {}) => plan(() => this.aggregateOp(selector, functions, options, false)),
+      aggregateByChunk: (selector, functions, options = {}) => plan(() => this.aggregateOp(selector, functions, options, true)),
+    };
+  }
+
+  // Runs a read that builds its statement and parameters as usual. `send`
+  // puts EXPLAIN before them and ends the read with the plan.
+  private async explained(read: () => Promise<unknown>): Promise<ChunkReadPlan> {
+    await this.requireFeature("explain", EXPLAIN);
+    this.sendTurns.getStore()!.explain = true;
+    try {
+      await read();
+    } catch (error) {
+      if (error instanceof ExplainedRead) return error.plan;
+      throw error;
+    }
+    throw new Error("the read sent no statement to explain");
+  }
+
   private async requireFeature(feature: string, command: string): Promise<void> {
     await this.ensureConnected(command);
     if (!this.info?.features?.includes(feature)) throw requestError(`the server does not support ${feature}`, command);
@@ -3057,6 +3097,7 @@ export class ChunkClient {
       return call(() => this.returningOp(point, values, options));
     };
     return {
+      explain: this.explainReads(call),
       setArea: (selector, values, options = {}) => call(() => this.areaWriteOp(selector, values, options)),
       deleteArea: (selector, options = {}) => call(() => this.areaWriteOp(selector, null, options)),
       copyArea: (selector, at, options = {}) => call(() => this.areaCopyOp("COPY", selector, at, options)),
@@ -3898,6 +3939,10 @@ export class ChunkClient {
     areaLimit?: number,
     onConnection?: (socket: TransportSocket, expiresAt: number) => void,
   ): Promise<ChunkReply> {
+    const turn = this.sendTurns.getStore();
+    if (turn?.explain && command !== EXPLAIN && command !== "DESCRIBE") {
+      throw new ExplainedRead(parseReadPlan(await this.run(`${EXPLAIN} ${statement}`, parameters, EXPLAIN)));
+    }
     // Checked before connecting: nothing is sent for a statement that
     // cannot be framed.
     if (this.options.addresses !== undefined) checkRoutedStatement(statement, command, this.singleTable);
@@ -3913,7 +3958,6 @@ export class ChunkClient {
     if (wire.length > this.options.pipelineBytes) {
       throw requestError(`the framed request takes ${wire.length} bytes, pipelineBytes allows ${this.options.pipelineBytes}`, command);
     }
-    const turn = this.sendTurns.getStore();
     if (turn !== undefined) {
       await turn.previous;
     }

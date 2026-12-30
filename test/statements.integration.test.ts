@@ -166,6 +166,33 @@ test("statements: IF conditions, computed values and WHERE filters", { timeout: 
       assert.deepEqual([next.chunks.map(({ cx, cy }) => [cx, cy]), next.more, next.after], [[[3, 0]], false, undefined]);
     }
 
+    if (client.serverInfo()?.features?.includes("explain")) {
+      await client.enableFeature("secondary_indexes");
+      await client.createIndex("wallet", "by_coins", "coins");
+      const lookup = { text: "coins >= $1 AND kind = $2", args: [{ column: "coins", value: 5 }, { column: "kind", value: 2 }] };
+      const indexed = {
+        statement: "GET BLOCKS", table: "wallet", access: "index", residual: "kind = $2", reason: null, detail: null, refused: false,
+        index: { name: "by_coins", column: "coins", prefix: null, ranges: [{ low: 5n, includeLow: true, high: null, includeHigh: true }] },
+      };
+      for (const c of [client, pool]) {
+        assert.deepEqual(await c.explain.getBlocksByValue(lookup), { ...indexed, allowScan: "not_needed" });
+        assert.equal((await c.getBlocksByValue(lookup)).rows.length, 1);
+        const { detail, ...refused } = await c.explain.getBlocksByValue(where);
+        assert.equal(typeof detail, "string");
+        assert.deepEqual(refused, { statement: "GET BLOCKS", table: "wallet", access: "scan", index: null, residual: "kind > $1",
+          reason: "no_index", allowScan: "needed", refused: true });
+        await assert.rejects(c.getBlocksByValue(where), { reason: "no_index" });
+        assert.equal((await c.explain.getBlocksInRange([[0, 0], [1, 1]], where)).reason, "small_selection");
+        const area = { cx0: 0, cy0: 0, cx1: 3, cy1: 0 };
+        for (const plan of [await c.explain.getArea(area), await c.explain.scanChunks(), await c.explain.aggregate(area, [{ fn: "count" }])]) {
+          assert.deepEqual([plan.access, plan.reason, plan.residual, plan.refused], ["scan", "statement_scans", null, false]);
+        }
+      }
+      await client.transaction(async (tx) => {
+        assert.deepEqual(await tx.explain.getBlocksByValue(lookup), { ...indexed, allowScan: "on_index_limit" });
+      });
+    }
+
     await client.transaction(async (tx) => {
       await tx.setBlock(0, 0, { coins: expr("coins + $1") }, { condition: "kind = $2", args: [{ column: "coins", value: 1 }, { column: "kind", value: 2 }] });
     });

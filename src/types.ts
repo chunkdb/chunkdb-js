@@ -1331,6 +1331,8 @@ export interface ChunkCommitRecord {
  * options exclude `ifVersion` and `id`.
  */
 export interface ChunkTransaction {
+  /** Plans of the transaction's reads. They do not add to what `COMMIT` checks. */
+  readonly explain: ChunkExplain;
   setArea(selector: ChunkAreaWriteSelector, values: Readonly<Record<string, ChunkValue | ChunkExpr>>, options?: ChunkAreaWriteOptions): Promise<ChunkAreaWriteResult>;
   deleteArea(selector: ChunkAreaWriteSelector, options?: ChunkAreaWriteOptions): Promise<ChunkAreaWriteResult>;
   copyArea(selector: ChunkAreaWriteSelector, at: ChunkBlockPoint, options?: ChunkAreaCopyOptions): Promise<ChunkAreaWriteResult>;
@@ -1384,6 +1386,76 @@ export interface ChunkTransaction {
   setChunkColumns3D(cx: ChunkAxis, cy: ChunkAxis, cz: ChunkAxis, columns: readonly string[], state: ChunkStateInput, options?: ChunkPublishOptions): Promise<void>;
   setChunkMetadata(cx: number, cy: number, values: Readonly<ChunkRow>, options?: ChunkPublishOptions): Promise<void>;
   setChunkMetadata3D(cx: ChunkAxis, cy: ChunkAxis, cz: ChunkAxis, values: Readonly<ChunkRow>, options?: ChunkPublishOptions): Promise<void>;
+}
+
+/**
+ * The bound of an index range: an exact bigint for an integer column, a number
+ * for a float column, a boolean, or the bytes for text, bytes and bits.
+ */
+export type ChunkIndexBound = bigint | number | boolean | Buffer;
+
+/** One range of index keys. A null bound is open. */
+export interface ChunkIndexRange {
+  low: ChunkIndexBound | null;
+  includeLow: boolean;
+  high: ChunkIndexBound | null;
+  includeHigh: boolean;
+}
+
+/** The index of a read plan. */
+export interface ChunkReadPlanIndex {
+  name: string;
+  column: string;
+  /**
+   * The number of leading bytes in the index, or null for an index over whole
+   * values. Bounds are cut to it, so a text bound can end inside a character.
+   */
+  prefix: number | null;
+  /** The key bounds to read. An empty list means that no value can match. */
+  ranges: ChunkIndexRange[];
+}
+
+/** How a read finds its blocks (`EXPLAIN`). A newer server can report other `access`, `reason` and `allowScan` values. */
+export interface ChunkReadPlan {
+  /** The read, such as `GET BLOCKS`. */
+  statement: string;
+  table: string;
+  /** `scan` walks chunk coordinates. */
+  access: "index" | "scan" | (string & {});
+  /** The index that fits the condition. A scan also names it when the read cannot use it. */
+  index: ChunkReadPlanIndex | null;
+  /** The part of the condition that the index bounds do not decide. */
+  residual: string | null;
+  /** Why the read is a scan, such as `no_index`. */
+  reason: string | null;
+  /** `reason` in words. The text can change between server versions. */
+  detail: string | null;
+  /** Whether the read runs only with `allowScan`, or needs it only when the index has too many candidates. */
+  allowScan: "needed" | "not_needed" | "on_index_limit" | (string & {});
+  /** True if the read as written fails with `INVALID_ARGUMENT` and this `reason`. */
+  refused: boolean;
+}
+
+/**
+ * Reports how a read will find its blocks, without reading a chunk. Each
+ * method takes the arguments of the read with the same name. It needs the
+ * `explain` feature and the rights of the read, and rejects as the read would
+ * for an unknown table or column, a wrong option or a wrong cursor.
+ */
+export interface ChunkExplain {
+  getBlocksByValue(where: ChunkCondition, options?: ChunkBlockLookupOptions): Promise<ChunkReadPlan>;
+  getBlocksInRange(range: ChunkBlockRange, where?: ChunkCondition, options?: ChunkBlockRangeOptions): Promise<ChunkReadPlan>;
+  getBlocksInRangeUnpaged(range: ChunkBlockRange, where?: ChunkCondition, options?: Omit<ChunkBlockRangeOptions, "limit" | "after">): Promise<ChunkReadPlan>;
+  getArea(area: ChunkArea, options?: ChunkAreaReadOptions): Promise<ChunkReadPlan>;
+  getArea3D(area: ChunkArea3D, options?: ChunkAreaReadOptions): Promise<ChunkReadPlan>;
+  getAreaPage(area: ChunkArea2D, options?: ChunkAreaPageOptions): Promise<ChunkReadPlan>;
+  getAreaPage3D(area: ChunkArea3D, options?: ChunkAreaPageOptions3D): Promise<ChunkReadPlan>;
+  /** Takes the options of `scanChunksWithOptions` too. */
+  scanChunks(options?: ChunkScanDataOptions): Promise<ChunkReadPlan>;
+  scanChunks2D(options?: ChunkScanOptions2D): Promise<ChunkReadPlan>;
+  scanChunks3D(options?: ChunkScanOptions3D): Promise<ChunkReadPlan>;
+  aggregate(selector: ChunkAggregateSelector, functions: readonly ChunkAggregateFunction[], options?: ChunkAggregateOptions): Promise<ChunkReadPlan>;
+  aggregateByChunk(selector: ChunkAggregateSelector, functions: readonly ChunkAggregateFunction[], options?: ChunkAggregateOptions): Promise<ChunkReadPlan>;
 }
 
 export type ChunkErrorPhase =

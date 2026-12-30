@@ -1,4 +1,5 @@
 import { ChunkConnectionError, ChunkProtocolError, ChunkTimeoutError, ChunkTlsError } from "./errors.js";
+import { EXPLAIN } from "./explain.js";
 import type { ChunkReply } from "./protocol.js";
 import { parseStatus } from "./schema.js";
 import { requestError } from "./values.js";
@@ -12,6 +13,7 @@ export function checkRoutedStatement(statement: string, command: string, table?:
   // Keep quoted literals and identifiers opaque. CQL allows tokens such as
   // ')', a parameter or a decimal such as 1e2 immediately before the next keyword.
   const tokens = statement.match(/'(?:''|[^'])*(?:'|$)|"(?:""|[^"])*(?:"|$)|[a-z_][a-z_0-9]*|\$\d+|-?\d(?:[\d.]|e[-+]?)*|[^ \t]/gi) ?? [];
+  if (tokens[0]?.toUpperCase() === EXPLAIN) tokens.shift();
   const verb = tokens[0]?.toUpperCase(), subject = tokens[1]?.toUpperCase();
   if (verb === "CANCEL" || verb === "KILL" || verb === "PROMOTE") {
     throw requestError(command + " requires a direct, single-address connection", command);
