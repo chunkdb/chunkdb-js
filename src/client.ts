@@ -345,7 +345,7 @@ const RAW_TRANSACTION_END = /^[ \t]*(?:COMMIT|ROLLBACK)[ \t]*$/i;
 const RAW_KILL = /^[ \t]*KILL\b/i;
 const TRANSFER = /^[ \t]*ALTER[ \t]+REPLICATION[ \t]+GROUP[ \t]+TRANSFER[ \t]+LEADERSHIP\b/i;
 // Each repeat of a transfer without a name moves the leadership again.
-const LEAVES_LEADER = /^[ \t]*ALTER[ \t]+REPLICATION[ \t]+GROUP[ \t]+TRANSFER[ \t]+LEADERSHIP[ \t]*;?[ \t]*$/i;
+const LEAVES_LEADER = /^[ \t]*ALTER[ \t]+REPLICATION[ \t]+GROUP[ \t]+TRANSFER[ \t]+LEADERSHIP[ \t]*(?:;[ \t]*)?$/i;
 // Covers the handover of a server with the default limits.
 const TRANSFER_TIMEOUT_MS = 15_000;
 
