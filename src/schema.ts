@@ -1,6 +1,6 @@
 import { ChunkProtocolError } from "./errors.js";
 import type { ChunkReply } from "./protocol.js";
-import type { ChunkLeadershipTransfer, ChunkReplicationChange, ChunkReplicationGroup, ChunkReplicationGroupInfo, ChunkReplicationVoter, ChunkTableOptionValues } from "./types.js";
+import type { ChunkLeadershipTransfer, ChunkReplicationChange, ChunkReplicationCopy, ChunkReplicationGroup, ChunkReplicationGroupInfo, ChunkReplicationVoter, ChunkTableOptionValues } from "./types.js";
 import type { ChunkIndexDefinition, ChunkColumn, ChunkServerInfo, ChunkSize, ChunkTableSchema, ChunkValue, ChunkSchemaVersion, ChunkFeatureStatus, ChunkStatus, ChunkTableStatus, ChunkPosition } from "./types.js";
 import { formatColumnType, parseColumnType, valueFromReply } from "./values.js";
 
@@ -190,6 +190,7 @@ export function parseReplicationGroup(reply: ChunkReply): ChunkReplicationGroup 
     ["log_entry_version", "logEntryVersion"], ["log_features", "logFeatures"]] as const) {
     if (fields.has(name)) group[key] = uint64Of(field(fields, name, command), name, command);
   }
+  if (fields.has("copy")) group.copy = copyOf(field(fields, "copy", command), command);
   if (fields.has("pending_changes")) {
     const list = field(fields, "pending_changes", command);
     if (list.type !== "array") throw malformed("invalid pending_changes", command);
@@ -214,7 +215,8 @@ export function parseReplicationGroup(reply: ChunkReply): ChunkReplicationGroup 
         appliedIndex: uint64Of(field(member, "applied_index", command), "applied_index", command),
         needsSnapshot: booleanOf(field(member, "needs_snapshot", command), "needs_snapshot", command),
         ...(member.has("entry_version") && { entryVersion: version("entry_version") }),
-        ...(member.has("known_features") && { knownFeatures: version("known_features") }) };
+        ...(member.has("known_features") && { knownFeatures: version("known_features") }),
+        ...(member.has("copy") && { copy: copyOf(field(member, "copy", command), command) }) };
     });
   }
   return group;
@@ -222,6 +224,15 @@ export function parseReplicationGroup(reply: ChunkReply): ChunkReplicationGroup 
 
 function nullable(reply: ChunkReply, what: string, command: string): bigint | null {
   return reply.type === "null" ? null : uint64Of(reply, what, command);
+}
+
+function copyOf(reply: ChunkReply, command: string): ChunkReplicationCopy | null {
+  if (reply.type === "null") return null;
+  const fields = groupFields(reply, command);
+  const number = (key: string) => uint64Of(field(fields, key, command), key, command);
+  const total = (key: string) => nullable(field(fields, key, command), key, command);
+  return { state: textOf(field(fields, "state", command), "state", command), bytes: number("bytes"), totalBytes: total("total_bytes"),
+    files: number("files"), totalFiles: total("total_files"), failedTries: Number(number("failed_tries")), idleMs: Number(number("idle_ms")) };
 }
 
 function pendingChange(fields: Map<string, ChunkReply>, command: string): ChunkReplicationChange {

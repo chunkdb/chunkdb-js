@@ -63,6 +63,27 @@ test("a group reports versions, pending changes and secret digests, also of kind
   ]);
 });
 
+// The form that a server of this version sends.
+const copied = (extra: Record<string, string> = {}) => map({ state: bulk("copying"), bytes: integer(734003200), total_bytes: integer(2147483648n),
+  files: integer(812), total_files: integer(2400), failed_tries: integer(1), idle_ms: integer(140), ...extra });
+
+test("a member says how far its copy is, and the leader says it of the others", async () => {
+  const running = { state: "copying", bytes: 734003200n, totalBytes: 2147483648n, files: 812n, totalFiles: 2400n, failedTries: 1, idleMs: 140 };
+  const cases: Array<[string, object | null]> = [
+    [NULL, null], [copied({ later: array() }), running], [copied({ state: bulk("later_state") }), { ...running, state: "later_state" }],
+    [copied({ state: bulk("waiting"), bytes: integer(0), total_bytes: NULL, files: integer(0), total_files: NULL, failed_tries: integer(0), idle_ms: integer(0) }),
+      { state: "waiting", bytes: 0n, totalBytes: null, files: 0n, totalFiles: null, failedTries: 0, idleMs: 0 }],
+  ];
+  for (const [copy, expected] of cases) {
+    const own = await shown({ copy, progress: array(progress()) });
+    assert.deepEqual(own.copy, expected);
+    assert.equal("copy" in own.progress![0], false);
+    const other = await shown({ progress: array(progress({ copy })) });
+    assert.deepEqual(other.progress![0].copy, expected);
+    assert.equal("copy" in other, false);
+  }
+});
+
 test("a learner says whether it wants a vote", async () => {
   const group = await shown({ learners: array(member("c", old, { wants_vote: "#t\r\n" }), member("d", fresh, { wants_vote: no }), member("e", EPOCH)) });
   assert.deepEqual(group.learners!.map((learner) => learner.wantsVote), [true, false, undefined]);
@@ -81,6 +102,10 @@ test("a malformed group report is refused", async () => {
     "removal of nobody": { pending_changes: array(change("remove", "proposed")) },
     "replacement by nobody": { pending_changes: array(change("replace", "joint", c)) },
     "configuration index as text": { pending_changes: array(change("remove", "proposed", { ...c, from_configuration: bulk("7") })) },
+    "copy as text": { copy: bulk("copying") },
+    "copy without a state": { copy: map({ bytes: integer(1) }) },
+    "copy with negative bytes": { copy: copied({ bytes: integer(-1) }) },
+    "copy of a member with a total as text": { progress: array(progress({ copy: copied({ total_files: bulk("2400") }) })) },
     "digests as text": { peer_secret_digests: bulk("first") },
     "digest that is not a string": { peer_secret_digests: array(integer(1)) },
   })) await assert.rejects(shown(extra), ChunkProtocolError, name);
