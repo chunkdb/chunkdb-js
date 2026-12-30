@@ -25,6 +25,12 @@ export type Group = {
   respond?: (member: Member, line: string, socket: Socket) => string | null | undefined;
   greet?: (member: Member) => string | undefined;
   features?: string[];
+  /** Members that refuse the user and password, some with this reason, or close the connection instead of a login. */
+  refuse?: Member[];
+  refusal?: string;
+  /** The password of the user, by default "secret". */
+  password?: string;
+  drop?: Member[];
 };
 
 /** The reply of a member that serves the statement. */
@@ -69,8 +75,10 @@ export async function group(t: TestContext, leader: Member | "" = "b") {
       if (line.startsWith("HELLO")) request = { ...request, line: line.replace(/ WITH .*$/, "") };
       const greeting = line.startsWith("HELLO") ? state.greet?.(member) : undefined;
       if (greeting !== undefined) return greeting;
-      if (line.startsWith("HELLO")) logins.set(socket, scramResponder("bot", "secret"));
+      if (line.startsWith("HELLO") && state.drop?.includes(member)) { socket.destroy(); return null; }
+      if (line.startsWith("HELLO")) logins.set(socket, scramResponder("bot", state.refuse?.includes(member) ? "another" : state.password ?? "secret"));
       const login = logins.get(socket)!(request);
+      if (state.refusal !== undefined && line === "AUTH $1" && state.refuse?.includes(member)) return state.refusal;
       if (login !== null) {
         if (line !== "AUTH $1" || !login.startsWith("%")) return login;
         return login.replace(/^%(\d+)/, (_, count) => "%" + (Number(count) + 2)) + fields({
@@ -89,7 +97,19 @@ export async function group(t: TestContext, leader: Member | "" = "b") {
     addresses: [address("a")], user: "bot", password: "secret", ca: tls.cert, channelBinding: "off",
     managedGroup: { ...fast, groupId: id }, table: "t",
   };
+  /** A member that joins. It knows no users yet, so it refuses every login, some builds without the reason. */
+  const joining = async (reason = true) => {
+    const logins = new WeakMap<Socket, ReturnType<typeof scramResponder>>();
+    const server = await startFakeServer((request, socket) => {
+      if (request.line.startsWith("HELLO")) logins.set(socket, scramResponder("bot", "another"));
+      const reply = logins.get(socket)!(request);
+      return reason && request.line === "AUTH $1"
+        ? "-ERR AUTH_FAILED reason=no_group_users this server has no users of the group yet; use another member\r\n" : reply;
+    }, tls);
+    t.after(() => server.close());
+    return server;
+  };
   const lines = (member: Member) => servers[member].requests.map(({ line }) => line)
     .filter((line) => !line.startsWith("HELLO") && !line.startsWith("AUTH") && line !== show);
-  return { state, options, servers, lines, address, uri, list };
+  return { state, options, servers, lines, address, uri, list, joining };
 }

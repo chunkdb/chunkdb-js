@@ -269,11 +269,13 @@ export class ChunkUnknownColumnTypeError extends ChunkProtocolError {}
  * `AUTH_REQUIRED` (the server needs a user and password, or a login bound
  * to its TLS connection) or `AUTH_FAILED` (a wrong password, an unknown
  * user, or with `reason` `channel_binding` a login bound to another TLS
- * connection than the server's).
+ * connection than the server's). With `reason` `no_group_users` the server
+ * still looks for its replication group or joins it, and has not checked the
+ * password. Use another member. A managed client does so by itself.
  */
 export class ChunkAuthError extends ChunkServerError {
   /** The login diagnosis, including when the last failed attempt closes the connection. */
-  get loginReason(): string | undefined {
+  get loginReason(): "no_group_users" | "channel_binding" | "stale_login" | "auth_failed" | (string & {}) | undefined {
     return this.reason === "auth_failure_limit" ? this.keys.login_reason : this.reason;
   }
 }
