@@ -78,6 +78,7 @@ export type {
   ChunkConnectionProgress,
   ChunkAxis,
   ChunkPoint3D,
+  ChunkBox2D,
   ChunkBox3D,
   ChunkCoord3D,
   ChunkArea3D,

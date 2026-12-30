@@ -54,7 +54,7 @@ For framing, greeting and temporary disk-space requirements, see the [backup str
 
 ## Check a table
 
-`checkTable(table, selector?)` checks the images and WAL files of a serving table. It requires ADMIN on the table or MONITOR. Omit the selector to check every chunk with files, or pass a chunk tuple, box or radius in chunk coordinates.
+`checkTable(table, selector?)` checks the images and WAL files of a serving table. It requires ADMIN on the table or MONITOR. Omit the selector to check every chunk with files, or pass a chunk tuple, a box, or a radius with an optional `within`, in chunk coordinates.
 
 ```ts docs-check
 await client.setBlock(0, 0, { id: 7 }, { table: "world_js" });

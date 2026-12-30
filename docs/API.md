@@ -110,7 +110,7 @@ The transaction and pool expose these metadata methods too.
 
 `ChunkRow` maps column names to `ChunkValue`.
 `ChunkRowMapper` infers each value type and exposes `getBlock(point, columns?)`, `mapBlock(row, columns?)`, `decodeChunk(form, options?)` and `schemaVersion`. [Typed rows](VALUES.md#typed-rows)
-`ChunkArea` is `{ cx0, cy0, cx1, cy1 }` or `{ cx, cy, radius }`.
+`ChunkArea` is `{ cx0, cy0, cx1, cy1 }` or `{ cx, cy, radius, within? }`. `within` is a [box of chunks](VALUES.md#divide-a-round-area).
 `createTable` accepts `{ columns, chunkColumns?, chunk?, large?, options?, ifNotExists?, checks?, follower? }`.
 Geometry supports an optional `depth` axis.
 Explicit three-axis block, chunk and area methods use the `3D` suffix and accept safe numbers or int64 bigint axes.
