@@ -20,7 +20,6 @@ export const index = (value: number) => `:${value}\r\n`;
 export type Group = {
   leader: Member | "";
   term: bigint;
-  legacy?: boolean;
   fenced?: boolean;
   modify?: (member: Member, hello: boolean, entries: Record<string, string>) => void;
   respond?: (member: Member, line: string, socket: Socket) => string | null | undefined;
@@ -50,17 +49,14 @@ export async function group(t: TestContext, leader: Member | "" = "b") {
     const entries: Record<string, string> = {
       state: bulk("bootstrapped"), group_id: bulk(id), member_id: bulk(member), identity: bulk(identity(member)),
       genesis: bulk("b".repeat(64)), configuration_index: index(1),
-      writes_fenced: flag(member !== state.leader || !!state.fenced || !!state.legacy),
-      elections_fenced: flag(!!state.legacy),
-    };
-    if (!state.legacy) Object.assign(entries, {
+      writes_fenced: flag(member !== state.leader || !!state.fenced),
       term: `:${state.term}\r\n`, role: bulk(member === state.leader ? "leader" : "follower"),
       leader_id: bulk(state.leader), leader_endpoint: bulk(state.leader ? uri(state.leader) : ""),
-    });
+    };
     if (!hello) Object.assign(entries, {
       voters: list(["a", "b"]), commit_term: ":3\r\n", commit_index: ":6\r\n",
-      ...(!state.legacy && { learners: list([]), incoming_voters: list([]), applied_index: ":6\r\n",
-        last_term: ":3\r\n", last_index: ":6\r\n", voted_for: bulk(state.leader) }),
+      learners: list([]), incoming_voters: list([]), applied_index: ":6\r\n",
+      last_term: ":3\r\n", last_index: ":6\r\n", voted_for: bulk(state.leader),
     });
     state.modify?.(member, hello, entries);
     return map(entries);

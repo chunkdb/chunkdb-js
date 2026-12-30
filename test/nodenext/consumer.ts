@@ -17,7 +17,9 @@ export async function groupPosition(client: ChunkClient): Promise<bigint | undef
   const group: ChunkReplicationGroup = await client.showReplicationGroup();
   const login = client.serverInfo()?.replication?.group;
   if (group.state === "bootstrapped" && login?.state === "bootstrapped" && group.groupId === login.groupId) {
-    const roles: ("leader" | "follower" | "candidate" | "learner" | "removed" | "fenced" | undefined)[] = [login.role, group.role];
+    // A later server can report another role.
+    const roles: (string | undefined)[] = [login.role, group.role];
+    if (group.role === "joining") return undefined;
     const members: ChunkReplicationVoter[] = [...group.voters, ...(group.incomingVoters ?? []), ...(group.learners ?? [])];
     return roles.length + members.length > 0 ? group.commitIndex : group.term;
   }

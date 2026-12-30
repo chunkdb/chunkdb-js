@@ -1,9 +1,10 @@
 import timers from "node:timers/promises";
 import type { ChunkClient } from "./client.js";
-import { ChunkConnectionError, ChunkInternalError, ChunkServerError, ChunkSlotBusyError, ChunkStatementTimeoutError, ChunkTimeoutError, ChunkTlsError } from "./errors.js";
+import { ChunkConnectionError, ChunkInternalError, ChunkOutcomeUnknownError, ChunkServerError, ChunkSlotBusyError, ChunkTimeoutError, ChunkTlsError } from "./errors.js";
+import { refusedByLeader } from "./managed-group.js";
 import type { ChunkPosition, ChunkReplicationWatchOptions, ChunkResumableWatchOptions, ChunkResumableWatchPositionOptions, ChunkWatchAreas, ChunkWatchEvent, ChunkWatchOptions } from "./types.js";
 import { requestError } from "./values.js";
-import { ChunkWatch, copyWatchAreas, kWatchAck, kWatchArea, kWatchCleanup, kWatchProjection, kWatchReplicationDimensions, kWatchSlotFloors } from "./watch.js";
+import { ChunkWatch, copyWatchAreas, kWatchAck, kWatchArea, kWatchCleanup, kWatchProjection, kWatchReplicationDimensions, kWatchSession, kWatchSlotFloors, STEADY_WATCH_MS } from "./watch.js";
 
 export interface ReconnectPolicy { attempts: number; initialMs: number; maxMs: number }
 type ResumableMode = "table" | "catalog" | "replication";
@@ -19,15 +20,57 @@ export function reconnectPolicy(options: ChunkResumableWatchPositionOptions): Re
   return { attempts, initialMs, maxMs };
 }
 
-export function shouldReconnect(error: unknown, attached: boolean): boolean {
+
+/** `moves` marks a slot in a managed group, which the next leader delivers too. */
+export function shouldReconnect(error: unknown, attached: boolean, moves = false): boolean {
   if (connectionLost(error)) return true;
+  // The first owner of a slot is an entry of the log. Asking again for the same watch changes nothing else.
+  if (moves && (refusedByLeader(error) || !attached && error instanceof ChunkOutcomeUnknownError && error.stage === "replication_quorum")) return true;
   if (attached) return error instanceof ChunkInternalError && error.command === "WATCH";
   return error instanceof ChunkServerError && (error.retryClass === "backoff" || error instanceof ChunkSlotBusyError);
 }
 
+/** Joins a slot group again on the leader of a managed group until `limitMs` is over. That also ends an attempt that hangs. */
+export async function untilMoved(join: (signal: AbortSignal) => Promise<ChunkWatch>, idle: number, limitMs: number, signal?: AbortSignal): Promise<ChunkWatch> {
+  const deadline = performance.now() + limitMs;
+  const pause = (attempt: number) => Math.min(50 * 2 ** attempt, 2000);
+  if (idle > 1) await timers.setTimeout(pause(idle - 2), undefined, { signal });
+  let last: unknown;
+  for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted();
+    let joined: ChunkWatch;
+    const over = new AbortController();
+    const abort = () => { over.abort(); };
+    const timer = setTimeout(abort, Math.max(deadline - performance.now(), 0));
+    signal?.addEventListener("abort", abort, { once: true });
+    try {
+      joined = await join(over.signal);
+    } catch (error) {
+      signal?.throwIfAborted();
+      // An attempt that was cut short says less than the one before.
+      if (over.signal.aborted) {
+        throw last ?? new ChunkTimeoutError(`no leader delivered the slot within ${limitMs}ms`, { phase: "timeout", command: "WATCH", cause: error });
+      }
+      if (!shouldReconnect(error, false, true)) throw error;
+      last = error;
+      const retryAfter = error instanceof ChunkServerError ? Number(error.retryAfterMs ?? 0n) : 0;
+      const wait = Math.max(pause(attempt), retryAfter);
+      if (performance.now() + wait >= deadline) throw error;
+      await timers.setTimeout(wait, undefined, { signal });
+      continue;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+    }
+    if (signal?.aborted) await joined.close();
+    signal?.throwIfAborted();
+    return joined;
+  }
+}
+
 function connectionLost(error: unknown): boolean {
   return error instanceof ChunkConnectionError && error.phase !== "auth" || error instanceof ChunkTimeoutError ||
-    error instanceof ChunkStatementTimeoutError && error.reason === "ack_timeout" ||
+
     error instanceof ChunkTlsError && error.code !== undefined &&
       ["ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT", "ENETUNREACH", "EHOSTUNREACH", "ERR_SSL_UNEXPECTED_EOF_WHILE_READING"].includes(error.code);
 }
@@ -54,6 +97,12 @@ export class ChunkResumableWatch implements AsyncIterableIterator<ChunkWatchEven
   private readonly slotStart?: { position: ChunkPosition; floors?: readonly bigint[] };
   private applied: ChunkPosition | null = null;
   private sentAck: bigint;
+  /** The last revision that the present connection has delivered, and the highest of all connections. */
+  private delivered: bigint;
+  private newest: bigint;
+  /** Consecutive moves without anything new. */
+  private idleMoves = 0;
+  private attachedAt = performance.now();
 
   private constructor(
     private readonly createClient: () => ChunkClient,
@@ -62,6 +111,7 @@ export class ChunkResumableWatch implements AsyncIterableIterator<ChunkWatchEven
     private readonly policy: ReconnectPolicy,
     private readonly mode: ResumableMode,
     private readonly describeOnStream: boolean,
+    private readonly moves: boolean,
     initial: ChunkWatch,
   ) {
     this.start = { ...initial.start };
@@ -71,18 +121,18 @@ export class ChunkResumableWatch implements AsyncIterableIterator<ChunkWatchEven
     this.current = initial;
     this.areas = copyWatchAreas(options);
     if (options.slot !== undefined) this.slotStart = { position: { ...initial.start }, floors: initial[kWatchSlotFloors] };
-    this.sentAck = initial.start.revision;
+    this.sentAck = this.delivered = this.newest = initial.start.revision;
   }
 
   /** @internal */
   static async open(createClient: () => ChunkClient, table: string, options: ChunkResumableWatchOptions & ChunkReplicationWatchOptions,
-    mode: ResumableMode = "table", describeOnStream = false): Promise<ChunkResumableWatch> {
+    mode: ResumableMode = "table", describeOnStream = false, moves = false): Promise<ChunkResumableWatch> {
     const policy = reconnectPolicy(options);
     const after = options.after === undefined ? undefined : { ...options.after };
     const captured = mode !== "table" ? { after, dims: options.dims } : { ...options, ...copyWatchAreas(options), columns: options.columns?.slice(),
       partitions: options.partitions?.slice(), channels: options.channels?.slice(), after };
     const initial = await ChunkWatch.open(createClient, table, captured, undefined, mode, describeOnStream);
-    return new ChunkResumableWatch(createClient, table, captured, policy, mode, describeOnStream, initial);
+    return new ChunkResumableWatch(createClient, table, captured, policy, mode, describeOnStream, moves, initial);
   }
 
   [Symbol.asyncIterator](): AsyncIterableIterator<ChunkWatchEvent> { return this; }
@@ -98,9 +148,14 @@ export class ChunkResumableWatch implements AsyncIterableIterator<ChunkWatchEven
     return done();
   }
 
-  /** Marks a slot position as applied and sends ACK. Completion means a socket write. */
+  /**
+   * Marks a slot position as applied and sends ACK. Completion means a socket write.
+   * If a slot watch in a managed group has lost its leader, the position is kept and sent to the
+   * next leader once that leader has delivered the changes up to it again.
+   */
   ack(position: ChunkPosition): Promise<void> {
     const watch = this.current;
+    if (this.moves && !this.stop.signal.aborted && this.failure === undefined) return this.ackOnLeader(watch, position);
     if (watch === null || this.stop.signal.aborted) return Promise.reject(this.unavailable("ACK"));
     if (position.epoch !== watch.start.epoch || position.revision < this.sentAck) {
       return Promise.reject(requestError("ACK needs a position in the current slot epoch at or above its last ACK", "ACK"));
@@ -109,6 +164,23 @@ export class ChunkResumableWatch implements AsyncIterableIterator<ChunkWatchEven
       this.sentAck = position.revision;
       if (this.applied?.epoch !== position.epoch || this.applied.revision < position.revision) this.applied = { ...position };
     });
+  }
+
+  private async ackOnLeader(watch: ChunkWatch | null, position: ChunkPosition): Promise<void> {
+    const { epoch, revision } = position;
+    if (epoch !== this.start.epoch || typeof revision !== "bigint" || revision < this.sentAck || revision > this.newest) {
+      throw requestError("ACK needs a returned position in the current slot epoch at or above its last ACK", "ACK");
+    }
+    const keep = () => {
+      if (this.applied === null || this.applied.revision < revision) this.applied = { epoch, revision };
+    };
+    if (watch === null || revision > this.delivered) return keep();
+    try {
+      await watch[kWatchAck](revision, () => { this.sentAck = revision; keep(); });
+    } catch (error) {
+      if (!shouldReconnect(error, true, true)) throw error;
+      keep();
+    }
   }
 
   /** Replaces the areas and returns the cut. Keep reading while the command drains earlier pushes. */
@@ -148,7 +220,7 @@ export class ChunkResumableWatch implements AsyncIterableIterator<ChunkWatchEven
     const signal = this.stop.signal;
     if (signal.aborted) return done();
     if (this.failure !== undefined) throw this.failure.error;
-    let attempts = 0, wait = this.policy.initialMs;
+    let attempts = 0, wait = Math.min(this.policy.initialMs * 2 ** this.idleMoves, this.policy.maxMs);
     let loss: unknown;
     while (!signal.aborted) {
       try {
@@ -170,8 +242,14 @@ export class ChunkResumableWatch implements AsyncIterableIterator<ChunkWatchEven
             { signal, projection: this.projection, slot, replicationDimensions: this.replicationDimensions }, this.mode, this.describeOnStream);
           if (signal.aborted) { await watch.close(); return done(); }
           this.current = watch;
-          this.sentAck = watch.start.revision;
+          this.sentAck = this.delivered = watch.start.revision;
           this.pendingCut = null;
+          if (this.moves) {
+            this.idleMoves += 1;
+            this.attachedAt = performance.now();
+            const group = watch[kWatchSession]().serverInfo()?.replication?.group;
+            return { done: false, value: { kind: "resumed", position: { ...watch.start }, memberId: group?.state === "bootstrapped" ? group.memberId : "" } };
+          }
           if (this.mode === "catalog" && this.position !== undefined) {
             // A catalog cursor carries no proof that this login sees the same view.
             this.position = undefined;
@@ -211,11 +289,19 @@ export class ChunkResumableWatch implements AsyncIterableIterator<ChunkWatchEven
         const watch = this.current;
         // Only rejections attributed to a written ACK enter the iterator's queue.
         if (error instanceof ChunkServerError && error.command === "ACK") throw error;
-        if (!shouldReconnect(error, watch !== null)) {
+        if (!shouldReconnect(error, watch !== null, this.moves)) {
           this.failure = { error };
           throw error;
         }
         loss = error;
+        if (watch !== null && this.moves) {
+          if (performance.now() - this.attachedAt > STEADY_WATCH_MS) this.idleMoves = 0;
+          // Every connection failed before it delivered anything new.
+          if (this.idleMoves >= this.policy.attempts) {
+            this.failure = { error };
+            throw error;
+          }
+        }
         if (watch !== null) {
           this.projection = this.options.slot === undefined ? watch[kWatchProjection]() : undefined;
           this.replicationDimensions = watch[kWatchReplicationDimensions]();
@@ -232,6 +318,11 @@ export class ChunkResumableWatch implements AsyncIterableIterator<ChunkWatchEven
   private async slotEvent(watch: ChunkWatch, event: ChunkWatchEvent): Promise<ChunkWatchEvent | null> {
     if (event.kind === "resync") this.applied = null;
     if (event.kind !== "change" && event.kind !== "chunks" && event.kind !== "progress") return event;
+    if (event.position.revision > this.delivered) this.delivered = event.position.revision;
+    if (event.position.revision > this.newest) {
+      this.newest = event.position.revision;
+      this.idleMoves = 0;
+    }
     const applied = this.applied?.epoch === event.position.epoch ? this.applied.revision : watch.start.revision;
     const covered = applied > watch.start.revision ? applied : watch.start.revision;
     const eligible = event.position.revision < covered ? event.position.revision : covered;

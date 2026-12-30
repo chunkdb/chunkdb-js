@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import type { Socket } from "node:net";
 import test from "node:test";
 import timers from "node:timers/promises";
-import { ChunkClient, ChunkConnectionError, ChunkPool, ChunkProtocolError, ChunkRateLimitedError, ChunkSlotBusyError, ChunkSlotLostError, type ChunkResumableWatch, type ChunkWatchEvent } from "../src/index";
+import { ChunkClient, ChunkConnectionError, ChunkPool, ChunkProtocolError, ChunkRateLimitedError, ChunkSlotBusyError, ChunkSlotLostError, ChunkStatementTimeoutError, type ChunkResumableWatch, type ChunkWatchEvent } from "../src/index";
 import { describeReply, FAKE_HELLO, scramResponder, startFakeServer } from "./fake-server";
 import { array, helloWith, integer, map, NULL } from "./wire-fixtures";
 
@@ -563,11 +563,31 @@ for (const lost of [false, true]) test(`reconnect ${lost ? "surfaces SLOT_LOST" 
   const watch = await client.watchResumable("t", { ...fast, slot: "s", ackTimeoutMs: 50, maxReconnectAttempts: 2 });
   try {
     assert.deepEqual((await next(watch)).position, position(2));
-    first.end("-ERR TIMEOUT reason=ack_timeout oldest mutation was not acknowledged\r\n");
+    first.end("-ERR INTERNAL reason=slot_watch_failed the table needs recovery\r\n");
     const error = lost ? ChunkSlotLostError : ChunkSlotBusyError;
     await assert.rejects(watch.next(), error);
     await assert.rejects(watch.next(), error);
     assert.equal(attempts, lost ? 2 : 3);
+  } finally { await watch.close(); await client.close(); await server.close(); }
+});
+
+test("a consumer that is too slow ends its resumable slot watch", { timeout: 5000 }, async () => {
+  let first!: Socket;
+  const server = await startFakeServer(({ line }, socket) => {
+    if (line === "HELLO 3") return FAKE_HELLO;
+    if (line === "DESCRIBE t") return describeReply("u8");
+    if (line === "WATCH t SLOT 's' ACK TIMEOUT 50") { first = socket; return replyPosition(1) + change(2); }
+    throw new Error(line);
+  });
+  const client = new ChunkClient({ port: server.port });
+  const watch = await client.watchResumable("t", { ...fast, slot: "s", ackTimeoutMs: 50 });
+  try {
+    assert.deepEqual((await next(watch)).position, position(2));
+    first.end("-ERR TIMEOUT reason=ack_timeout oldest mutation was not acknowledged\r\n");
+    for (let call = 0; call < 2; call++) {
+      await assert.rejects(watch.next(), (error) => error instanceof ChunkStatementTimeoutError && error.reason === "ack_timeout");
+    }
+    assert.equal(server.requests.filter(({ line }) => line.startsWith("WATCH ")).length, 1);
   } finally { await watch.close(); await client.close(); await server.close(); }
 });
 

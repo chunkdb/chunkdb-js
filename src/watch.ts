@@ -1,5 +1,6 @@
 import type { ChunkClient } from "./client.js";
-import { ChunkConnectionError, ChunkNoTableError, ChunkPermissionError, ChunkProtocolError, ChunkSlotAckUnconfirmedError, ChunkSlotRebalancedError } from "./errors.js";
+import { ChunkConnectionError, ChunkInternalError, ChunkNoTableError, ChunkPermissionError, ChunkProtocolError, ChunkSlotAckUnconfirmedError, ChunkSlotRebalancedError, ChunkTimeoutError, ChunkTlsError } from "./errors.js";
+import { refusedByLeader } from "./managed-group.js";
 import { isWatchPushKind, watchMessageIndex, type ChunkReply, type PushReply } from "./protocol.js";
 import { decodeReplication, replicationSteps, transactionTables } from "./replication.js";
 import { checksOf, epochOf, indexesOf, int64Of, integerOf, isInt64, mapOf, parseColumns, parseDescribe, parsePosition, schemaVersionOf, textOf, uint64Of, type TableLayout } from "./schema.js";
@@ -36,12 +37,26 @@ export const kWatchCleanup = Symbol("watchCleanup");
 export const kWatchArea = Symbol("watchArea");
 export const kWatchProjection = Symbol("watchProjection");
 export const kWatchReplicationDimensions = Symbol("watchReplicationDimensions");
+export const kWatchRejoin = Symbol("watchRejoin");
 
 interface WatchProjection { epoch: string; names: readonly string[]; ids: readonly number[] }
 interface ReplicationDimensions { epoch: string; dims: 2 | 3 }
 interface WatchSchema { columns: ChunkColumn[]; chunkColumns: ChunkColumn[]; dims: number }
 interface SlotResume { position: ChunkPosition; floors?: readonly bigint[] }
 type WatchMode = "table" | "catalog" | "replication";
+/** Shared by the consecutive watches of one slot member in a managed group. `idle` counts moves without a change. */
+interface MemberMoves { idle: number }
+
+// A member watch whose connections keep failing before a change reports the failure in the end.
+const MAX_IDLE_MOVES = 8;
+/** A connection that lasted this long did not fail at once. */
+export const STEADY_WATCH_MS = 60_000;
+
+// The next leader, or a new connection, can deliver the slot after these.
+function leaderLost(error: Error): boolean {
+  return refusedByLeader(error) || error instanceof ChunkConnectionError && error.phase !== "auth" || error instanceof ChunkTimeoutError ||
+    error instanceof ChunkTlsError || error instanceof ChunkInternalError && error.command === "WATCH";
+}
 
 const MAX_UINT64 = (1n << 64n) - 1n;
 const SCHEMA_HISTORY = 8;
@@ -237,6 +252,7 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
     private readonly receivesMessages: boolean,
     private readonly slotAssignment?: ChunkSlotAssignment,
     floors?: readonly bigint[],
+    private readonly moves?: MemberMoves,
   ) {
     this.start = start;
     this[kWatchSlotFloors] = floors;
@@ -246,6 +262,22 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
   /** The current assignment returned when this iterator joined a slot as a member. */
   get assignment(): ChunkSlotAssignment | undefined { return this.slotAssignment; }
 
+  /** @internal */
+  [kWatchRejoin]?: (signal?: AbortSignal) => Promise<ChunkWatch>;
+
+  /**
+   * Joins the slot group again under the same name after a `rebalance` event and resolves the new
+   * watch with its own assignment. In a managed group it connects to the leader. It tries for up to
+   * 30 seconds and one `ackTimeoutMs`, because the server keeps the place of a lost member for that
+   * long. It can be called again after an error.
+   */
+  async rejoin(options: { signal?: AbortSignal } = {}): Promise<ChunkWatch> {
+    const join = this[kWatchRejoin];
+    if (join === undefined || this.rebalance === null) throw requestError("rejoin requires a slot member watch that ended with a rebalance event", "WATCH");
+    return join(options.signal);
+  }
+
+  private readonly openedAt = performance.now();
   private projection?: WatchProjection;
   private replicationDimensions?: ReplicationDimensions;
 
@@ -277,7 +309,7 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
 
   static async open(createClient: () => ChunkClient, table: string, options: ChunkWatchOptions & ChunkReplicationWatchOptions,
     resume?: { signal: AbortSignal; projection?: WatchProjection; slot?: SlotResume; replicationDimensions?: ReplicationDimensions }, mode: WatchMode = "table",
-    describeOnStream = false, member?: { slot: string; member: string }): Promise<ChunkWatch> {
+    describeOnStream = false, member?: { slot: string; member: string; moves?: MemberMoves }): Promise<ChunkWatch> {
     const replicationDims = mode === "replication" ? options.dims : undefined;
     if (replicationDims !== undefined && replicationDims !== 2 && replicationDims !== 3) {
       throw requestError("WATCH REPLICATION dims must be 2 or 3", "WATCH");
@@ -351,7 +383,7 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
       resume?.signal.throwIfAborted();
       const receivesMessages = stream.serverInfo()?.features?.includes("messages") ?? false;
       const assignment = member === undefined ? undefined : parseSlotAssignment(reply);
-      watch = new ChunkWatch(stream, () => stream[kWatchSibling](), table, start, mode, slot !== undefined, receivesMessages, assignment, floors);
+      watch = new ChunkWatch(stream, () => stream[kWatchSibling](), table, start, mode, slot !== undefined, receivesMessages, assignment, floors, member?.moves);
       if (replicationDims !== undefined && resume === undefined &&
           (options.after === undefined || options.after.epoch.toLowerCase() === start.epoch)) {
         watch.bindReplicationDimensions(replicationDims);
@@ -375,8 +407,10 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
       if (earlyFailure !== null) watch.fail(earlyFailure);
       return watch;
     } catch (error) {
+      // A check of the setup says nothing once the stream has failed.
+      const cause = (resume === undefined ? null : earlyFailure) ?? error;
       await Promise.all([stream.close(), closeDescriptions(), verification?.close()]);
-      throw error;
+      throw cause;
     } finally {
       resume?.signal.removeEventListener("abort", abort);
     }
@@ -422,8 +456,8 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
     if (this.requestedAck === null || revision > this.requestedAck) this.requestedAck = revision;
     applied?.();
     return this.stream[kWatchAck](revision, this.slotAssignment?.generation).catch((error: Error) => {
+      if (this.rebalance === null) this.fail(error); // This can end a member's assignment.
       if (this.rebalance !== null && error instanceof ChunkConnectionError) throw new ChunkSlotRebalancedError(this.rebalance.position);
-      this.fail(error);
       throw error;
     });
   }
@@ -544,7 +578,13 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
 
   private fail(error: Error): void {
     if (this.ended || this.closing || this.rebalance !== null) return;
-    this.failure ??= error;
+    // A quiet slot has no changes, so only the time shows that its connection worked.
+    if (this.moves !== undefined && performance.now() - this.openedAt > STEADY_WATCH_MS) this.moves.idle = 0;
+    if (this.moves !== undefined && this.failure === null && this.moves.idle < MAX_IDLE_MOVES && leaderLost(error)) {
+      // The next leader assigns the partitions anew.
+      this.moves.idle += 1;
+      this.rebalance = { kind: "rebalance", position: { ...this.start } };
+    } else this.failure ??= error;
     this.wake?.();
     // No automatic reconnect: the caller decides which position to resume after.
     void Promise.all([this.stream.close(), this.description?.close()]);
@@ -574,6 +614,7 @@ export class ChunkWatch implements AsyncIterableIterator<ChunkWatchEvent> {
             this.available = null;
           }
           if (value.kind === "change" || value.kind === "chunks" || value.kind === "progress") {
+            if (this.moves !== undefined && value.kind !== "progress") this.moves.idle = 0;
             if (value.position.epoch !== this.currentEpoch) throw malformed("eligible event changed its epoch");
             if (this.available === null || value.position.revision > this.available) this.available = value.position.revision;
           }

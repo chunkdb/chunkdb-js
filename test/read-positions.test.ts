@@ -321,7 +321,7 @@ test("a position of another group is refused until a new client starts", async (
   let current = id;
   const server = await startFakeServer(({ line }) => {
     if (line.startsWith("HELLO")) return extendMap(helloWith(READ_POSITIONS), { replication: map({ role: bulk("primary"), read_only: "#f\r\n",
-      group: map({ state: bulk("bootstrapped"), writes_fenced: "#t\r\n", elections_fenced: "#t\r\n", group_id: bulk(current), member_id: bulk("a"),
+      group: map({ state: bulk("bootstrapped"), writes_fenced: "#t\r\n", group_id: bulk(current), member_id: bulk("a"),
         identity: bulk("1".repeat(32)), genesis: bulk("b".repeat(64)), configuration_index: integer(1) }) }) });
     const { statement, after: need } = cutAfter(line);
     if (need !== undefined && !need.raw!.includes(current)) return refused("position_group");

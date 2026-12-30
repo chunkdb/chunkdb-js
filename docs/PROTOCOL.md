@@ -31,7 +31,7 @@ Compare chunk versions only within the same table epoch; revisions can have gaps
 
 `replaceAreas` sends `WATCH AREA` on an ordinary watch when HELLO advertises `watch_area_replace`. The position map can arrive before a `resync` for dropped old-filter pushes. The resumable iterator keeps the accepted cut separate from its delivered position and reports `resync` if it loses the connection before delivery through that cut is established. [Replace watched areas](CHANGE_FEED.md#replace-watched-areas)
 
-Slot WATCH reconnects omit `AFTER` and check the epoch and saved revision of each held partition before accepting the server position. ACK has no success frame. The iterator reports validation, rate-limit and admission-memory refusals of a written ACK. The resumable iterator uses the application's ACK calls to remember applied revisions during reattachment. [Durable slots](SLOTS.md#acknowledgments)
+Slot WATCH reconnects omit `AFTER` and check the epoch and saved revision of each held partition before accepting the server position. ACK has no success frame. The iterator reports validation, rate-limit and admission-memory refusals of a written ACK. The resumable iterator uses the application's ACK calls to remember applied revisions during reattachment. In a managed group `INVALID_ARGUMENT reason=not_leader` ends a slot watch, and the iterator reattaches on the next leader. [Durable slots](SLOTS.md#acknowledgments)
 
 `watchCatalogResumable` reconnects with `WATCH CATALOG` to request a snapshot under the current login's permissions. The start position contains the catalog epoch and revision. The iterator emits `resync` before the replacement snapshot when the application has a prior view. [Watch the catalog](CHANGE_FEED.md#watch-the-catalog)
 

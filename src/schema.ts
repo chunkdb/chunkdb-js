@@ -1,6 +1,6 @@
 import { ChunkProtocolError } from "./errors.js";
 import type { ChunkReply } from "./protocol.js";
-import type { ChunkReplicationGroup, ChunkReplicationGroupInfo, ChunkReplicationVoter, ChunkTableOptionValues } from "./types.js";
+import type { ChunkLeadershipTransfer, ChunkReplicationGroup, ChunkReplicationGroupInfo, ChunkReplicationVoter, ChunkTableOptionValues } from "./types.js";
 import type { ChunkIndexDefinition, ChunkColumn, ChunkServerInfo, ChunkSize, ChunkTableSchema, ChunkValue, ChunkSchemaVersion, ChunkFeatureStatus, ChunkStatus, ChunkTableStatus, ChunkPosition } from "./types.js";
 import { formatColumnType, parseColumnType, valueFromReply } from "./values.js";
 
@@ -95,7 +95,7 @@ function groupFields(reply: ChunkReply, command: string): Map<string, ChunkReply
 }
 
 export const MEMBER_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
-const GROUP_ROLES = ["leader", "follower", "candidate", "learner", "removed", "fenced"] as const;
+const GROUP_ROLES = new Set(["leader", "follower", "candidate", "learner", "joining", "removed", "fenced"]);
 
 /** A group ID or member identity: 16 nonzero bytes in lowercase hex. */
 export function identityOf(fields: Map<string, ChunkReply>, key: string, command: string): string {
@@ -108,26 +108,28 @@ function groupInfo(fields: Map<string, ChunkReply>, command: string): ChunkRepli
   const text = (key: string) => textOf(field(fields, key, command), key, command);
   const state = text("state");
   if (state === "standalone") return { state };
-  if (state !== "bootstrap_required" && state !== "bootstrapped") throw malformed("invalid replication group state", command);
-  const fences = {
-    writesFenced: booleanOf(field(fields, "writes_fenced", command), "writes_fenced", command),
-    electionsFenced: booleanOf(field(fields, "elections_fenced", command), "elections_fenced", command),
-  };
-  if (state === "bootstrap_required") {
-    if (!fences.writesFenced || !fences.electionsFenced) throw malformed("invalid replication group fences", command);
-    return { state, ...fences };
+  const optional = (key: string) => fields.has(key) ? text(key) : undefined;
+  if (state === "waiting" || state === "joining") {
+    const memberId = optional("member_id"), endpoint = optional("endpoint"), reason = optional("reason"), detail = optional("detail");
+    return { state, ...(memberId !== undefined && { memberId }), ...(endpoint !== undefined && { endpoint }),
+      ...(reason !== undefined && { reason }), ...(detail !== undefined && { detail }) };
   }
+  if (state !== "bootstrapped") {
+    // A server newer than this client.
+    const reason = optional("reason");
+    return { state: "other", reported: state, ...(reason !== undefined && { reason }) };
+  }
+  const writesFenced = booleanOf(field(fields, "writes_fenced", command), "writes_fenced", command);
   const groupId = identityOf(fields, "group_id", command), identity = identityOf(fields, "identity", command);
   const memberId = text("member_id"), genesis = text("genesis");
   if (!MEMBER_ID.test(memberId) || !/^[0-9a-f]{64}$/.test(genesis) || /^0+$/.test(genesis)) {
     throw malformed("invalid replication group identity", command);
   }
-  const info: Extract<ChunkReplicationGroupInfo, { state: "bootstrapped" }> = { state, ...fences, groupId, memberId, identity, genesis,
+  const info: Extract<ChunkReplicationGroupInfo, { state: "bootstrapped" }> = { state, writesFenced, groupId, memberId, identity, genesis,
     configurationIndex: uint64Of(field(fields, "configuration_index", command), "configuration_index", command, false) };
   if (fields.has("term")) info.term = uint64Of(field(fields, "term", command), "term", command);
   if (fields.has("role")) {
-    const name = text("role"), role = GROUP_ROLES.find((known) => known === name);
-    if (role === undefined) throw malformed("invalid replication group role", command);
+    const role = text("role");
     const leaderId = text("leader_id");
     if (info.term === undefined || (leaderId !== "" && !MEMBER_ID.test(leaderId)) ||
         (role === "leader" && (leaderId !== memberId || info.term === 0n))) {
@@ -135,13 +137,9 @@ function groupInfo(fields: Map<string, ChunkReply>, command: string): ChunkRepli
     }
     Object.assign(info, { role, leaderId, leaderEndpoint: text("leader_endpoint") });
   }
-  if (fields.has("mode")) {
-    const mode = text("mode");
-    if (mode !== "membership" && mode !== "synchronous") throw malformed("invalid replication group mode", command);
-    info.mode = mode;
-  }
-  if ((!info.writesFenced && (info.role !== "leader" || info.electionsFenced)) || (!info.electionsFenced && info.role === undefined)) {
-    throw malformed("invalid replication group fences", command);
+  // No route takes a member with a role that this client does not know.
+  if (!writesFenced && info.role !== "leader" && (info.role === undefined || GROUP_ROLES.has(info.role))) {
+    throw malformed("invalid replication group write fence", command);
   }
   return info;
 }
@@ -150,7 +148,7 @@ export function parseReplicationGroup(reply: ChunkReply): ChunkReplicationGroup 
   const command = "SHOW REPLICATION GROUP";
   const fields = groupFields(reply, command);
   const info = groupInfo(fields, command);
-  if (info.state === "standalone") return info;
+  if (info.state !== "bootstrapped") return info;
   const members = (key: string): ChunkReplicationVoter[] => {
     const list = field(fields, key, command);
     if (list.type !== "array" || list.items.length > 64) throw malformed(`invalid ${key}`, command);
@@ -166,16 +164,17 @@ export function parseReplicationGroup(reply: ChunkReply): ChunkReplicationGroup 
     });
   };
   const voters = members("voters");
-  if ((info.state === "bootstrap_required") !== (voters.length === 0)) throw malformed("invalid voters", command);
-  const group: Exclude<ChunkReplicationGroup, { state: "standalone" }> = { ...info, voters };
+  // A joining member does not have the log of its group yet.
+  if (voters.length === 0 && info.role !== "joining") throw malformed("invalid voters", command);
+  const group: Extract<ChunkReplicationGroup, { state: "bootstrapped" }> = { ...info, voters };
   if (fields.has("incoming_voters")) group.incomingVoters = members("incoming_voters");
   if (fields.has("learners")) group.learners = members("learners");
+  if (fields.has("joining")) group.joining = members("joining");
   if (fields.has("voted_for")) group.votedFor = textOf(field(fields, "voted_for", command), "voted_for", command);
   // A log position is a term and an index. One without the other is malformed.
   for (const [term, index, termName, indexName] of [["commit_term", "commit_index", "commitTerm", "commitIndex"],
     ["last_term", "last_index", "lastTerm", "lastIndex"]] as const) {
     if (!fields.has(term) && !fields.has(index)) continue;
-    if (info.state !== "bootstrapped") throw malformed("unexpected log position", command);
     group[termName] = uint64Of(field(fields, term, command), term, command);
     group[indexName] = uint64Of(field(fields, index, command), index, command);
   }
@@ -200,6 +199,14 @@ export function parseReplicationGroup(reply: ChunkReply): ChunkReplicationGroup 
     });
   }
   return group;
+}
+
+export function parseLeadershipTransfer(reply: ChunkReply, command: string): ChunkLeadershipTransfer {
+  const fields = mapOf(reply, command);
+  const leaderId = textOf(field(fields, "leader_id", command), "leader_id", command);
+  if (!MEMBER_ID.test(leaderId)) throw malformed("invalid leader_id", command);
+  return { leaderId, leaderEndpoint: textOf(field(fields, "leader_endpoint", command), "leader_endpoint", command),
+    term: uint64Of(field(fields, "term", command), "term", command) };
 }
 
 export function parseServerInfo(reply: ChunkReply): ChunkServerInfo {
