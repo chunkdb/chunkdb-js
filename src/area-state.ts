@@ -41,11 +41,11 @@ function owned(form: Buffer): Buffer {
   return copy;
 }
 
-function contains(box: AreaBox, point: AreaPoint): boolean {
+export function contains(box: AreaBox, point: AreaPoint): boolean {
   return point.every((value, axis) => value >= box.first[axis] && value <= box.last[axis]);
 }
 
-function replaced(point: AreaPoint, axis: number, value: bigint): AreaPoint {
+export function replaced(point: AreaPoint, axis: number, value: bigint): AreaPoint {
   return [axis === 0 ? value : point[0], axis === 1 ? value : point[1], axis === 2 ? value : point[2]];
 }
 
