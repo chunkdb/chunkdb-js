@@ -88,7 +88,7 @@ The second object holds the write options, so its `id` is the request ID and not
 
 Pass `managedGroup: {}` to `connect`, `connectUri` or `connectPool` to use one to eight addresses as seeds for a whole group. Use a `chunks://` URI with a SCRAM login, trusted TLS certificates and MONITOR or ADMIN on `*`. The client discovers members with `SHOW REPLICATION GROUP` and routes writes to the serving leader.
 
-Reads default to the leader. Use `managedGroup: { readPreference: "any" }` to read from a bootstrapped group without elections. Reads from another member can lag. A group can still fence table writes even when it has a leader. If a member refuses a single write because it does not lead, the client finds the leader and tries once more. It repeats a write whose outcome is unknown only if you give the write an [ID](#repeat-a-write-safely).
+Reads default to the leader. Use `managedGroup: { readPreference: "any" }` to read from a bootstrapped group without elections. Reads from another member can lag. Set `readOwnWrites: true` to [see your own writes there](https://github.com/chunkdb/chunkdb-js/blob/main/docs/CONNECTIONS.md#read-your-own-writes). A group can still fence table writes even when it has a leader. If a member refuses a single write because it does not lead, the client finds the leader and tries once more. It repeats a write whose outcome is unknown only if you give the write an [ID](#repeat-a-write-safely).
 
 [Read preferences and reconnect behavior](https://github.com/chunkdb/chunkdb-js/blob/main/docs/CONNECTIONS.md#managed-replication-groups) · [Group example](https://github.com/chunkdb/chunkdb-js/blob/main/examples/managed-group.ts)
 

@@ -17,7 +17,7 @@ export type ChunkReadPreference = "leader" | "follower" | "prefer_follower" | "a
 export interface ChunkManagedGroupOptions {
   /** Expected 32-digit lowercase hex group ID. Otherwise pinned on first discovery. */
   groupId?: string;
-  /** Default "leader". Other members may lag behind the leader. */
+  /** Default "leader". Other members may lag behind the leader. Set `readOwnWrites` to see the client's own writes there. */
   readPreference?: ChunkReadPreference;
   /** Additional discovery passes after the first, default 6. */
   maxReconnectAttempts?: number;
@@ -88,6 +88,21 @@ export interface ChunkClientOptions {
    * does not create its table; a fresh server has no tables.
    */
   table?: string;
+  /**
+   * Every read and transaction sees all writes that the client has confirmed
+   * before, on any member of a replication group and after a change of the
+   * leader. The client keeps the highest position of its replies and requires
+   * it for each read. A pool keeps one position for all its clients. A server
+   * without `read_positions` is refused.
+   */
+  readOwnWrites?: boolean;
+  /**
+   * The longest time a member can wait for the position that a read requires,
+   * or for the quorum that `afterLatest` asks. Below `commandTimeoutMs` and at
+   * most 60000. Default 1000, but at most half of `commandTimeoutMs`. With 0
+   * the member does not wait.
+   */
+  positionWaitMs?: number;
   /** HELLO WITH options; unknown names are reported as not applied. */
   helloOptions?: Readonly<Record<string, ChunkValue>>;
   /** HELLO WITH options supplied as raw parameter frames. Keys must be distinct from helloOptions. */
@@ -96,6 +111,15 @@ export interface ChunkClientOptions {
 
 /** The `channelBinding` option: `"auto"`, `"off"` or `"require"`. */
 export type ChunkChannelBinding = "auto" | "off" | "require";
+
+/** A place in the log of one replication group. `afterPosition` takes its `text`. */
+export interface ChunkReadPosition {
+  /** Names the place for the server. Pass it on as it is. */
+  readonly text: string;
+  /** Orders positions with the same `groupId`. It says nothing about other groups. */
+  readonly index: bigint;
+  readonly groupId: string;
+}
 
 export interface ChunkPoolOptions extends ChunkClientOptions {
   maxConnections: number;

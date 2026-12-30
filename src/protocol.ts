@@ -324,6 +324,42 @@ function scanReply(buffer: Buffer, start: number, depth = 0, budget?: ScanBudget
   }
 }
 
+const MAX_ATTRIBUTE_BYTES = 64 * 1024;
+
+export type ReplyAttribute = Array<[ChunkReply, ChunkReply]>;
+
+// Finds where the attribute before a reply ends, or zero without one.
+function scanAttribute(buffer: Buffer): number | Incomplete {
+  if (buffer.length === 0 || buffer[0] !== 0x7c) return 0;
+  const bounded = (end: number) => {
+    if (end > MAX_ATTRIBUTE_BYTES) throw protocolError(`the attribute before a reply exceeds ${MAX_ATTRIBUTE_BYTES} bytes`);
+    return end;
+  };
+  const line = lineEnd(buffer, 0);
+  if (line === -1) return { need: bounded(buffer.length + 1) };
+  const count = lengthOf(buffer.toString("latin1", 1, line), "attribute") * 2;
+  let at = line + 2;
+  bounded(at + count * 3);
+  for (let i = 0; i < count; i += 1) {
+    const scanned = scanReply(buffer, at, 1);
+    if (typeof scanned !== "number") return { need: bounded(scanned.need) };
+    at = bounded(scanned);
+  }
+  return at;
+}
+
+// Builds the attribute that scanAttribute found complete.
+function readAttribute(buffer: Buffer, end: number): ReplyAttribute {
+  const entries: ReplyAttribute = [];
+  for (let at = lineEnd(buffer, 0) + 2; at < end;) {
+    const key = readReply(buffer, at);
+    const value = readReply(buffer, key.end);
+    entries.push([key.reply, value.reply]);
+    at = value.end;
+  }
+  return entries;
+}
+
 // Builds the reply starting at `start`, which scanReply found complete.
 function readReply(buffer: Buffer, start: number): { reply: ChunkReply; end: number } {
   const end = lineEnd(buffer, start);
@@ -432,15 +468,15 @@ function readReply(buffer: Buffer, start: number): { reply: ChunkReply; end: num
 
 /**
  * Reads one reply from the start of `buffer`: the reply and its size, or
- * null when it has not fully arrived. Throws `ChunkProtocolError` for bytes
- * that are not a RESP3 reply.
+ * null when it has not fully arrived. The size includes an attribute before
+ * the reply. Throws `ChunkProtocolError` for bytes that are not a RESP3 reply.
  */
 export function parseReply(buffer: Buffer): { reply: ChunkReply; bytesConsumed: number } | null {
-  const scanned = scanReply(buffer, 0);
-  if (typeof scanned !== "number") {
+  const start = scanAttribute(buffer);
+  if (typeof start !== "number" || typeof scanReply(buffer, start) !== "number") {
     return null;
   }
-  const { reply, end } = readReply(buffer, 0);
+  const { reply, end } = readReply(buffer, start);
   return { reply, bytesConsumed: end };
 }
 
@@ -454,6 +490,8 @@ export class ReplyReader {
   private end = 0;
   // Nothing is parsed before this many bytes (from `start`) arrived.
   private need = 1;
+  /** The attribute that the server sent before the last reply. */
+  attribute: ReplyAttribute | null = null;
 
   push(chunk: Buffer): void {
     if (this.end + chunk.length > this.data.length) {
@@ -476,7 +514,13 @@ export class ReplyReader {
     if (this.end - this.start < this.need) {
       return null;
     }
-    const view = this.data.subarray(this.start, this.end);
+    const data = this.data.subarray(this.start, this.end);
+    const head = scanAttribute(data);
+    if (typeof head !== "number" || head === data.length) {
+      this.need = typeof head === "number" ? head + 1 : head.need;
+      return null;
+    }
+    const view = head === 0 ? data : data.subarray(head);
     const bounded = limits !== undefined && view[0] !== 0x2d && view[0] !== 0x3e;
     const shape = watchMessages && view[0] === 0x3e ? "watch" : bounded ? limits.shape : undefined;
     let budget: ScanBudget | undefined;
@@ -494,16 +538,17 @@ export class ReplyReader {
     }
     const scanned = scanReply(view, 0, 0, budget, shape);
     if (typeof scanned !== "number") {
-      this.need = scanned.need;
+      this.need = head + scanned.need;
       return null;
     }
+    this.attribute = head === 0 ? null : readAttribute(data, head);
     const { reply } = readReply(view, 0);
     if (captureFeedWire && reply.type === "push") {
       const head = reply.items[0];
       const kind = head?.type === "bulk" ? head.value.toString("utf8") : undefined;
       if (kind !== undefined && FEED_WIRE_KINDS.has(kind)) reply.wire = Buffer.from(view.subarray(0, scanned));
     }
-    this.start += scanned;
+    this.start += head + scanned;
     this.need = 1;
     if (this.start === this.end) {
       this.start = 0;

@@ -77,7 +77,7 @@ The client probes the seeds and learned voters, incoming voters and learners. A 
 | `"prefer_follower"` | Follower or learner, falling back to the serving leader |
 | `"any"` | First eligible member, including a bootstrapped reader without election metadata |
 
-Follower and learner reads can lag. Writes, mixed transactions, `SHOW COMMIT` and unrecognized statements go to a leader with both group fences clear. A leader can still refuse a specific operation with `INVALID_ARGUMENT reason=replication_fenced`, for example a table write on a server that replicates membership changes only. The client returns that error without a retry. Groups without elections support reads with `"any"`. Use a direct connection to inspect a standalone server or an incomplete bootstrap.
+Follower and learner reads can lag. To see your own writes there, [require their position](#read-your-own-writes). Writes, mixed transactions, `SHOW COMMIT` and unrecognized statements go to a leader with both group fences clear. A leader can still refuse a specific operation with `INVALID_ARGUMENT reason=replication_fenced`, for example a table write on a server that replicates membership changes only. The client returns that error without a retry. Groups without elections support reads with `"any"`. Use a direct connection to inspect a standalone server or an incomplete bootstrap.
 
 One client can use every table of the group, and `ifVersion` works because the members share table epochs and chunk versions. The client drains a pipeline before changing routes and refreshes cached schemas on the destination. A transaction stays on its original connection. `pool.withClient` pins the callback to one leader session, including its reads. If the session fails, end the callback and acquire another lease. Connection IDs belong to one member. Use a direct connection to that member for `cancel`, `killConnection` and `promoteTable`.
 
@@ -94,6 +94,60 @@ After a disconnect, the next operation rediscovers the group. The client handles
 The retry excludes transactions, session commands, explicit leases and requests that overlapped in a pipeline. Each overlapped request keeps its own reply, and calls waiting behind it go to the next leader. A refusal can name the leader in `error.keys.leader_id` and `error.keys.leader_endpoint`. Treat them as hints: the client connects only to seeds and members that a verified member lists. After an unknown outcome of a write without an ID, read the affected state from the leader before you decide to write again. A read can still show the old state while the write is pending. A write with an ID is safe to repeat on the current leader, because the members share the IDs.
 
 Discovery makes one pass plus up to `managedGroup.maxReconnectAttempts` additional passes (default 6, which covers a usual election). Set it to 0 to disable additional passes and automatic statement retry. The wait before reconnecting starts at `initialReconnectDelayMs` (50 ms) and doubles up to `maxReconnectDelayMs` (2000 ms), both inside `managedGroup`. A rate-limit hint above that ceiling surfaces the server error. `connectTimeoutMs` bounds each dial, login and probe together. `client.close()` cancels discovery and backoff.
+
+## Read your own writes
+
+A read on a follower can be older than a write that the client has just confirmed. Set `readOwnWrites` to exclude that. Each reply then carries a position in the log of the group. The client keeps the highest one and requires it for every read, on any member and after a change of the leader. The server must report `read_positions`.
+
+```ts docs-check
+import { afterLatest, afterPosition, connectUri } from "@chunkdb/client";
+
+const writer = await connectUri(process.env.CHUNKDB_URI!, { readOwnWrites: true });
+const other = await connectUri(process.env.CHUNKDB_URI!);
+try {
+  await writer.createTable("positions_js", { columns: [{ name: "id", type: "u16" }], chunk: { width: 4, height: 4 } });
+  const table = "positions_js";
+  await writer.setBlock(0, 0, { id: 7 }, { table });
+  console.log(await writer.getBlock(0, 0, { table }));
+
+  // Give the position to another client or process.
+  const position = writer.readPosition()?.text ?? "";
+  console.log(await afterPosition(position, () => other.getBlock(0, 0, { table })));
+
+  // Ask the leader for everything acknowledged so far.
+  console.log(await afterLatest(() => other.getBlock(0, 0, { table })));
+} finally {
+  await writer.close();
+  await other.close();
+}
+```
+
+```output
+{ id: 7 }
+{ id: 7 }
+{ id: 7 }
+```
+
+`afterPosition` and `afterLatest` apply to every read and transaction that their callback starts on a client or pool, also without `readOwnWrites`. Read a `scanAllChunks` iterator inside the callback. An explicit position replaces the one that the client keeps. To take over a position for all later reads, call `afterPosition(position, () => client.ping())` once on a client with `readOwnWrites`. To report positions without requiring them, set `helloOptions: { positions: true }` instead. With a pool for many users this lets you keep one position for each user. `execute` also takes an `AFTER` clause before the statement. Give it a `WITHIN` below `commandTimeoutMs`.
+
+The member waits for up to `positionWaitMs`, 1000 by default. A change of a whole table, such as `ALTER TABLE`, holds up the reads of all tables on that member until it ends.
+
+| Case | What the client does |
+| --- | --- |
+| Another member is behind (`reason` `position_timeout`), has too many waiting reads (`read_wait_budget`), is older or fenced | With `"prefer_follower"` and `"any"` it runs the read once more on the leader. After a timeout, reads stay on the leader for five seconds. With `"follower"` the call rejects. |
+| The leader itself is behind | The call rejects. The read did not run and the connection stays open. |
+| `afterLatest` | Always goes to the leader, whatever the read preference. If that member no longer leads, the client finds the leader and tries once more, unless `maxReconnectAttempts` is 0. |
+| Pool | All clients of a pool share one position. A read sees the confirmed writes of every one of them. `withClient` stays on its session and rejects with the errors of that member. |
+| Transaction | The requirement goes before `BEGIN`. Statements inside read the snapshot. A `BEGIN` that a follower refuses moves to the leader before the callback runs. |
+| Scan of several pages | With `readOwnWrites` a page is never older than the one before it. With only `afterPosition` each page has at least that position, but a page from another member can be older than the page before. |
+| Watch, slot, area subscription | They carry no position. A watch delivers every later change in order, so a write appears when that member applies it. |
+| `ping`, `showStatus`, `showReplicationGroup` and `metrics` | They ask about one server and wait only for an explicit requirement. |
+| Lost reply or `OUTCOME_UNKNOWN` of a write | The position of that write is unknown. The next read goes to the leader and asks for the latest state. It shows the write if it was applied by then. A pending write can still appear later. |
+| Standalone server | It reports no position, and each read sees every write before it. An explicit position gets `position_group`. |
+| Server without `read_positions` | Connecting with `readOwnWrites` refuses it. Discovery skips such a member. |
+| Another group, for example after a restore | Reads fail with `position_group` or an identity error, because the restored data can lack your writes. Open a new client to go on with that group. |
+
+Positions are for groups with [synchronous writes](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/read-positions.md). They give no guarantee for the follower tables of a table-primary address list.
 
 ## Pipelining
 

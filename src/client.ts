@@ -58,6 +58,7 @@ import { countParameters, encodeStatement, isWatchPushKind, MAX_WATCH_MESSAGE_BY
 import { filterClause, ChunkWatch, kWatchAck, kWatchArea, kWatchPause, kWatchPeer, kWatchSibling, kWatchStream } from "./watch.js";
 import { ChunkAreaSubscription } from "./area-subscription.js";
 import { frameHead, replicationFrame } from "./replication.js";
+import { afterClause, askedRequirement, cutAfter, isRead, positionOf, READ_POSITIONS, ReadPositions, readRefusal, resolvePositionWait, type ReadRequirement } from "./read-positions.js";
 import { idRetriesOf, isUnknownOutcome, refusesNewId, repeatable, repeatPause, requestIdBytes, requestIdWindowMs } from "./request-id.js";
 import { ChunkResumableWatch } from "./resumable-watch.js";
 import { ChunkRowMapper, kRowLayout, type ChunkRowDescription } from "./row-mapper.js";
@@ -173,6 +174,7 @@ import type {
   ChunkMigration,
   ChunkMigrationResult,
   ChunkReadOptions,
+  ChunkReadPosition,
   ChunkReadPreference,
   ChunkRight,
   ChunkRow,
@@ -250,6 +252,8 @@ interface ResolvedOptions {
   pipelineDepth: number;
   pipelineBytes: number;
   table: string;
+  readOwnWrites: boolean;
+  positionWaitMs: number;
   helloOptions: Readonly<Record<string, ChunkValue>>;
   helloOptionParameters: Readonly<Record<string, ChunkParameter>>;
 }
@@ -263,6 +267,10 @@ interface SendTurn {
   connection?: { failure?: Error };
   // The transaction attempt the operation belongs to.
   tx?: TransactionAttempt;
+  // What the caller asked of the member that runs the reads.
+  after?: ReadRequirement;
+  // Whether a refused read runs again as a whole (ChunkClient.enqueue).
+  repeats?: boolean;
   // The operation explains its read: see ChunkClient.explained.
   explain?: boolean;
 }
@@ -290,6 +298,8 @@ interface TransactionAttempt {
   failure: Error | null;
   // How far the attempt got, to tell the error of COMMIT from the callback's.
   stage: "begin" | "callback" | "commit";
+  // What BEGIN requires of the member.
+  after?: ReadRequirement;
 }
 
 interface OperationWaiter {
@@ -334,6 +344,7 @@ const RAW_GROUP_READ = /^[ \t]*(?:GET|SHOW(?![ \t]+COMMIT\b)|SCAN|AGGREGATE|EXPL
 export const kPoolSchemaChanges = Symbol("poolSchemaChanges");
 export const kGroupLease = Symbol("groupLease");
 export const kPoolReusable = Symbol("poolReusable");
+export const kReadPositions = Symbol("readPositions");
 const CHANNEL_BINDINGS: readonly ChunkChannelBinding[] = ["auto", "off", "require"];
 // The statements of the login, sent while connecting.
 const HANDSHAKE = new Set(["HELLO", "AUTH"]);
@@ -438,6 +449,7 @@ function resolveOptions(options: ChunkClientOptions = {}): ResolvedOptions {
          (typeof value === "number" && !Number.isSafeInteger(value)) || value < 0 || value > 86400000)) {
       throw new TypeError("statement_timeout_ms requires milliseconds from 0 through 86400000");
     }
+    if (name === "positions" && typeof value !== "boolean") throw new TypeError("positions requires a Boolean");
     helloOptions[name] = value;
   }
   const helloOptionParameters: Record<string, ChunkParameter> = Object.create(null);
@@ -448,6 +460,13 @@ function resolveOptions(options: ChunkClientOptions = {}): ResolvedOptions {
     helloOptionParameters[name] = value === null ? null : Buffer.from(value);
   }
   if (Object.keys(helloOptionParameters).length + Number(user !== "") > 12) throw new TypeError("HELLO takes at most 12 parameter frames");
+  const readOwnWrites = options.readOwnWrites ?? false;
+  if (typeof readOwnWrites !== "boolean") throw new TypeError("readOwnWrites must be a boolean");
+  if (readOwnWrites && (helloOptions.positions === false || Object.hasOwn(helloOptionParameters, "positions"))) {
+    throw new TypeError("readOwnWrites needs the HELLO option positions");
+  }
+  const commandTimeoutMs = options.commandTimeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const positionWaitMs = resolvePositionWait(options.positionWaitMs, commandTimeoutMs);
   const pipelineDepth = options.pipelineDepth ?? DEFAULT_PIPELINE_DEPTH;
   const pipelineBytes = options.pipelineBytes ?? DEFAULT_PIPELINE_BYTES;
   if (!Number.isSafeInteger(pipelineDepth) || pipelineDepth < 1) throw new TypeError("pipelineDepth must be a positive safe integer");
@@ -462,7 +481,9 @@ function resolveOptions(options: ChunkClientOptions = {}): ResolvedOptions {
     verifierIterations,
     secure,
     connectTimeoutMs,
-    commandTimeoutMs: options.commandTimeoutMs ?? DEFAULT_TIMEOUT_MS,
+    commandTimeoutMs,
+    readOwnWrites,
+    positionWaitMs,
     tlsInsecure: options.tlsInsecure ?? false,
     tlsServerName: options.tlsServerName,
     ca: options.ca,
@@ -860,6 +881,8 @@ export class ChunkClient {
   private watchFailure: ((error: Error) => void) | null = null;
   private watchPaused = false;
   private watchStarted = false;
+  // Shared by the clients of a pool.
+  private positions: ReadPositions;
   // DESCRIBE replies by table: how parameters and chunk forms are encoded.
   private readonly schemas = new Map<string, TableLayout>();
   // DESCRIBE statements in flight, which concurrent operations share.
@@ -882,6 +905,7 @@ export class ChunkClient {
 
   constructor(options: ChunkClientOptions = {}) {
     this.options = resolveOptions(options);
+    this.positions = new ReadPositions(this.options.readOwnWrites);
     this.groupRoute = this.options.managedGroup?.readPreference ?? "leader";
   }
 
@@ -897,6 +921,22 @@ export class ChunkClient {
   /** The server's `HELLO 3` reply for the current connection; null before connecting. */
   serverInfo(): ChunkServerInfo | null {
     return this.info;
+  }
+
+  /**
+   * The highest position that the client has seen in a reply, which covers all
+   * writes that it has confirmed so far. Give its `text` to `afterPosition` in
+   * another client or process. Undefined while none is known: only members of
+   * a replication group with synchronous writes report positions, and only to a
+   * client with `readOwnWrites` or the HELLO option `positions`.
+   */
+  readPosition(): ChunkReadPosition | undefined {
+    return this.positions.last;
+  }
+
+  /** @internal */
+  [kReadPositions](positions: ReadPositions): void {
+    this.positions = positions;
   }
 
   async connect(): Promise<this> {
@@ -967,6 +1007,14 @@ export class ChunkClient {
    * rejects with `ChunkServerError`. Schema statements invalidate affected caches.
    */
   execute(statement: string, parameters: readonly ChunkParameter[] = []): Promise<ChunkReply> {
+    let after = askedRequirement();
+    try {
+      const cut = cutAfter(statement);
+      statement = cut.statement;
+      after = cut.after ?? after;
+    } catch (error) {
+      return Promise.reject(error);
+    }
     if (RAW_BACKUP_STREAM.test(statement)) return Promise.reject(unsupportedBackupStream());
     if (RAW_PEER_STATEMENT.test(statement)) return Promise.reject(unsupportedPeerStatement());
     const changed = schemaChanges(statement);
@@ -978,7 +1026,7 @@ export class ChunkClient {
       } finally {
         if (changed !== null) this.clearSchemaCache(changed === "*" ? undefined : changed);
       }
-    }, changed !== null || RAW_SESSION_STATEMENT.test(statement) || RAW_KILL.test(statement), RAW_GROUP_READ.test(statement));
+    }, changed !== null || RAW_SESSION_STATEMENT.test(statement) || RAW_KILL.test(statement), RAW_GROUP_READ.test(statement), after);
   }
 
   /** @internal The pool reserves schema mutations for its exclusive lease. */
@@ -1115,7 +1163,8 @@ export class ChunkClient {
     return () => {
       const { host, port, addresses, ...options } = this.options;
       const target = addresses === undefined ? { host, port } : { addresses };
-      const client = new ChunkClient({ ...options, ...target, uri: undefined, table, tls: options.secure });
+      // A watch delivers changes in order and requires no position.
+      const client = new ChunkClient({ ...options, ...target, uri: undefined, table, tls: options.secure, readOwnWrites: false });
       client.watchMember = member;
       client.groupRoute = "leader";
       return client;
@@ -1859,6 +1908,9 @@ export class ChunkClient {
       beginParameters.push(id);
       begin += ` ID $${beginParameters.length}`;
     }
+    const after = askedRequirement();
+    const readOnly = begin === "BEGIN READ ONLY";
+    let route: ChunkReadPreference | undefined;
     let conflicts = 0;
     let repeats = 0;
     // An earlier COMMIT may have applied. Its reads are out of date, so its
@@ -1893,13 +1945,14 @@ export class ChunkClient {
         chain: Promise.resolve(),
         failure: null,
         stage: "begin",
+        after,
       };
       await this.hold(tx);
       let error: unknown;
+      const chosen = route ?? (readOnly && !this.groupLease ? this.readRoute(after) : "leader");
       try {
         if (this.rawTransaction !== null) throw requestError("finish the raw transaction before starting another", "BEGIN");
-        const group = this.options.managedGroup;
-        if (group) await this.selectGroup(begin === "BEGIN READ ONLY" && !this.groupLease ? group.readPreference : "leader");
+        if (this.options.managedGroup) await this.selectGroup(chosen);
         if (id !== undefined) {
           await this.requireFeature("request_ids", "BEGIN");
           deadline ??= performance.now() + requestIdWindowMs(this.info);
@@ -1910,6 +1963,11 @@ export class ChunkClient {
       } finally {
         this.holder = null;
         this.releaseEnqueueSlot();
+      }
+      // BEGIN did not run, so `fn` has not run either.
+      if (route === undefined && tx.stage === "begin") {
+        route = this.nextRoute(error, after, chosen);
+        if (route !== undefined) continue;
       }
       if (error instanceof ChunkConflictError && conflicts < retries) {
         conflicts += 1;
@@ -3032,7 +3090,7 @@ export class ChunkClient {
   // BEGIN, COMMIT or ROLLBACK, sent while none of the attempt's statements
   // is in flight.
   private transactionStatement(tx: TransactionAttempt, statement: string, command = statement, parameters: readonly ChunkParameter[] = []): Promise<ChunkReply> {
-    const turn: SendTurn = { previous: Promise.resolve(), tx };
+    const turn: SendTurn = { previous: Promise.resolve(), tx, after: tx.after };
     return this.sendTurns.run(turn, () => this.run(statement, parameters, command));
   }
 
@@ -3331,7 +3389,7 @@ export class ChunkClient {
     try {
       return await operation();
     } catch (error) {
-      if (!(error instanceof Error) || !retryableRefusals.has(error) || this.activeOps !== 1) throw error;
+      if (turn.repeats || !(error instanceof Error) || !retryableRefusals.has(error) || this.activeOps !== 1) throw error;
       // A read refused this way needs the leader. "follower" rules that out.
       if (error instanceof ChunkInvalidArgumentError && error.reason === "not_leader" && route !== "leader") {
         if (route === "follower") throw error;
@@ -3346,7 +3404,42 @@ export class ChunkClient {
     }
   }
 
-  private enqueue<T>(operation: () => Promise<T>, exclusive = false, read = false): Promise<T> {
+  // The caller's requirement is read here: the operation can start later, when
+  // another one ends.
+  private enqueue<T>(operation: () => Promise<T>, exclusive = false, read = false, after = askedRequirement()): Promise<T> {
+    if (!read || !this.options.managedGroup || (after === undefined && !this.positions.carry)) {
+      return this.schedule(operation, exclusive, read, after);
+    }
+    const route = this.readRoute(after);
+    return this.schedule(operation, exclusive, read, after, route).catch((error: unknown) => {
+      const next = this.nextRoute(error, after, route);
+      if (next === undefined) throw error;
+      return this.schedule(operation, exclusive, read, after, next);
+    });
+  }
+
+  private readRoute(after?: ReadRequirement): ChunkReadPreference {
+    const preference = this.options.managedGroup?.readPreference ?? "leader";
+    const need = after ?? this.positions.requirement();
+    if (need?.latest) return "leader";
+    return preference !== "follower" && need !== undefined && this.positions.avoidsFollowers() ? "leader" : preference;
+  }
+
+  /** Where to run a read again that a member of the group refused before it ran. */
+  private nextRoute(error: unknown, after: ReadRequirement | undefined, route: ChunkReadPreference): ChunkReadPreference | undefined {
+    const need = after ?? this.positions.requirement();
+    const group = this.options.managedGroup;
+    const refusal = readRefusal(error);
+    if (!group || need === undefined || refusal === undefined || this.groupLease || this.rawTransaction !== null) return undefined;
+    if (refusal === "leader" || (refusal === "fenced" && need.latest)) {
+      return group.maxReconnectAttempts === 0 ? undefined : need.latest ? "leader" : route;
+    }
+    if (route === "leader" || route === "follower") return undefined;
+    if (error instanceof ChunkStatementTimeoutError) this.positions.fellBehind();
+    return "leader";
+  }
+
+  private schedule<T>(operation: () => Promise<T>, exclusive: boolean, read: boolean, after?: ReadRequirement, chosen?: ChunkReadPreference): Promise<T> {
     if (this.inCallback()) {
       return Promise.reject(
         requestError("this client is running a transaction: inside its callback use tx, or another client"),
@@ -3354,7 +3447,7 @@ export class ChunkClient {
     }
     if (this.disposed) return Promise.reject(new ChunkConnectionError("client is closed", { phase: "connect" }));
     const group = this.options.managedGroup;
-    const route = group && (read && !this.watchMember && !this.groupLease ? group.readPreference : "leader");
+    const route = group && (read && !this.watchMember && !this.groupLease ? chosen ?? group.readPreference : "leader");
     return new Promise<T>((resolve, reject) => {
       const run = () => {
         if (route && this.activeOps === 0) {
@@ -3368,7 +3461,7 @@ export class ChunkClient {
         const done = new Promise<void>((resolveTurn) => {
           release = resolveTurn;
         });
-        const turn: SendTurn = { previous: this.lastSendTurn, connection: this.connection, release };
+        const turn: SendTurn = { previous: this.lastSendTurn, connection: this.connection, release, after, repeats: chosen !== undefined };
         this.lastSendTurn = done;
         const finish = () => {
           // A local validation failure may finish before the preceding turn.
@@ -3440,6 +3533,7 @@ export class ChunkClient {
         this.openCandidate(address, async (socket, info) => {
           const hello = info.replication?.group;
           if (!info.features?.includes("quorum_failover") || hello?.state !== "bootstrapped") return false;
+          this.checkPositions(info);
           group.observeIdentity(hello, "HELLO");
           const reply = await this.handshake(socket, SHOW_GROUP, [], SHOW_GROUP);
           if (reply.type === "error") {
@@ -3585,13 +3679,37 @@ export class ChunkClient {
       const info = await this.login(socket, address, this.options.connectTimeoutMs - (performance.now() - started), probe);
       if (this.socket !== socket) throw new ChunkConnectionError("connection closed during login", { phase: "connect" });
       if (info === null) this.discardCandidate(socket);
-      else this.connectedHost = address.host;
+      else {
+        this.checkPositions(info);
+        this.connectedHost = address.host;
+      }
       return info;
     } catch (error) {
       // A login that timed out or was closed may still wait for a reply.
       this.discardCandidate(socket, error instanceof Error ? error : new Error(String(error)));
       throw error;
     }
+  }
+
+  // Refuses a member that cannot keep the promise of `readOwnWrites`, instead
+  // of serving reads that can be older.
+  private checkPositions(info: ChunkServerInfo): void {
+    if (!this.positions.carry) return;
+    if (!info.features?.includes(READ_POSITIONS) || info.notApplied?.positions !== undefined) {
+      throw new ChunkConnectionError(`the server does not support ${READ_POSITIONS}, which readOwnWrites needs`, { phase: "connect", command: "HELLO" });
+    }
+  }
+
+  // The AFTER clause of the statement about to be written. Writes and the
+  // statements of a transaction have none.
+  private afterClause(command: string, turn?: SendTurn): { clause: string; latest: boolean } {
+    const none = { clause: "", latest: false };
+    if (this.watchStarted || this.rawTransaction !== null || (turn?.tx !== undefined && command !== "BEGIN")) return none;
+    const need = turn?.after ?? this.positions.requirement();
+    const clause = afterClause(need, command, this.options.positionWaitMs);
+    if (clause === "") return none;
+    if (!this.info?.features?.includes(READ_POSITIONS)) throw requestError(`the server does not support ${READ_POSITIONS}`, command);
+    return { clause, latest: need?.latest === true };
   }
 
   private discardCandidate(socket: TransportSocket, error?: Error): void {
@@ -3674,6 +3792,7 @@ export class ChunkClient {
       parameters.push(value);
       options.push(`${name} = $${parameters.length}`);
     }
+    if (this.positions.carry && !Object.hasOwn(this.options.helloOptions, "positions")) options.push("positions = TRUE");
     if (options.length !== 0) statement += " WITH " + options.join(", ");
     reply = await this.handshake(socket, statement, parameters, "HELLO");
     if (reply.type === "error") {
@@ -3873,9 +3992,11 @@ export class ChunkClient {
     if (tx !== undefined && command === "BEGIN") {
       tx.socket = socket;
     }
+    const { clause, latest } = this.afterClause(command, turn);
+    if (clause !== "") wire = Buffer.concat([Buffer.from(clause, "utf8"), wire]);
     // A longer line, or more frames, make the server close the connection.
     if (this.info !== null) {
-      const lineBytes = Buffer.byteLength(statement, "utf8") + 2;
+      const lineBytes = Buffer.byteLength(clause + statement, "utf8") + 2;
       if (lineBytes > this.info.maxLineBytes) {
         throw requestError(`the statement takes ${lineBytes} bytes, the server takes at most ${this.info.maxLineBytes}`, command);
       }
@@ -3908,8 +4029,10 @@ export class ChunkClient {
     onConnection?.(socket, performance.now() + this.options.commandTimeoutMs);
     // Before COMMIT a transaction's statements roll back with the connection.
     const mayApply = command === "COMMIT" || (tx === undefined && this.rawTransaction === null && command !== "BEGIN");
-    const replyPromise = this.writeRequest(socket, wire, command, mayApply,
+    const write = mayApply && !isRead(command);
+    const written = this.writeRequest(socket, wire, command, mayApply,
       this.watchAreaTimer === undefined ? this.options.commandTimeoutMs : undefined, replyLimits, endsRawTransaction);
+    const replyPromise = this.positions.carry && (write || latest) ? this.positions.follow(written, write) : written;
     if (main && turn?.release !== undefined) {
       turn.release();
       turn.release = undefined;
@@ -3965,6 +4088,11 @@ export class ChunkClient {
       let reply: ChunkReply | null;
       try {
         reply = this.reader.next(this.pendingQueue[0]?.replyLimits, this.watchMessages, this.watchFeedWire);
+        if (reply !== null && this.reader.attribute !== null) {
+          const group = this.info?.replication?.group;
+          const position = positionOf(this.reader.attribute, group?.state === "bootstrapped" ? group.groupId : "");
+          if (position !== undefined) this.positions.observe(position);
+        }
       } catch (error) {
         // The stream cannot be read further.
         const socket = this.socket;

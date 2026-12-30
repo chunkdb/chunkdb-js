@@ -3,9 +3,10 @@ import {
   ChunkTimeoutError,
   isTransportError,
 } from "./errors.js";
-import { ChunkClient, kGroupLease, kPoolReusable, kPoolSchemaChanges } from "./client.js";
+import { ChunkClient, kGroupLease, kPoolReusable, kPoolSchemaChanges, kReadPositions } from "./client.js";
 import { managedGroup } from "./managed-group.js";
 import { copyAreaPageArguments } from "./area-page.js";
+import { cutAfter, ReadPositions } from "./read-positions.js";
 import { scanAllChunks, scanAllChunks3D } from "./chunk-scan.js";
 import type { ChunkWatch } from "./watch.js";
 import type { ChunkAreaSubscription } from "./area-subscription.js";
@@ -88,6 +89,7 @@ import type {
   ChunkExplain,
   ChunkPoolOptions,
   ChunkReadOptions,
+  ChunkReadPosition,
   ChunkRight,
   ChunkRow,
   ChunkScanOptions,
@@ -179,6 +181,8 @@ function toClientOptions(options: ChunkPoolOptions): ChunkClientOptions {
     pipelineDepth: options.pipelineDepth,
     pipelineBytes: options.pipelineBytes,
     table: options.table,
+    readOwnWrites: options.readOwnWrites,
+    positionWaitMs: options.positionWaitMs,
     helloOptions: options.helloOptions,
     helloOptionParameters: options.helloOptionParameters,
   };
@@ -188,6 +192,7 @@ export class ChunkPool {
   private readonly options: ResolvedPoolOptions;
   private readonly clientOptions: ChunkClientOptions;
   private readonly clients = new Set<ChunkClient>();
+  private readonly positions: ReadPositions;
   private readonly idleClients: ChunkClient[] = [];
   private readonly waiters: Waiter[] = [];
   private activeLeases = 0;
@@ -200,6 +205,7 @@ export class ChunkPool {
   constructor(options: ChunkPoolOptions) {
     this.options = resolvePoolOptions(options);
     this.clientOptions = toClientOptions(options);
+    this.positions = new ReadPositions(options.readOwnWrites === true);
   }
 
   async [kWarmPool](): Promise<this> {
@@ -287,12 +293,13 @@ export class ChunkPool {
 
   /** Executes one statement that can run on a shared connection. */
   async execute(statement: string, parameters: readonly ChunkParameter[] = []): Promise<ChunkReply> {
-    if (RAW_BACKUP_STREAM.test(statement)) throw unsupportedBackupStream();
-    if (RAW_PEER_STATEMENT.test(statement)) throw unsupportedPeerStatement();
-    if (RAW_SESSION_STATEMENT.test(statement)) {
+    const { statement: main } = cutAfter(statement);
+    if (RAW_BACKUP_STREAM.test(main)) throw unsupportedBackupStream();
+    if (RAW_PEER_STATEMENT.test(main)) throw unsupportedPeerStatement();
+    if (RAW_SESSION_STATEMENT.test(main)) {
       throw requestError("pool.execute requires a standalone statement; use a dedicated client for session statements", "EXECUTE");
     }
-    const changed = schemaChanges(statement);
+    const changed = schemaChanges(main);
     const execute = (client: ChunkClient) => client.execute(statement, parameters);
     if (changed === null) return this.withLease(execute);
     return this.tableStatement(changed === "*" ? undefined : [changed], execute);
@@ -354,6 +361,11 @@ export class ChunkPool {
   subscribeArea(table: string, options: ChunkAreaSubscriptionOptions): Promise<ChunkAreaSubscription> {
     if (this.closing) return Promise.reject(new ChunkConnectionError("pool is closing", { phase: "connect" }));
     return new ChunkClient(this.clientOptions).subscribeArea(table, options);
+  }
+
+  /** The highest position that any client of the pool has seen. See `ChunkClient.readPosition`. */
+  readPosition(): ChunkReadPosition | undefined {
+    return this.positions.last;
   }
 
   /** Forgets cached schemas on every pooled connection. */
@@ -812,6 +824,7 @@ export class ChunkPool {
   private createClient(): ChunkClient {
     const client = new ChunkClient(this.clientOptions);
     client[kPoolSchemaChanges](false);
+    client[kReadPositions](this.positions);
     this.clients.add(client);
     return client;
   }

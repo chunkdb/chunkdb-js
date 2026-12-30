@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import type { Socket } from "node:net";
-import test, { type TestContext } from "node:test";
+import test from "node:test";
 import timers from "node:timers/promises";
 
 import {
@@ -8,94 +8,11 @@ import {
   ChunkPool, ChunkProtocolError, connect, connectPool, connectUri, type ChunkClientOptions,
 } from "../src/index";
 import { FakeWorld, FEATURES } from "./area-fixture";
-import { describeReply, scramResponder, startFakeServer, watchPosition, type FakeServer } from "./fake-server";
-import { testTlsPem } from "./tls-cert";
+import { describeReply, startFakeServer, watchPosition } from "./fake-server";
+import { fast, flag, group, id, identity, index, nextTerm, refused, show, type Member } from "./group-fixture";
+import { bulk, map } from "./wire-fixtures";
 
-const bulk = (value: string) => `$${Buffer.byteLength(value)}\r\n${value}\r\n`;
-const fields = (items: Record<string, string>) => Object.entries(items).map(([key, value]) => bulk(key) + value).join("");
-const map = (items: Record<string, string>) => `%${Object.keys(items).length}\r\n` + fields(items);
-const flag = (value: boolean) => value ? "#t\r\n" : "#f\r\n";
-const id = "a".repeat(32), epoch = "e".repeat(32);
-const fast = { initialReconnectDelayMs: 1, maxReconnectDelayMs: 4, maxReconnectAttempts: 2 };
-const show = "SHOW REPLICATION GROUP";
-const refused = (reason: string) => `-ERR INVALID_ARGUMENT reason=${reason} managed write refused\r\n`;
-const nextTerm = 9007199254740993n;
-const tls = testTlsPem("ecdsa-sha384");
-type Member = "a" | "b";
-const identity = (member: Member, disk = 1) => String(disk).repeat(31) + member;
-const index = (value: number) => `:${value}\r\n`;
-type Group = {
-  leader: Member | "";
-  term: bigint;
-  legacy?: boolean;
-  fenced?: boolean;
-  modify?: (member: Member, hello: boolean, entries: Record<string, string>) => void;
-  respond?: (member: Member, line: string, socket: Socket) => string | null | undefined;
-  greet?: (member: Member) => string | undefined;
-  features?: string[];
-};
-
-async function group(t: TestContext, leader: Member | "" = "b") {
-  const state: Group = { leader, term: nextTerm };
-  const servers = {} as Record<Member, FakeServer>;
-  const uri = (member: Member) => `chunks://127.0.0.1:${servers[member].port}/`;
-  const address = (member: Member) => ({ host: "127.0.0.1", port: servers[member].port });
-  const list = (members: Member[]) => `*${members.length}\r\n` +
-    members.map((member) => map({ member_id: bulk(member), identity: bulk(identity(member)), endpoint: bulk(uri(member)) })).join("");
-  const status = (member: Member, hello: boolean) => {
-    const entries: Record<string, string> = {
-      state: bulk("bootstrapped"), group_id: bulk(id), member_id: bulk(member), identity: bulk(identity(member)),
-      genesis: bulk("b".repeat(64)), configuration_index: index(1),
-      writes_fenced: flag(member !== state.leader || !!state.fenced || !!state.legacy),
-      elections_fenced: flag(!!state.legacy),
-    };
-    if (!state.legacy) Object.assign(entries, {
-      term: `:${state.term}\r\n`, role: bulk(member === state.leader ? "leader" : "follower"),
-      leader_id: bulk(state.leader), leader_endpoint: bulk(state.leader ? uri(state.leader) : ""),
-    });
-    if (!hello) Object.assign(entries, {
-      voters: list(["a", "b"]), commit_term: ":3\r\n", commit_index: ":6\r\n",
-      ...(!state.legacy && { learners: list([]), incoming_voters: list([]), applied_index: ":6\r\n",
-        last_term: ":3\r\n", last_index: ":6\r\n", voted_for: bulk(state.leader) }),
-    });
-    state.modify?.(member, hello, entries);
-    return map(entries);
-  };
-  for (const member of ["a", "b"] as const) {
-    const logins = new WeakMap<Socket, ReturnType<typeof scramResponder>>();
-    servers[member] = await startFakeServer((request, socket) => {
-      const { line } = request;
-      const greeting = line.startsWith("HELLO") ? state.greet?.(member) : undefined;
-      if (greeting !== undefined) return greeting;
-      if (line.startsWith("HELLO")) logins.set(socket, scramResponder("bot", "secret"));
-      const login = logins.get(socket)!(request);
-      if (login !== null) {
-        if (line !== "AUTH $1" || !login.startsWith("%")) return login;
-        return login.replace(/^%(\d+)/, (_, count) => "%" + (Number(count) + 2)) + fields({
-          features: `*${2 + (state.features?.length ?? 0)}\r\n` + ["failover", "quorum_failover", ...(state.features ?? [])].map(bulk).join(""),
-          replication: map({ role: bulk("unknown"), read_only: flag(true), group: status(member, true) }),
-        });
-      }
-      const reply = state.respond?.(member, line, socket);
-      if (reply !== undefined) return reply;
-      if (line === show) return status(member, false);
-      if (line.trim().toUpperCase() === "PING") return "+PONG\r\n";
-      if (line === "DESCRIBE t") return describeReply(member === "a" ? "u8" : "u16");
-      if (line.startsWith("SET BLOCK")) return ":7\r\n";
-      if (line.startsWith("GET BLOCK")) return `*2\r\n:1\r\n:${member === "a" ? 2 : 3}\r\n`;
-      if (line === "BEGIN" || line === "UNWATCH") return "+OK\r\n";
-      return "-ERR INTERNAL unexpected statement\r\n";
-    }, tls);
-    t.after(() => servers[member].close());
-  }
-  const options: ChunkClientOptions = {
-    addresses: [address("a")], user: "bot", password: "secret", ca: tls.cert, channelBinding: "off",
-    managedGroup: { ...fast, groupId: id }, table: "t",
-  };
-  const lines = (member: Member) => servers[member].requests.map(({ line }) => line)
-    .filter((line) => !line.startsWith("HELLO") && !line.startsWith("AUTH") && line !== show);
-  return { state, options, servers, lines, address, uri, list };
-}
+const epoch = "e".repeat(32);
 
 test("one authenticated seed discovers the leader through the joint voter lists", async (t) => {
   const { state, options, servers, lines, list } = await group(t);
