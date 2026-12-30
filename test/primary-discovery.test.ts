@@ -603,7 +603,7 @@ test("mixed primary roles cannot route another table's reads, writes or raw data
       await assert.rejects(api.setBlock(0, 0, { id: 2 }, { table: "tasks" }), /configured table/);
       await assert.rejects(api.transaction((tx) => tx.getBlock(0, 0, { table: "tasks" })), /configured table/);
       for (const raw of ["GET BLOCKS(0 0)FROM tasks", "AGGREGATE AREA 0 0 TO 1 1 FROM tasks COUNT(*)",
-        "SCAN CHUNKS FROM tasks", "GET AREA 0 0 TO 1 1 FROM tasks", "SET BLOCK 0 0 IN tasks id = 2", "DESCRIBE tasks"]) {
+        "SCAN CHUNKS FROM tasks", "GET AREA 0 0 TO 1 1 FROM tasks", "explain GET AREA 0 0 TO 1 1 FROM tasks", "SET BLOCK 0 0 IN tasks id = 2", "DESCRIBE tasks"]) {
         await assert.rejects(api.execute(raw), /configured table/);
       }
     }

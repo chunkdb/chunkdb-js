@@ -15,6 +15,7 @@ Version 2 works with chunkdb 2.x servers only. The "Breaking" section lists what
 - Document the fixed-width index key limit, the prefix required for text and bytes indexes, when to restart a table-wide lookup, and when to pass `allowScan` for table-wide and rectangular queries. ([chunkdb#147](https://github.com/chunkdb/chunkdb/issues/147), [chunkdb#151](https://github.com/chunkdb/chunkdb/issues/151))
 
 ### Added
+- Report how a read by value, range or area, a scan or an aggregate will find its blocks with `explain` on clients, pools and transactions. The server must advertise `explain`. ([chunkdb#493](https://github.com/chunkdb/chunkdb/issues/493))
 - Write several tables in one transaction. `transactionWithResult` resolves the commit ID and the revision of each table. Change, chunks and replication events report `txn` and `txnTables`.
 - Give block writes, chunk writes and transactions a request `id`, so that the server applies them once. `idRetries` repeats them after a lost reply or an unknown outcome, and `showCommit` looks a result up.
 - Write areas with `setArea` and `deleteArea`, and replace several chunks with `setChunks`, each in one commit with counts and versions. A refused batch names its chunk in `ChunkVersionMismatchError.chunk`.

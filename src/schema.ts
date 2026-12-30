@@ -37,7 +37,7 @@ export function mapOf(reply: ChunkReply, command: string): Map<string, ChunkRepl
   return entries;
 }
 
-function field(entries: Map<string, ChunkReply>, key: string, command: string): ChunkReply {
+export function field(entries: Map<string, ChunkReply>, key: string, command: string): ChunkReply {
   const value = entries.get(key);
   if (value === undefined) {
     throw malformed(`no ${key}`, command);
@@ -68,7 +68,7 @@ function limitOf(reply: ChunkReply, what: string, command: string): number {
     ? Number.MAX_SAFE_INTEGER : integerOf(reply, what, command);
 }
 
-function booleanOf(reply: ChunkReply, what: string, command: string): boolean {
+export function booleanOf(reply: ChunkReply, what: string, command: string): boolean {
   if (reply.type !== "boolean") {
     throw malformed(`${what} is not a boolean`, command);
   }

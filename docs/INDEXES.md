@@ -42,6 +42,24 @@ Use `getBlocksInRange([[x0, y0], [x1, y1]], where, options)` for an inclusive re
 
 Filtered rectangles covering at most 16 chunk cells use coordinate scans. Larger filtered rectangles also scan by default. When `client.serverInfo()?.options?.block_value_lookup === true`, a larger filtered rectangle requires `allowScan: true` if no index qualifies, the selected index is unavailable, or the index plan exceeds its page bounds. Request the option with `helloOptions: { block_value_lookup: true }` or `helloOptionParameters: { block_value_lookup: Buffer.from([1]) }`. The 16-cell threshold applies to the entire rectangle even if `limit` is smaller. With either connection setting, passing `allowScan: true` for a larger rectangle allows the server to try an index and fall back to a scan. To read an unfiltered rectangle, pass `undefined` for `where` and omit `allowScan`.
 
+## Check how a read runs
+
+`client.explain` has a method for each read by value, range or area, for scans and for aggregates. It takes the arguments of the read and resolves a `ChunkReadPlan` without reading a chunk. Pools and transactions have it too. It requires the `explain` feature advertised by HELLO.
+
+```ts
+const plan = await client.explain.getBlocksByValue(where, { table: "world_js" });
+if (plan.refused) console.log(plan.reason, plan.detail);
+else console.log(plan.access, plan.index?.name, plan.residual);
+```
+
+- `access` is `index` or `scan`. `reason` and `detail` say why a read scans.
+- `index` holds the index name, column, prefix and key ranges. Integer bounds are bigints. Bounds of text, bytes and bits columns are `Buffer` values, because a prefix index can cut a text bound inside a character.
+- `residual` is the part of the condition that the ranges do not decide.
+- `allowScan` is `needed`, `not_needed` or `on_index_limit`. The last value means that the read needs `allowScan: true` only if the index has too many candidates.
+- `refused` is true if the read as written fails with `INVALID_ARGUMENT` and this `reason`.
+
+The plan describes the moment of the call. An index can appear, disappear or lag behind before the read runs. The `Raw` and `WithSchema` reads have the plan of the plain read. See [Explain a read](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/blocks/explain.md) for every field and reason.
+
 ## Inspect or drop indexes
 
 `describe(table).indexes` reports each index's `name`, `column`, `prefix` and `state`. `prefix` is the configured byte count as a bigint, or null for an index without a prefix. During an online build the state is `"building"` and the definition includes `chunksDone` and `chunksTotal`. A published index has state `"ready"`. Catalog table events expose index definitions through `event.events[i].indexes` when the table has indexes. Use `dropIndex(table, name, { ifExists: true })` to remove a definition. With MONITOR, call `showConnections()` on a separate client to read `progress.chunksDone` and `progress.chunksTotal` while an index builds.

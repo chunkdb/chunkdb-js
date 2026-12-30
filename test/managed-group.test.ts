@@ -301,6 +301,24 @@ test("prefer_follower selects a learner for read-only transactions and falls bac
   assert.deepEqual(lines("a"), ["DESCRIBE t", "SET BLOCK 1 0 IN t h = $1", "PING"]);
 });
 
+test("an explained read goes to the member that would serve the read", async (t) => {
+  const { state, options, lines } = await group(t, "a");
+  state.features = ["explain"];
+  state.respond = (_, line) => line === "COMMIT" ? "_\r\n" : !line.startsWith("EXPLAIN ") ? undefined : map({
+    statement: bulk("AGGREGATE"), table: bulk("t"), access: bulk("scan"), index: "_\r\n", residual: "_\r\n",
+    reason: bulk("statement_scans"), detail: "_\r\n", allow_scan: bulk("not_needed"), refused: flag(false),
+  });
+  const client = new ChunkClient({ ...options, managedGroup: { ...fast, readPreference: "follower" } });
+  t.after(() => client.close());
+  const statement = "EXPLAIN AGGREGATE CHUNK 0 0 FROM t COUNT(*)";
+  const plan = await client.explain.aggregate({ chunk: [0, 0] }, [{ fn: "count" }]);
+  assert.equal(plan.reason, "statement_scans");
+  await client.execute(statement);
+  assert.deepEqual([lines("a"), lines("b")], [[], [statement, statement]]);
+  await client.transaction((tx) => tx.explain.aggregate({ chunk: [0, 0] }, [{ fn: "count" }]));
+  assert.deepEqual(lines("a"), ["BEGIN", statement, "COMMIT"]);
+});
+
 test("closing a client interrupts discovery backoff", { timeout: 5000 }, async (t) => {
   const { options, lines } = await group(t, "");
   const client = new ChunkClient({ ...options, managedGroup: { initialReconnectDelayMs: 10000, maxReconnectDelayMs: 10000 } });
