@@ -1,7 +1,6 @@
 import { ChunkConnectionError, ChunkProtocolError, ChunkTimeoutError, ChunkTlsError } from "./errors.js";
 import type { ChunkReply } from "./protocol.js";
 import { parseStatus } from "./schema.js";
-import { RAW_PEER_STATEMENT } from "./statements.js";
 import { requestError } from "./values.js";
 
 /**
@@ -14,7 +13,7 @@ export function checkRoutedStatement(statement: string, command: string, table?:
   // ')', a parameter or a decimal such as 1e2 immediately before the next keyword.
   const tokens = statement.match(/'(?:''|[^'])*(?:'|$)|"(?:""|[^"])*(?:"|$)|[a-z_][a-z_0-9]*|\$\d+|-?\d(?:[\d.]|e[-+]?)*|[^ \t]/gi) ?? [];
   const verb = tokens[0]?.toUpperCase(), subject = tokens[1]?.toUpperCase();
-  if (verb === "CANCEL" || verb === "KILL" || verb === "PROMOTE" || RAW_PEER_STATEMENT.test(statement)) {
+  if (verb === "CANCEL" || verb === "KILL" || verb === "PROMOTE") {
     throw requestError(command + " requires a direct, single-address connection", command);
   }
   if (table === undefined) return;

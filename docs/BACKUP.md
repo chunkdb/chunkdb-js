@@ -71,9 +71,9 @@ Each damaged entry includes exact bigint `chunk` coordinates, the file, diagnost
 
 ## Monitor WAL archiving
 
-When the server runs with `--archive-dir` or `--archive-command`, `showStatus()` includes `archive` with its mode (`"dir"` or `"command"`), `lastSealMs`, the latest pass's `error` (null after a successful pass), `stagedBytes` awaiting shipment and the last seal revision for each listed table. Each archived table also reports `timeBoundMs` when supplied by the server. A positive value certifies commit times strictly below that Unix millisecond. Zero means the seal certifies the revision only. Timestamps, byte counts and revisions are bigint.
+When the server runs with `--archive-dir` or `--archive-command`, `showStatus()` includes `archive` with its mode (`"dir"` or `"command"`), `lastSealMs`, the latest pass's `error` (null after a successful pass), `stagedBytes` awaiting shipment and the last seal revision for each listed table. Each archived table also reports `timeBoundMs` when supplied by the server. A positive value certifies commit times strictly below that Unix millisecond. Zero means the seal certifies the revision only. `lastTxn` is the last transaction ID at that seal, or 0 before the first transaction. Every listed table has all commits through it. Timestamps, byte counts, revisions and transaction IDs are bigint.
 
-The server controls the seal interval with `--archive-interval-ms` and pruning with `--archive-retention-ms`.
+Request IDs and transactions over several tables work while archiving is on. The server controls the seal interval with `--archive-interval-ms` and pruning with `--archive-retention-ms`.
 
 ## Restore
 
