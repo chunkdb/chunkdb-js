@@ -198,6 +198,27 @@ export interface ChunkReplicationVoter {
   wantsVote?: boolean;
 }
 
+/**
+ * How far a member is with its copy of the leader's directory. The numbers are those of the present
+ * try, or of the last one while none runs.
+ */
+export interface ChunkReplicationCopy {
+  /**
+   * `waiting`: no try runs. `preparing`: the leader makes its own copy first. `copying`: the tables
+   * arrive. `installing`: the member switches to them. Later servers can report other states.
+   */
+  state: "waiting" | "preparing" | "copying" | "installing" | (string & {});
+  bytes: bigint;
+  /** Null until the leader has told it, as `totalFiles`. */
+  totalBytes: bigint | null;
+  files: bigint;
+  totalFiles: bigint | null;
+  /** The tries that failed since the member needs the copy. */
+  failedTries: number;
+  /** Milliseconds since the copy last got further than any try before, by the clock of the server. */
+  idleMs: number;
+}
+
 /** On the leader: how far another member is. */
 export interface ChunkReplicationProgress {
   memberId: string;
@@ -213,6 +234,11 @@ export interface ChunkReplicationProgress {
    */
   entryVersion?: bigint | null;
   knownFeatures?: bigint | null;
+  /**
+   * How far the member is with its copy, as it last told this leader. Null if it takes none or has not
+   * told. Absent on an earlier server.
+   */
+  copy?: ChunkReplicationCopy | null;
 }
 
 /** A change of the members that is not complete. */
@@ -277,6 +303,8 @@ export type ChunkReplicationGroup =
        */
       logEntryVersion?: bigint;
       logFeatures?: bigint;
+      /** How far this member is with a copy of the leader's directory. Null if it takes none, absent on an earlier server. */
+      copy?: ChunkReplicationCopy | null;
       /**
        * A digest of each peer secret that this member accepts, first the one that it sends. Reported only
        * to a user with ADMIN on `*`. Empty if the member cannot read its file.
