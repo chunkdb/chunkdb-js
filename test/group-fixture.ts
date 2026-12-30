@@ -25,8 +25,9 @@ export type Group = {
   respond?: (member: Member, line: string, socket: Socket) => string | null | undefined;
   greet?: (member: Member) => string | undefined;
   features?: string[];
-  /** Members that refuse the user and password, or close the connection instead of a login. */
+  /** Members that refuse the user and password, some with this reason, or close the connection instead of a login. */
   refuse?: Member[];
+  refusal?: string;
   drop?: Member[];
 };
 
@@ -75,6 +76,7 @@ export async function group(t: TestContext, leader: Member | "" = "b") {
       if (line.startsWith("HELLO") && state.drop?.includes(member)) { socket.destroy(); return null; }
       if (line.startsWith("HELLO")) logins.set(socket, scramResponder("bot", state.refuse?.includes(member) ? "another" : "secret"));
       const login = logins.get(socket)!(request);
+      if (state.refusal !== undefined && line === "AUTH $1" && state.refuse?.includes(member)) return state.refusal;
       if (login !== null) {
         if (line !== "AUTH $1" || !login.startsWith("%")) return login;
         return login.replace(/^%(\d+)/, (_, count) => "%" + (Number(count) + 2)) + fields({

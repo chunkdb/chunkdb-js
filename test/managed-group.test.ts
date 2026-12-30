@@ -5,7 +5,7 @@ import timers from "node:timers/promises";
 
 import {
   ChunkAuthError, ChunkClient, ChunkConnectionError, ChunkInvalidArgumentError, ChunkOutcomeUnknownError,
-  ChunkPool, ChunkProtocolError, connect, connectPool, connectUri, type ChunkClientOptions,
+  ChunkPool, ChunkProtocolError, ChunkRateLimitedError, connect, connectPool, connectUri, type ChunkClientOptions,
 } from "../src/index";
 import { FakeWorld, FEATURES } from "./area-fixture";
 import { describeReply, startFakeServer, watchPosition, type FakeServer } from "./fake-server";
@@ -89,6 +89,7 @@ for (const waiting of ["waiting", "joining", "later_state"]) {
 }
 
 const asked = (server: FakeServer) => server.requests.filter(({ line }) => line.startsWith("HELLO")).length;
+const withoutUsers = "-ERR AUTH_FAILED reason=no_group_users this server has no users of the group yet; use another member\r\n";
 const wrongPassword = (error: unknown) => error instanceof ChunkAuthError && error.serverCode === "AUTH_FAILED";
 
 // The server ends the connection of the client while a statement waits.
@@ -161,7 +162,7 @@ test("a client that has worked with a group goes on when members refuse its logi
   // The old leader comes back with an empty directory.
   await lose(state, client);
   forget();
-  Object.assign(state, { leader: "a", term: state.term + 1n, refuse: ["b"] });
+  Object.assign(state, { leader: "a", term: state.term + 1n, refuse: ["b"], refusal: withoutUsers });
   assert.equal(await client.ping(), "PONG");
   assert.deepEqual([servers.b, joiner].map(asked), [1, 0]);
 
@@ -169,14 +170,93 @@ test("a client that has worked with a group goes on when members refuse its logi
   await lose(state, client);
   forget();
   Object.assign(state, { refuse: [], drop: ["a", "b"] });
-  await assert.rejects(client.ping(), (error) => error instanceof ChunkConnectionError);
-  assert.ok(asked(servers.a) > 1 && asked(joiner) === 1, String([servers.a, joiner].map(asked)));
+  await assert.rejects(client.ping(), (error) => error instanceof ChunkConnectionError && error.message.includes(`127.0.0.1:${joiner.port}: `) &&
+    error.message.includes("this server has no users of the group yet"));
+  assert.ok(asked(servers.a) > 1 && asked(joiner) <= 1, String([servers.a, joiner].map(asked)));
+});
 
-  // The password has changed.
-  Object.assign(state, { refuse: ["a", "b"], drop: [] });
-  forget();
-  await assert.rejects(client.ping(), wrongPassword);
-  assert.deepEqual([servers.a, servers.b, joiner].map(asked), [1, 1, 1]);
+// A member that took the login refuses it now. That is told at once, also while
+// another member is down, and no server gets the login again and again.
+test("a changed password is told while a member is down", { timeout: 20_000 }, async (t) => {
+  const { state, options, servers, address } = await group(t, "a");
+  const slot = "e".repeat(32);
+  let stream: Socket | undefined;
+  state.respond = (_, line, socket) => {
+    if (!line.startsWith("WATCH")) return undefined;
+    stream = socket;
+    return watchPosition(slot, 0);
+  };
+  const client = new ChunkClient({ ...options, addresses: [address("a"), address("b")] });
+  t.after(() => client.close());
+  const watch = await client.watchResumable("t", { slot: "consumer", initialReconnectDelayMs: 1, maxReconnectDelayMs: 4 });
+  t.after(() => watch.close().catch(() => {}));
+  assert.equal(await client.ping(), "PONG");
+  await lose(state, client);
+  for (const server of [servers.a, servers.b]) server.requests.length = 0;
+  Object.assign(state, { refuse: ["a"], drop: ["b"] });
+  stream!.destroy();
+  await assert.rejects(watch.next(), wrongPassword);
+  for (let call = 0; call < 20; call++) await assert.rejects(client.ping(), wrongPassword);
+  assert.ok(asked(servers.a) >= 1 && asked(servers.a) <= 2, String(asked(servers.a)));
+});
+
+for (const works of [true, false]) {
+  test(`every connection of a pool uses the answer of ${works ? "a joining member" : "a wrong password"} that one of them has got`, { timeout: 20_000 }, async (t) => {
+    const { state, options, servers, address, joining } = await group(t);
+    const joiner = await joining(false);
+    if (!works) state.refuse = ["a", "b"];
+    const pool = new ChunkPool({ ...options, addresses: [{ host: "127.0.0.1", port: joiner.port }, address("a"), address("b")], maxConnections: 50 });
+    t.after(() => pool.close());
+    let held = 0, release!: () => void;
+    const all = new Promise<void>((resolve) => { release = resolve; });
+    const results = await Promise.allSettled(Array.from({ length: 50 }, () => pool.withClient(async (client) => {
+      try {
+        await client.ping();
+      } finally {
+        if (++held === 50) release();
+      }
+      await all; // Each of them holds a connection of its own.
+    })));
+    assert.ok(results.every((result) => works ? result.status === "fulfilled" : result.status === "rejected" && wrongPassword(result.reason)));
+    assert.deepEqual([joiner, ...works ? [] : [servers.a, servers.b]].map(asked), works ? [1] : [1, 1, 1]);
+  });
+}
+
+// It can take a user of its own, for example the first administrator.
+for (const kind of ["waiting", "joining"]) {
+  test(`the login at a ${kind} server says nothing about the members`, async (t) => {
+    const { state, options, servers, address } = await group(t);
+    // Here b waits or joins, and a is the member.
+    state.refuse = ["a"];
+    state.modify = (member, _, entries) => {
+      if (member === "b") Object.assign(entries, kind === "waiting" ? { state: bulk(kind) } : { role: bulk(kind), writes_fenced: flag(true), leader_id: bulk("a") });
+    };
+    const client = new ChunkClient({ ...options, addresses: [address("b"), address("a")] });
+    t.after(() => client.close());
+    await assert.rejects(client.ping(), wrongPassword);
+    assert.equal(asked(servers.a), 1);
+  });
+}
+
+test("a member that has joined and leads meanwhile is asked again at once", async (t) => {
+  const { state, options, servers, address } = await group(t, "a");
+  Object.assign(state, { refuse: ["b"], refusal: withoutUsers });
+  const client = new ChunkClient({ ...options, addresses: [address("b"), address("a")] });
+  t.after(() => client.close());
+  assert.equal(await client.ping(), "PONG");
+  assert.equal(asked(servers.b), 1);
+  await lose(state, client);
+  Object.assign(state, { leader: "b", term: state.term + 1n, refuse: [] });
+  assert.equal(await client.setBlock(1, 0, { h: 1 }), 7n);
+  assert.ok(asked(servers.b) > 1);
+});
+
+test("a login that every server bans is told as a ban", async (t) => {
+  const { state, options, address } = await group(t);
+  Object.assign(state, { refuse: ["a", "b"], refusal: "-ERR RATE_LIMITED reason=auth_ban retry_after_ms=1 the address is banned\r\n" });
+  const client = new ChunkClient({ ...options, addresses: [address("a"), address("b")] });
+  t.after(() => client.close());
+  await assert.rejects(client.ping(), (error) => error instanceof ChunkRateLimitedError && error.reason === "auth_ban");
 });
 
 test("the fields that earlier servers sent change nothing", async (t) => {
