@@ -50,12 +50,13 @@ import { captureAreaPage, decodeAreaPage, rawAreaReplyOptions, type AreaPageRequ
 import { parseSectionedForm } from "./chunk-sections.js";
 import { checkRoutedStatement, statusShowsPrimary, unavailableEndpoint } from "./primary-discovery.js";
 import { LEADER_REFUSALS, managedGroup, SHOW_GROUP, type ManagedGroup } from "./managed-group.js";
-import { decodeChunkScanPage, scanAllChunks, scanAllChunks3D } from "./chunk-scan.js";
+import { decodeChunkScanPage, kScanForms, scanAllChunks, scanAllChunks3D, type ChunkScanFormEntry } from "./chunk-scan.js";
 import { BLOCK_LOOKUP, blockLookupOptions, blockRangeRequest, blockBounds, blockPointClause, blockPointsClause, decodeBlockLookup, decodeBlockPoints, decodeBlockRead } from "./block-lookup.js";
 import { ChunkExpr, encodeArgs, whereClause } from "./conditions.js";
 import { EXPLAIN, ExplainedRead, parseReadPlan } from "./explain.js";
 import { countParameters, encodeStatement, isWatchPushKind, MAX_WATCH_MESSAGE_BYTES, ReplyReader, type ChunkParameter, type ChunkReply, type ErrorReply, type PushReply, type ReplyLimits } from "./protocol.js";
-import { filterClause, ChunkWatch, kWatchAck, kWatchArea, kWatchPause, kWatchSibling, kWatchStream } from "./watch.js";
+import { filterClause, ChunkWatch, kWatchAck, kWatchArea, kWatchPause, kWatchPeer, kWatchSibling, kWatchStream } from "./watch.js";
+import { ChunkAreaSubscription } from "./area-subscription.js";
 import { frameHead, replicationFrame } from "./replication.js";
 import { idRetriesOf, isUnknownOutcome, refusesNewId, repeatable, repeatPause, requestIdBytes, requestIdWindowMs } from "./request-id.js";
 import { ChunkResumableWatch } from "./resumable-watch.js";
@@ -206,6 +207,7 @@ import type {
   ChunkResumableReplicationWatchOptions,
   ChunkResumableWatchOptions,
   ChunkResumableWatchPositionOptions,
+  ChunkAreaSubscriptionOptions,
   ParsedChunkUri,
 } from "./types.js";
 import {
@@ -218,6 +220,7 @@ import {
   encodeParameter,
   formatColumnType,
   formatLiteral,
+  isName,
   parseColumnType,
   requestError,
   valueFromReply,
@@ -398,9 +401,8 @@ function resolveOptions(options: ChunkClientOptions = {}): ResolvedOptions {
   if (user === "" && password !== "") {
     throw new ChunkConnectionError("a password needs a user; set the user option, or use the form chunk://user:password@host:4242/table", { phase: "connect" });
   }
-  if (user !== "") {
-    checkName(user, "a user name");
-  }
+  // The user and the table of a URI can hold a part of a mistyped password.
+  if (user !== "" && !isName(user)) throw requestError("a user name must match [a-z_][a-z0-9_]*");
   const verifierIterations = options.verifierIterations ?? MIN_SCRAM_ITERATIONS;
   if (!Number.isSafeInteger(verifierIterations) || verifierIterations < MIN_SCRAM_ITERATIONS) {
     throw new TypeError(`verifierIterations must be an integer of at least ${MIN_SCRAM_ITERATIONS}`);
@@ -416,8 +418,9 @@ function resolveOptions(options: ChunkClientOptions = {}): ResolvedOptions {
   if (channelBinding === "require" && user === "") {
     throw new ChunkConnectionError('channelBinding "require" needs a user: only a login with a user can be bound', { phase: "connect" });
   }
-  const named =
-    options.table !== undefined && options.table !== "" ? options.table : tableFromUriPath(parsed?.path ?? "/");
+  const fromUri = options.table === undefined || options.table === "";
+  const named = fromUri ? tableFromUriPath(parsed?.path ?? "/") : options.table!;
+  if (fromUri && named !== null && !isName(named)) throw requestError("the table in the chunk URI path must match [a-z_][a-z0-9_]*");
   const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_TIMEOUT_MS;
   if (discovery !== undefined) {
     if (!group && named === null) throw new ChunkConnectionError("several addresses require a table in the URI path or table option", { phase: "connect" });
@@ -852,6 +855,8 @@ export class ChunkClient {
   private watchFeedWire = false;
   private unconfirmedWatchAcks = 0;
   private watchAreaReply: ((reply: ChunkReply) => void) | null = null;
+  // Set while a patient WATCH AREA counts its own time.
+  private watchAreaTimer?: NodeJS.Timeout;
   private watchFailure: ((error: Error) => void) | null = null;
   private watchPaused = false;
   private watchStarted = false;
@@ -905,7 +910,7 @@ export class ChunkClient {
     // Refused before connecting: a login without a password always fails.
     if (this.options.user !== "" && this.options.password === "") {
       throw new ChunkConnectionError(
-        `the connection names user ${this.options.user} without a password; use chunk://${this.options.user}:PASSWORD@host:4242/ or the password option`,
+        "the connection names a user without a password; use chunk://USER:PASSWORD@host:4242/ or the password option",
         { phase: "connect" },
       );
     }
@@ -1094,6 +1099,15 @@ export class ChunkClient {
     return ChunkResumableWatch.open(this.watchFactory(table), table, options, "table", this.options.addresses !== undefined);
   }
 
+  /**
+   * Loads the chunks of an area and follows their changes on dedicated
+   * connections. The area can move. Close the subscription separately.
+   */
+  subscribeArea(table: string, options: ChunkAreaSubscriptionOptions): Promise<ChunkAreaSubscription> {
+    if (this.disposed) return Promise.reject(new ChunkConnectionError("client is closed", { phase: "connect" }));
+    return ChunkAreaSubscription.open(() => this.watchFactory(table), table, options, this.options.addresses !== undefined);
+  }
+
   private watchFactory(table = this.options.table): () => ChunkClient {
     // The stream, any later schema lookups and all resume attempts belong
     // to one member. Slot positions and catalog views can be member-local.
@@ -1106,6 +1120,13 @@ export class ChunkClient {
       client.groupRoute = "leader";
       return client;
     };
+  }
+
+  /** @internal The group member, or the address, that an open connection reached. */
+  [kWatchPeer](): string | undefined {
+    const host = this.socket?.remoteAddress, group = this.info?.replication?.group;
+    if (!host) return undefined;
+    return group?.state === "bootstrapped" ? group.identity : `${host}:${this.socket!.remotePort}`;
   }
 
   /** @internal Verify watch metadata on the selected server, preserving its TLS identity. */
@@ -1166,15 +1187,34 @@ export class ChunkClient {
   }
 
   /** @internal Registers the cut in wire order, before further pushes are parsed. */
-  [kWatchArea](statement: string, receive: (reply: ChunkReply) => void): Promise<void> {
+  [kWatchArea](statement: string, receive: (reply: ChunkReply) => void, patient = false): Promise<void> {
     return this.enqueue(async () => {
       this.watchAreaReply = receive;
+      const timer = patient ? this.timeWatchArea() : undefined;
+      this.watchAreaTimer = timer;
       try {
         await this.run(statement, [], "WATCH AREA");
       } finally {
+        clearInterval(timer);
+        this.watchAreaTimer = undefined;
         this.watchAreaReply = null;
       }
     }, true);
+  }
+
+  // The reply follows the pushes of the old areas. While a slow consumer has
+  // paused the reader, the server is not late, so that time does not count.
+  private timeWatchArea(): NodeJS.Timeout {
+    const timeoutMs = this.options.commandTimeoutMs, tick = Math.max(1, Math.min(100, timeoutMs / 20));
+    let left = timeoutMs;
+    return setInterval(() => {
+      const socket = this.socket;
+      if (this.watchPaused || socket === null) return;
+      left -= tick;
+      if (left > 0) return;
+      this.clearConnectionState(new ChunkTimeoutError(`WATCH AREA command timeout after ${timeoutMs}ms`, { phase: "timeout", command: "WATCH AREA" }));
+      socket.destroy();
+    }, tick);
   }
 
   /** @internal */
@@ -1943,7 +1983,17 @@ export class ChunkClient {
     return scanAllChunks3D(this, options);
   }
 
-  private async scanChunksDataOp(options: Omit<ChunkScanOptions2D | ChunkScanOptions3D, "after">, dims: 2 | 3, after: readonly bigint[] | undefined): Promise<ChunkScanPage3D> {
+  /** @internal A page with the encoded forms, and the layout that they follow. */
+  [kScanForms](options: Omit<ChunkScanOptions2D | ChunkScanOptions3D, "after">, dims: 2 | 3, after?: readonly bigint[]): Promise<{ page: Omit<ChunkScanPage3D, "chunks"> & { chunks: ChunkScanFormEntry[] }; layout: TableLayout }> {
+    return this.enqueueRead(async () => {
+      const raw: { layout?: TableLayout } = {};
+      const page = await this.scanChunksDataOp(options, dims, after, raw);
+      return { page, layout: raw.layout! };
+    });
+  }
+
+  private async scanChunksDataOp(options: Omit<ChunkScanOptions2D | ChunkScanOptions3D, "after">, dims: 2 | 3, after: readonly bigint[] | undefined,
+    raw?: { layout?: TableLayout }): Promise<ChunkScanPage3D> {
     const command = "SCAN CHUNKS", table = this.tableOf(options);
     if (options.area !== undefined && options.blocks !== undefined) throw requestError("AREA and BLOCKS exclude each other", command);
     const filtered = options.where !== undefined || options.blocks !== undefined;
@@ -1968,7 +2018,8 @@ export class ChunkClient {
       statement += filter;
       if (options.withData) statement += ` WITH DATA${columnsClause(options.columns ?? [])}`;
       const reply = await this.run(statement, encodeArgs(layout, options.where?.args, command), command);
-      return decodeChunkScanPage(layout, reply, { dims, after, since: options.since, limit: options.limit, withData: options.withData === true, epoch, indexes, filtered });
+      if (raw !== undefined) raw.layout = layout;
+      return decodeChunkScanPage(layout, reply, { dims, after, since: options.since, limit: options.limit, withData: options.withData === true, epoch, indexes, filtered, raw: raw !== undefined });
     });
   }
 
@@ -3843,8 +3894,8 @@ export class ChunkClient {
     onConnection?.(socket, performance.now() + this.options.commandTimeoutMs);
     // Before COMMIT a transaction's statements roll back with the connection.
     const mayApply = command === "COMMIT" || (tx === undefined && this.rawTransaction === null && command !== "BEGIN");
-    const replyPromise = this.writeRequest(socket, wire, command, mayApply, this.options.commandTimeoutMs,
-      replyLimits, endsRawTransaction);
+    const replyPromise = this.writeRequest(socket, wire, command, mayApply,
+      this.watchAreaTimer === undefined ? this.options.commandTimeoutMs : undefined, replyLimits, endsRawTransaction);
     if (main && turn?.release !== undefined) {
       turn.release();
       turn.release = undefined;
@@ -4193,7 +4244,7 @@ export async function connect(options: ChunkClientOptions = {}): Promise<ChunkCl
 export async function connectUri(uri: string, overrides: Partial<ChunkClientOptions> = {}): Promise<ChunkClient> {
   if (typeof uri !== "string" || uri === "") {
     throw new ChunkConnectionError(
-      `connectUri needs a chunk URI, got ${uri === "" ? "an empty string" : String(uri)}; check the variable or setting that holds it, for example chunk://user:password@host:4242/table`,
+      `connectUri needs a chunk URI, got ${uri === "" ? "an empty string" : uri === null ? "null" : typeof uri}; check the variable or setting that holds it, for example chunk://user:password@host:4242/table`,
       { phase: "connect" },
     );
   }

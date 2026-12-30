@@ -1,6 +1,7 @@
 import type { ChunkReply } from "./protocol.js";
 import type { ChunkBits } from "./values.js";
 import type { ChunkExpr } from "./conditions.js";
+import type { ChunkAreaChunk } from "./area-subscription.js";
 
 export type ChunkScheme = "chunk" | "chunks";
 
@@ -411,6 +412,68 @@ export interface ChunkResumableWatchPositionOptions extends ChunkWatchPositionOp
 }
 
 export interface ChunkResumableWatchOptions extends ChunkWatchOptions, ChunkResumableWatchPositionOptions {}
+
+/** The area of a subscription, in one of the four fields, and its limits. */
+export interface ChunkAreaSubscriptionOptions extends ChunkWatchAreas, Omit<ChunkResumableWatchPositionOptions, "after"> {
+  /** Block columns in the requested order; chunk metadata remains complete. */
+  columns?: readonly string[];
+  /** Encoded bytes of the cached chunks, plus 256 bytes for each. Default 256 MiB. */
+  maxCacheBytes?: number;
+  /** Chunks per page while loading, 1 to 1024. Default 256. */
+  pageSize?: number;
+  /** Ends the call while the area is loading. It has no effect on the open subscription. */
+  signal?: AbortSignal;
+}
+
+/** Exact chunk coordinates; `cz` is present for three-dimensional tables. */
+export interface ChunkAreaCoord { cx: bigint; cy: bigint; cz?: bigint }
+
+/** Chunks that the area gained: after a move, or again after a reset. */
+export interface ChunkAreaLoadEvent {
+  kind: "load";
+  position: ChunkPosition;
+  chunks: ChunkAreaChunk[];
+  /** True when no chunk of the area remains to be loaded. */
+  complete: boolean;
+}
+
+/** A null chunk means that the server has no data for it any more. */
+export interface ChunkAreaChange extends ChunkAreaCoord { version: bigint; chunk: ChunkAreaChunk | null }
+
+/** One or more commits after the chunks were loaded. The fields of the commit are those of ChunkChunksEvent. */
+export interface ChunkAreaChangeEvent {
+  kind: "change";
+  position: ChunkPosition;
+  commitTimeMs: bigint;
+  user: string | null;
+  tag: Buffer | null;
+  txn: bigint | null;
+  chunks: ChunkAreaChange[];
+}
+
+/** The subscription now covers `areas`. It dropped the `released` chunks and loads the new ones next. */
+export interface ChunkAreaMoveEvent {
+  kind: "move";
+  position: ChunkPosition;
+  areas: ChunkWatchAreas;
+  released: ChunkAreaCoord[];
+}
+
+/**
+ * The cache is empty and loads again. `resync`: the server cannot send the
+ * missed changes. `epoch`: the table was replaced. `schema`: its columns
+ * changed. `server`: the connection reached another server or group member.
+ */
+export interface ChunkAreaResetEvent {
+  kind: "reset";
+  position: ChunkPosition;
+  reason: "resync" | "epoch" | "schema" | "server";
+}
+
+/** The feed passed `position` without a change to a cached chunk. */
+export interface ChunkAreaProgressEvent { kind: "progress"; position: ChunkPosition }
+
+export type ChunkAreaEvent = ChunkAreaLoadEvent | ChunkAreaChangeEvent | ChunkAreaMoveEvent | ChunkAreaResetEvent | ChunkAreaProgressEvent;
 
 export interface ChunkResumableReplicationWatchOptions extends ChunkReplicationWatchOptions, ChunkResumableWatchPositionOptions {}
 
