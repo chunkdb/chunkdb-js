@@ -217,7 +217,7 @@ test("pool.execute rejects session and streaming statements before acquiring a c
   const pool = new ChunkPool({ port: server.port, maxConnections: 1 });
   try {
     for (const statement of ["BEGIN", " \tbegin read only", "COMMIT", "ROLLBACK", "WATCH t",
-      "WATCH CATALOG", "UNWATCH", "ACK 1", "HELLO 3", "AUTH $1", " replication\tHello 'g' 'm' 'a' $1", "REPLICATION FETCH SNAPSHOT 1 6"]) {
+      "WATCH CATALOG", "UNWATCH", "ACK 1", "HELLO 3", "AUTH $1"]) {
       await assert.rejects(pool.execute(statement), (error: unknown) => error instanceof ChunkProtocolError &&
         error.phase === "request");
     }
@@ -227,19 +227,23 @@ test("pool.execute rejects session and streaming statements before acquiring a c
   } finally { await pool.close(); await server.close(); }
 });
 
-test("a lease cannot reserve a peer connection, even with schema privileges", async () => {
+test("clients and pools refuse the statements between group members before sending", async () => {
   const server = await startFakeServer(({ line }) => line === "HELLO 3" ? FAKE_HELLO : "+PONG\r\n");
   const pool = new ChunkPool({ port: server.port, maxConnections: 1 });
+  const client = new ChunkClient({ port: server.port });
   try {
-    for (const schemaChanges of [false, true]) {
-      await pool.withClient(async (client) => {
-        await assert.rejects(client.execute("REPLICATION HELLO 'g' 'm' 'a' $1", [Buffer.alloc(1)]), /dedicated client/);
-        await assert.rejects(client.execute("replication\tfetch snapshot 1 6 OFFSET 3"), /dedicated client/);
-      }, { schemaChanges });
-      assert.equal(await pool.ping(), "PONG");
+    for (const statement of [" replication\tHello 'g' 'm' 'a' $1", "REPLICATION FETCH SNAPSHOT 1 6", "REPLICATION FETCH TREE 'd'",
+      "REPLICATION VOTE 'i' 1 0 0 'p'", "REPLICATION APPEND 'i' 1 0 0 'p' 0"]) {
+      const refused = (error: unknown) => error instanceof ChunkProtocolError && error.phase === "request" &&
+        /statements between group members are not available in this client/.test(error.message);
+      await assert.rejects(client.execute(statement), refused);
+      await assert.rejects(pool.execute(statement), refused);
     }
-    assert.deepEqual(server.requests.map(({ line }) => line), ["HELLO 3", "PING", "PING"]);
-  } finally { await pool.close(); await server.close(); }
+    assert.equal(server.connections, 0);
+    await client.execute("SHOW REPLICATION GROUP");
+    await pool.execute("ALTER REPLICATION GROUP ADD MEMBER 'd'");
+    assert.equal(server.connections, 2);
+  } finally { await client.close(); await pool.close(); await server.close(); }
 });
 
 for (const fail of [false, true]) test("pool retires a raw BEGIN on callback " + (fail ? "failure" : "return"), async () => {
@@ -667,42 +671,4 @@ test("ChunkClient clears stale buffered data after forced disconnect and can rec
       });
     });
   }
-});
-
-test("raw peer admission and fragments stay on one dedicated connection and close releases it", async () => {
-  const hello = "REPLICATION HELLO 'g' 'identity' 'genesis' $1", member = Buffer.from("member record");
-  let peer: Socket | undefined;
-  let admitted = 0;
-  const server = await startFakeServer(({ line, frames }, socket) => {
-    if (line === "HELLO 3") return FAKE_HELLO;
-    if (line === hello) {
-      assert.deepEqual(frames, [member]);
-      if (peer) return "-ERR INVALID_ARGUMENT reason=duplicate_peer already admitted\r\n";
-      peer = socket;
-      admitted++;
-      socket.on("end", () => { peer = undefined; });
-      return "+OK\r\n";
-    }
-    if (line.startsWith("REPLICATION FETCH")) {
-      assert.equal(socket, peer);
-      return "+OK\r\n";
-    }
-    assert.notEqual(socket, peer);
-    return "+PONG\r\n";
-  });
-  const pool = new ChunkPool({ port: server.port, maxConnections: 1 });
-  try {
-    for (let i = 0; i < 2; i++) {
-      const client = new ChunkClient({ port: server.port });
-      try {
-        await client.execute(hello, [member]);
-        await client.execute("REPLICATION FETCH SNAPSHOT 1 6");
-        await client.execute("REPLICATION FETCH SNAPSHOT 1 6 OFFSET 32768");
-        await assert.rejects(pool.withClient((lease) => lease.execute(hello, [member])), /dedicated client/);
-        assert.equal(await pool.ping(), "PONG");
-      } finally { await client.close(); }
-    }
-    assert.equal(admitted, 2);
-    assert.equal(server.connections, 3);
-  } finally { await pool.close(); await server.close(); }
 });

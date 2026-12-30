@@ -81,6 +81,7 @@ import {
   revisionOf,
   schemaChanges,
   unsupportedBackupStream,
+  unsupportedPeerStatement,
   userLimitsClause,
 } from "./statements.js";
 import {
@@ -955,8 +956,7 @@ export class ChunkClient {
    */
   execute(statement: string, parameters: readonly ChunkParameter[] = []): Promise<ChunkReply> {
     if (RAW_BACKUP_STREAM.test(statement)) return Promise.reject(unsupportedBackupStream());
-    const peer = RAW_PEER_STATEMENT.test(statement);
-    if (peer && this.poolLease !== null) return Promise.reject(requestError("replication peers require a dedicated client", commandOf(statement)));
+    if (RAW_PEER_STATEMENT.test(statement)) return Promise.reject(unsupportedPeerStatement());
     const changed = schemaChanges(statement);
     if (changed !== null && this.poolLease === "shared") return Promise.reject(this.schemaLeaseError(commandOf(statement)));
     return this.enqueue(async () => {
@@ -966,7 +966,7 @@ export class ChunkClient {
       } finally {
         if (changed !== null) this.clearSchemaCache(changed === "*" ? undefined : changed);
       }
-    }, changed !== null || peer || RAW_SESSION_STATEMENT.test(statement) || RAW_KILL.test(statement), RAW_GROUP_READ.test(statement));
+    }, changed !== null || RAW_SESSION_STATEMENT.test(statement) || RAW_KILL.test(statement), RAW_GROUP_READ.test(statement));
   }
 
   /** @internal The pool reserves schema mutations for its exclusive lease. */

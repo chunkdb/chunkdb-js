@@ -13,7 +13,7 @@ import { ChunkRowMapper, kRowLayout, type ChunkRowDescription } from "./row-mapp
 import type { ChunkParameter, ChunkReply } from "./protocol.js";
 import type { TableLayout } from "./schema.js";
 import type { ChunkExpr } from "./conditions.js";
-import { RAW_BACKUP_STREAM, RAW_PEER_STATEMENT, RAW_SESSION_STATEMENT, schemaChanges, unsupportedBackupStream } from "./statements.js";
+import { RAW_BACKUP_STREAM, RAW_PEER_STATEMENT, RAW_SESSION_STATEMENT, schemaChanges, unsupportedBackupStream, unsupportedPeerStatement } from "./statements.js";
 import { requestError } from "./values.js";
 import type {
   ChunkAggregateFunction,
@@ -283,7 +283,8 @@ export class ChunkPool {
   /** Executes one statement that can run on a shared connection. */
   async execute(statement: string, parameters: readonly ChunkParameter[] = []): Promise<ChunkReply> {
     if (RAW_BACKUP_STREAM.test(statement)) throw unsupportedBackupStream();
-    if (RAW_SESSION_STATEMENT.test(statement) || RAW_PEER_STATEMENT.test(statement)) {
+    if (RAW_PEER_STATEMENT.test(statement)) throw unsupportedPeerStatement();
+    if (RAW_SESSION_STATEMENT.test(statement)) {
       throw requestError("pool.execute requires a standalone statement; use a dedicated client for session statements", "EXECUTE");
     }
     const changed = schemaChanges(statement);
