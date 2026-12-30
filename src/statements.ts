@@ -1,3 +1,4 @@
+import { withinClause } from "./area-page.js";
 import { blockBounds } from "./block-lookup.js";
 import { ChunkProtocolError } from "./errors.js";
 import type { ChunkReply } from "./protocol.js";
@@ -70,12 +71,12 @@ export function aggregateSelector(selector: ChunkAggregateSelector, command = AG
     const radius = checkInt64Coordinate(selector.radius, "radius");
     if (radius < 0n) throw requestError("radius must be non-negative", command);
     const center = "cz" in selector ? [selector.cx, selector.cy, selector.cz] : [selector.cx, selector.cy];
-    return `AREA AROUND ${point(center, ["cx", "cy", "cz"])} RADIUS ${radius}`;
+    return `AREA AROUND ${point(center, ["cx", "cy", "cz"])} RADIUS ${radius}${withinClause(selector, center.length, command)}`;
   }
   const [from, to] = "cz0" in selector
     ? [[selector.cx0, selector.cy0, selector.cz0], [selector.cx1, selector.cy1, selector.cz1]]
     : [[selector.cx0, selector.cy0], [selector.cx1, selector.cy1]];
-  return `AREA ${point(from, ["cx0", "cy0", "cz0"])} TO ${point(to, ["cx1", "cy1", "cz1"])}`;
+  return `AREA ${point(from, ["cx0", "cy0", "cz0"])} TO ${point(to, ["cx1", "cy1", "cz1"])}${withinClause(selector, from.length, command)}`;
 }
 
 /** The function list of an AGGREGATE statement. */
