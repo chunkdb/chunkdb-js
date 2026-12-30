@@ -25,6 +25,7 @@ A chunk version identifies committed state and orders writes within the same tab
 | `setChunkBlocks(chunk, edits, batchWriteOptions?)` | [Apply several block edits in one chunk](VALUES.md#edit-several-blocks-in-one-chunk) |
 | `setChunkMetadata(cx, cy, values, writeOptions?)` | update named chunk metadata |
 | `setArea(selector, values, areaWriteOptions?)`, `deleteArea(selector, areaWriteOptions?)` | [Write an area in one commit](VALUES.md#write-an-area). Resolves `ChunkAreaWriteResult`: `{ chunks, blocks, versions, rows? }` |
+| `copyArea(selector, at, { from?, into?, clearAbsent?, where?, returning?, tag? }?)`, `moveArea(selector, at, { table?, clearAbsent?, where?, returning?, tag? }?)` | [Copy or move an area in one commit](VALUES.md#copy-or-move-an-area). Resolves `ChunkAreaWriteResult` for the target table |
 | `setChunks(chunks, { table?, tag? }?)` | [Replace whole chunks in one commit](VALUES.md#write-an-area), each with an optional `ifVersion` or `ifAbsent` |
 | `getChunkRaw(cx, cy, readOptions?)` | `Buffer` or `null` |
 | `setChunkRaw(cx, cy, form, writeOptions?)` | written chunk version |

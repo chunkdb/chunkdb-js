@@ -1045,6 +1045,32 @@ export interface ChunkAreaWriteOptions extends ChunkTableOption {
   tag?: Uint8Array;
 }
 
+interface AreaPlacementOptions {
+  /**
+   * Delete the target block of each absent block of the selection. Without
+   * it, an absent block leaves its target position alone.
+   */
+  clearAbsent?: boolean;
+  /**
+   * The present blocks to take. `where.args` have the column types of the
+   * source table. `clearAbsent` keeps the target of a block that this refuses.
+   */
+  where?: ChunkCondition;
+  /** Return the changed blocks at their target positions: after the write, or before it with `old`. */
+  returning?: { old?: boolean; columns?: readonly string[] };
+  /** Commit tag as up to 256 bytes. */
+  tag?: Uint8Array;
+}
+
+/** Options of `copyArea`. `from` and `into` name the tables. Each defaults to the client's table. */
+export interface ChunkAreaCopyOptions extends AreaPlacementOptions {
+  from?: string;
+  into?: string;
+}
+
+/** Options of `moveArea`. */
+export interface ChunkAreaMoveOptions extends AreaPlacementOptions, ChunkTableOption {}
+
 /** One whole chunk for `setChunks`: a state, or a full chunk form. */
 export type ChunkReplacement = { chunk: ChunkBlockPoint; ifVersion?: bigint; ifAbsent?: boolean } & (
   | { state: ChunkStateInput; form?: undefined }
@@ -1220,6 +1246,8 @@ export interface ChunkCommitRecord {
 export interface ChunkTransaction {
   setArea(selector: ChunkAreaWriteSelector, values: Readonly<Record<string, ChunkValue | ChunkExpr>>, options?: ChunkAreaWriteOptions): Promise<ChunkAreaWriteResult>;
   deleteArea(selector: ChunkAreaWriteSelector, options?: ChunkAreaWriteOptions): Promise<ChunkAreaWriteResult>;
+  copyArea(selector: ChunkAreaWriteSelector, at: ChunkBlockPoint, options?: ChunkAreaCopyOptions): Promise<ChunkAreaWriteResult>;
+  moveArea(selector: ChunkAreaWriteSelector, at: ChunkBlockPoint, options?: ChunkAreaMoveOptions): Promise<ChunkAreaWriteResult>;
   setChunks(chunks: readonly ChunkReplacement[], options?: ChunkReplaceOptions): Promise<ChunkAreaWriteResult>;
   setChunkBlocks(chunk: ChunkBlockPoint, edits: readonly ChunkBlockEdit[], options?: Omit<ChunkBatchWriteOptions, "ifVersion" | "ifAbsent" | "id" | "idRetries">): Promise<void>;
   getBlocksByValue(where: ChunkCondition, options?: ChunkBlockLookupOptions): Promise<ChunkBlockLookupPage>;
