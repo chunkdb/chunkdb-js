@@ -29,34 +29,78 @@ function description(dims = 2, columns = 1, blocks = 1): Buffer {
 const page = (rows: Buffer[], more: boolean, after: bigint[] | null) => map({ chunks: array(...rows), more: bool(more), after: after === null ? nil : array(...after.map(integer)) });
 const parsed = (wire: Buffer) => parseReply(wire)!.reply;
 
-test("area progress agrees with independent small prefixes and skips whole ball rows", () => {
-  for (const dims of [2, 3] as const) for (const around of [false, true]) {
-    const area = dims === 2 ? around ? { cx: 0, cy: 0, radius: 2 } : { cx0: -1, cy0: -1, cx1: 1, cy1: 1 }
-      : around ? { cx: 0, cy: 0, cz: 0, radius: 2 } : { cx0: -1, cy0: -1, cz0: -1, cx1: 1, cy1: 1, cz1: 1 };
-    const request = captureAreaPage(area, {}, dims), points: bigint[][] = [];
-    for (let x = -2; x <= 2; x += 1) for (let y = -2; y <= 2; y += 1) for (let z = -2; z <= 2; z += 1) {
-      if (dims === 2 && z !== 0) continue;
-      const inside = around ? x * x + y * y + z * z <= 4 : Math.abs(x) <= 1 && Math.abs(y) <= 1 && (dims === 2 || Math.abs(z) <= 1);
-      if (inside) points.push([BigInt(x), BigInt(y), ...(dims === 3 ? [BigInt(z)] : [])]);
+test("area progress agrees with a plain list of cells for cursors inside and outside the area", () => {
+  const less = (a: bigint[], b: bigint[]) => { const i = a.findIndex((v, at) => v !== b[at]); return i >= 0 && a[i] < b[i]; };
+  for (const request of [
+    captureAreaPage({ cx0: -1, cy0: -1, cx1: 1, cy1: 1 }, {}, 2), captureAreaPage({ cx0: -1, cy0: -1, cz0: -1, cx1: 0, cy1: 1, cz1: 0 }, {}, 3),
+    captureAreaPage({ cx: 0, cy: 0, radius: 2 }, {}, 2), captureAreaPage({ cx: 0, cy: 0, cz: 0, radius: 1 }, {}, 3),
+    captureAreaPage({ cx: 0, cy: 0, radius: 2, within: { cx0: 0, cy0: -1, cx1: 9, cy1: 1 } }, {}, 2),
+    captureAreaPage({ cx: 0, cy: 0, radius: 2, within: { cx0: 1, cy0: 1, cx1: 2, cy1: 2 } }, {}, 2),
+    captureAreaPage({ cx: 0, cy: 0, radius: 1, within: { cx0: 1, cy0: 1, cx1: 2, cy1: 2 } }, {}, 2),
+    captureAreaPage({ cx: 0, cy: 0, cz: 0, radius: 2, within: { cx0: -2, cy0: 0, cz0: 1, cx1: 0, cy1: 2, cz1: 2 } }, {}, 3),
+    captureAreaPage({ cx: 0, cy: 0, cz: 0, radius: 2, within: { cx0: 1, cy0: 1, cz0: 1, cx1: 2, cy1: 2, cz1: 2 } }, {}, 3),
+  ]) {
+    const all: bigint[][] = [], { dims, radius, clause } = request;
+    for (let x = -3n; x <= 3n; x += 1n) for (let y = -3n; y <= 3n; y += 1n) for (let z = -3n; z <= 3n; z += 1n) {
+      if (dims === 3 || z === 0n) all.push([x, y, z].slice(0, dims));
     }
-    for (let start = 0; start <= points.length; start += 1) {
-      request.after = start === 0 ? undefined : points[start - 1];
-      for (let limit = 1; limit <= points.length + 1; limit += 1) for (let end = start; end <= points.length; end += 1) {
-        const cursor = end === points.length ? null : points[end];
-        const count = end - start + (cursor === null ? 0 : 1);
-        assert.equal(validAreaProgress(request, cursor, limit), count <= limit && (cursor === null || end !== points.length - 1), `${dims}/${around}/${start}/${end}/${limit}`);
+    const points = all.filter((point) => point.every((v, i) => v >= request.first[i] && v <= request.last[i]) &&
+      (radius === undefined || point.reduce((sum, v) => sum + v * v, 0n) <= radius * radius));
+    for (const after of [undefined, ...all]) {
+      request.after = after;
+      const start = after === undefined ? 0 : points.filter((point) => !less(after, point)).length;
+      for (let limit = 1; limit <= points.length + 1; limit += 1) {
+        assert.equal(validAreaProgress(request, null, limit), points.length - start <= limit, `${clause} after ${after} limit ${limit}`);
+        points.forEach((cursor, end) => assert.equal(validAreaProgress(request, cursor, limit),
+          end >= start && end - start < limit && end !== points.length - 1, `${clause} after ${after} cursor ${cursor} limit ${limit}`));
       }
+      assert.equal(validAreaProgress(request, [3n, 3n, 3n].slice(0, dims), 1000), false);
     }
-    if (around) {
-      request.after = undefined;
-      let calls = 0;
-      assert.equal(validAreaProgress(request, null, points.length, () => { calls += 1; }), true);
-      assert.equal(calls, (dims === 2 ? 5 : 13) + 2);
-      calls = 0;
-      const expired = new ChunkTimeoutError("expired", { phase: "timeout", command: "GET AREA" });
-      assert.throws(() => validAreaProgress(request, null, points.length, () => { calls += 1; if (calls === 3) throw expired; }), (error) => error === expired);
-      assert.equal(calls, 3);
-    }
+  }
+});
+
+test("ball progress skips whole rows and stops at the deadline", () => {
+  for (const [request, rows, cells] of [
+    [captureAreaPage({ cx: 0, cy: 0, radius: 2 }, {}, 2), 5, 13], [captureAreaPage({ cx: 0, cy: 0, cz: 0, radius: 2 }, {}, 3), 13, 33],
+  ] as const) {
+    let calls = 0;
+    assert.equal(validAreaProgress(request, null, cells, () => { calls += 1; }), true);
+    assert.equal(calls, rows + 2);
+    calls = 0;
+    const expired = new ChunkTimeoutError("expired", { phase: "timeout", command: "GET AREA" });
+    assert.throws(() => validAreaProgress(request, null, cells, () => { calls += 1; if (calls === 3) throw expired; }), (error) => error === expired);
+    assert.equal(calls, 3);
+  }
+});
+
+test("within clips a ball exactly at the ends of the coordinates", () => {
+  const low = -(1n << 63n), high = (1n << 63n) - 1n;
+  for (const [request, cells] of [
+    [captureAreaPage({ cx: 0, cy: 0, cz: 0, radius: high, within: { cx0: high, cy0: -1, cz0: -1, cx1: high, cy1: 1, cz1: 1 } }, {}, 3), 1],
+    [captureAreaPage({ cx: low, cy: low, radius: high, within: { cx0: -1, cy0: low, cx1: high, cy1: low } }, {}, 2), 1],
+    [captureAreaPage({ cx: low, cy: low, radius: high, within: { cx0: 0, cy0: low, cx1: high, cy1: high } }, {}, 2), 0],
+    [captureAreaPage({ cx: high, cy: high, radius: 1, within: { cx0: low, cy0: low, cx1: high, cy1: high } }, {}, 2), 3],
+  ] as const) {
+    assert.equal(validAreaProgress(request, null, cells), true, request.clause);
+    if (cells > 0) assert.equal(validAreaProgress(request, null, cells - 1), false, request.clause);
+  }
+});
+
+test("pages after a cursor outside the area start at the next chunk of the area", () => {
+  const row = (x: number, y: number) => array(integer(x), integer(y), bulk(Buffer.alloc(0)));
+  const box = { cx0: 0, cy0: 0, cx1: 2, cy1: 1 }, clipped = { cx: 0, cy: 0, radius: 1, within: { cx0: 0, cy0: 0, cx1: 9, cy1: 9 } };
+  for (const [area, after, wire, valid] of [
+    [box, { cx: 0, cy: 9 }, page([row(1, 0), row(1, 1)], true, [1n, 1n]), true],
+    [box, { cx: 0, cy: 9 }, page([row(0, 1)], true, [1n, 1n]), false],
+    [box, { cx: 0, cy: 9 }, page([], true, [2n, 0n]), false],
+    [box, { cx: 0, cy: 9 }, page([], false, null), false],
+    [box, { cx: 2, cy: 7 }, page([], false, null), true],
+    [clipped, { cx: -1, cy: 0 }, page([row(0, 0), row(0, 1)], true, [0n, 1n]), true],
+    [clipped, { cx: -1, cy: 0 }, page([row(0, -1), row(0, 0)], true, [0n, 0n]), false],
+  ] as const) {
+    const request = captureAreaPage(area, { limit: 2, after }, 2);
+    if (valid) decodeAreaPage(parsed(wire), request, 4);
+    else assert.throws(() => decodeAreaPage(parsed(wire), request, 4), /GET AREA page/);
   }
 });
 
@@ -135,7 +179,6 @@ test("area page validation retains exact axes, empty-cell progress and terminal 
   }
   const three = captureAreaPage({ cx: 0, cy: 0, cz: 0, radius: 1 }, { limit: 1 }, 3);
   assert.throws(() => decodeAreaPage(parsed(page([], true, [1n, 0n, 1n])), three, 2), /selector/);
-  assert.throws(() => captureAreaPage({ cx: 0, cy: 0, cz: 0, radius: 1 }, { after: { cx: 0, cy: 1, cz: 1 } }, 3), /outside/);
   const wide = captureAreaPage({ cx: min, cy: 0, cz: 0, radius: (1n << 63n) - 1n }, { limit: 1 }, 3);
   assert.deepEqual(decodeAreaPage(parsed(page([], true, [min, -((1n << 63n) - 1n), 0n])), wide, 2).after, [min, -((1n << 63n) - 1n), 0n]);
 });
@@ -197,7 +240,7 @@ for (const dims of [2, 3] as const) test(`area pages ${dims}D forward exact comm
     }
     const count = server.requests.length;
     await assert.rejects(client.getAreaPage({ cx0: 0, cy0: 0, cx1: 1, cy1: 0 }, { limit: 0 }), /positive/);
-    await assert.rejects(client.getAreaPage3D({ cx: 0, cy: 0, cz: 0, radius: 1 }, { after: { cx: 1, cy: 0, cz: 1 } }), /outside/);
+    await assert.rejects(client.getAreaPage({ cx0: 1, cy0: 0, cx1: 0, cy1: 0 }), /ordered/);
     assert.equal(server.requests.length, count);
   } finally { await pool.close(); await client.close(); await server.close(); }
 });

@@ -19,6 +19,8 @@ Version 2 works with chunkdb 2.x servers only. The "Breaking" section lists what
 
 ### Added
 - `subscribeArea` on clients and pools loads the chunks of an area and returns the later changes, without a gap or a repeated change. The area can move, the cache has a memory bound, and the subscription loads the area again after a resync, a new epoch or schema, or a connection to another server. ([chunkdb#491](https://github.com/chunkdb/chunkdb/issues/491))
+- Keep only the chunks of a round area inside a box with `within` in every method that takes a radius: area reads and pages, scans, aggregates, area writes, copies, `checkTable` and `explain`. The server must advertise `area_within`. ([chunkdb#490](https://github.com/chunkdb/chunkdb/issues/490))
+- Continue an area page or a block page after a cursor outside the area, so that one cursor can continue several areas. The client refused such a cursor before. The server must advertise `area_within`. ([chunkdb#490](https://github.com/chunkdb/chunkdb/issues/490))
 - Report how a read by value, range or area, a scan or an aggregate will find its blocks with `explain` on clients, pools and transactions. The server must advertise `explain`. ([chunkdb#493](https://github.com/chunkdb/chunkdb/issues/493))
 - Write several tables in one transaction. `transactionWithResult` resolves the commit ID and the revision of each table. Change, chunks and replication events report `txn` and `txnTables`.
 - Give block writes, chunk writes and transactions a request `id`, so that the server applies them once. `idRetries` repeats them after a lost reply or an unknown outcome, and `showCommit` looks a result up.

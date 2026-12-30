@@ -158,7 +158,7 @@ The pool and transaction expose the same methods, including `setChunkColumns3D` 
 Input axes accept a safe integer `number` or an exact int64 `bigint`; returned three-axis chunk coordinates are always `bigint`.
 Explicit z=0 remains a three-axis request.
 `getArea3D`, `getAreaRaw3D` and their `WithSchema` variants accept `{ cx0, cy0, cz0, cx1, cy1, cz1 }` or `{ cx, cy, cz, radius }`.
-The radius selects a three-dimensional ball.
+The radius selects a three-dimensional ball. It also takes [`within`](#divide-a-round-area).
 
 ## Areas and scans
 
@@ -177,6 +177,7 @@ A downsampled chunk has `scale` and `reduction` set and `width`, `height` and `d
 See the server's [downsampled areas](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/chunks/downsampled-areas.md) for the column types each reduction takes.
 These methods require the advertised `area_paging` feature and return `{ schemaVersion, chunks, more, after }` with bigint cursor axes.
 Pass a returned cursor back with the same selector and projection; each call retains only that page.
+On a server with the `area_within` feature, `after` can lie outside the area. The page starts at the first chunk of the area after it. An older server refuses such a cursor.
 The cursor advances over requested empty cells too, so an unfinished page can have no populated chunks.
 A completed page always has a null cursor, including when its final page contains populated chunks.
 The server can shorten a page at its response byte limit.
@@ -200,7 +201,7 @@ for await (const { cx, cy } of client.scanAllChunks()) console.log(cx, cy);
 0 0
 ```
 
-`scanChunks({ area, after, limit, epoch })` returns 2D coordinates in `chunks`, plus `more`. The optional `area` takes a box or radius in chunk coordinates. Keep passing the same area on subsequent pages. The `after` coordinate may be outside it.
+`scanChunks({ area, after, limit, epoch })` returns 2D coordinates in `chunks`, plus `more`. The optional `area` takes a box or a radius with an optional `within`, in chunk coordinates. Keep passing the same area on subsequent pages. The `after` coordinate may be outside it.
 Pass the last returned coordinate as `after` on each later call. `scanAllChunks` does this automatically and stops with an error if the table is replaced between pages. To check this in manual paging, use `scanChunksWithOptions` and pass the first page's `epoch`. Use `scanChunks3D` or `scanAllChunks3D` for three-axis tables.
 `scanChunksWithOptions({ area, after, limit, since, withData, columns, epoch, where })` includes retained versions and optional decoded forms.
 `where: { text, args }` keeps only matching blocks; a page can hold fewer chunks than `limit`, or none, so continue from the page's `after` while `more` is true.
@@ -288,10 +289,28 @@ null
 
 See [server block edits](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/chunks/block-edits.md).
 
+## Divide a round area
+
+Add `within` to a radius to keep only the chunks inside a box, corners included. The server must advertise `area_within`. Otherwise the client sends no statement with the box.
+
+```js
+const ball = { cx: 0, cy: 0, radius: 8 };
+const parts = [
+  { ...ball, within: { cx0: -8, cy0: -8, cx1: -1, cy1: 8 } },
+  { ...ball, within: { cx0: 0, cy0: -8, cx1: 8, cy1: 8 } },
+];
+const pages = await Promise.all(parts.map((area) => client.getAreaPage(area, { limit: 64, after: { cx: -3, cy: 0 } })));
+```
+
+- Every method that takes a radius takes `within`: area reads and pages, scans, aggregates, area writes, copies, `checkTable` and `explain`. Use `{ cx0, cy0, cz0, cx1, cy1, cz1 }` on a 3D table.
+- Limits and transaction reads count only the chunks inside the box. If it leaves no chunk, the call selects nothing.
+- The position of `copyArea` and `moveArea` belongs to the corner of the whole ball, so all parts take the same position.
+- To read the parts together, ask for a page of each part with the same `after`. Of the parts with `more` take the lowest `after`, keep the chunks up to it, and use it as the next cursor for every part.
+
 ## Write an area
 
 `setArea(selector, values, options?)` and `deleteArea(selector, options?)` change every selected block of one table in one commit. The server must advertise `area_writes`.
-A selector is a chunk box `{ cx0, cy0, cx1, cy1 }`, a radius `{ cx, cy, radius }`, or a block box `{ blocks: [[x0, y0], [x1, y1]] }` with both corners included. Add the third axis on a 3D table.
+A selector is a chunk box `{ cx0, cy0, cx1, cy1 }`, a radius `{ cx, cy, radius, within? }`, or a block box `{ blocks: [[x0, y0], [x1, y1]] }` with both corners included. Add the third axis on a 3D table.
 
 ```js
 const result = await client.setArea({ cx: 0, cy: 0, radius: 2 }, { light: expr("light + $2") }, {
