@@ -46,7 +46,7 @@ import { tlsChannelBinding, type ScramChannelBinding } from "./channel-binding.j
 import { chunkFormLimit, decodeChunkForm, encodeChunkForm } from "./chunk-form.js";
 import { connectionId, controlAcknowledgment, parseConnections } from "./connection-controls.js";
 import { ChunkDecodeLimitError, checkDecodedChunkCells, checkScale, decodeSectionedChunk, encodeSectionedChunk } from "./sectioned-chunk.js";
-import { captureAreaPage, decodeAreaPage, rawAreaReplyOptions, type AreaPageRequest } from "./area-page.js";
+import { captureAreaPage, decodeAreaPage, rawAreaReplyOptions, withinClause, type AreaPageRequest } from "./area-page.js";
 import { parseSectionedForm } from "./chunk-sections.js";
 import { checkRoutedStatement, statusShowsPrimary, unavailableEndpoint } from "./primary-discovery.js";
 import { LEADER_REFUSALS, managedGroup, SHOW_GROUP, type ManagedGroup } from "./managed-group.js";
@@ -797,11 +797,11 @@ function areaClause(area: ChunkArea): string {
     if (!Number.isSafeInteger(area.radius) || area.radius < 0) {
       throw requestError("radius must be a non-negative integer");
     }
-    return `AROUND ${checkCoordinate(area.cx, "cx")} ${checkCoordinate(area.cy, "cy")} RADIUS ${area.radius}`;
+    return `AROUND ${checkCoordinate(area.cx, "cx")} ${checkCoordinate(area.cy, "cy")} RADIUS ${area.radius}${withinClause(area, 2, "GET AREA")}`;
   }
   return (
     `${checkCoordinate(area.cx0, "cx0")} ${checkCoordinate(area.cy0, "cy0")} TO ` +
-    `${checkCoordinate(area.cx1, "cx1")} ${checkCoordinate(area.cy1, "cy1")}`
+    `${checkCoordinate(area.cx1, "cx1")} ${checkCoordinate(area.cy1, "cy1")}${withinClause(area, 2, "GET AREA")}`
   );
 }
 
@@ -809,9 +809,9 @@ function areaClause3D(area: ChunkArea3D): string {
   if ("radius" in area) {
     const radius = axis3D(area.radius, "radius");
     if (radius < 0n) throw requestError("radius must be non-negative", "GET AREA");
-    return `AROUND ${pointClause([area.cx, area.cy, area.cz])} RADIUS ${radius}`;
+    return `AROUND ${pointClause([area.cx, area.cy, area.cz])} RADIUS ${radius}${withinClause(area, 3, "GET AREA")}`;
   }
-  return `${pointClause([area.cx0, area.cy0, area.cz0])} TO ${pointClause([area.cx1, area.cy1, area.cz1])}`;
+  return `${pointClause([area.cx0, area.cy0, area.cz0])} TO ${pointClause([area.cx1, area.cy1, area.cz1])}${withinClause(area, 3, "GET AREA")}`;
 }
 
 function columnsClause(names: readonly string[]): string {
@@ -1575,6 +1575,7 @@ export class ChunkClient {
       const command = "CHECK TABLE";
       const table = checkName(name, "a table name");
       const selection = selector === undefined ? "" : ` ${aggregateSelector(selector, command)}`;
+      await this.requireWithin(selector, command);
       return parseCheckTable(await this.run(`${command} ${table}${selection}`, [], command));
     });
   }
@@ -2064,6 +2065,7 @@ export class ChunkClient {
     const filter = whereClause(options.where, command);
     if (filtered && options.since !== undefined && options.withData !== true) throw requestError("WHERE or BLOCKS with SINCE needs WITH DATA", command);
     const epoch = options.epoch?.toLowerCase();
+    await this.requireWithin(options.area, command);
     return this.withLayout(table, async (layout) => {
       if ((layout.schema.dims ?? 2) !== dims) throw requestError(`table ${table} needs ${layout.schema.dims ?? 2} coordinates`, command);
       if (epoch !== undefined && layout.schema.epoch?.toLowerCase() !== epoch) throw requestError("scan position belongs to another table epoch", command);
@@ -2577,6 +2579,10 @@ export class ChunkClient {
     if (!this.info?.features?.includes(feature)) throw requestError(`the server does not support ${feature}`, command);
   }
 
+  private async requireWithin(area: object | undefined, command: string): Promise<void> {
+    if (area !== undefined && "within" in area && area.within !== undefined) await this.requireFeature("area_within", command);
+  }
+
   // SET or DELETE over an area or a block box; `values` is null for DELETE.
   private async areaWriteOp(selector: ChunkAreaWriteSelector, values: Readonly<Record<string, ChunkValue | ChunkExpr>> | null,
     options: ChunkAreaWriteOptions): Promise<ChunkAreaWriteResult> {
@@ -2588,6 +2594,7 @@ export class ChunkClient {
     if (options.args !== undefined && where?.args !== undefined) throw requestError("args and where.args exclude each other", command);
     const filter = whereClause(where, command);
     const returning = options.returning === undefined ? undefined : returningClause(options.returning, values === null, command);
+    await this.requireWithin(selector, command);
     const { reply, layout } = await this.withLayout(table, async (layout) => {
       await this.requireFeature("area_writes", command);
       const parameters = encodeArgs(layout, options.args ?? where?.args, command);
@@ -2615,6 +2622,7 @@ export class ChunkClient {
     const returning = options.returning === undefined ? undefined : returningClause(options.returning, false, command);
     const text = `${verb} ${area} ${move ? `IN ${source}` : `FROM ${source} INTO ${target}`} AT ${point}` +
       `${options.clearAbsent === true ? " CLEAR ABSENT" : ""}${whereClause(where, command)}${returning?.suffix ?? ""}`;
+    await this.requireWithin(selector, command);
     // Only parameters need the source's columns.
     const first = where?.args === undefined ? target : source;
     try {
@@ -2868,6 +2876,7 @@ export class ChunkClient {
     const scaled = areaScale(request.options);
     const filter = whereClause(request.options.where, "GET AREA");
     if (scaled !== undefined && this.info?.features?.includes("area_scale") !== true) throw requestError("the server does not support area_scale", "GET AREA");
+    if (request.within) await this.requireFeature("area_within", "GET AREA");
     const areaLimits = this.areaReplyLimits();
     if (request.limit !== undefined && request.limit > areaLimits.maxAreaChunks) throw requestError("GET AREA limit exceeds maxAreaChunks", "GET AREA");
     const table = this.tableOf(request.options);
@@ -2909,6 +2918,7 @@ export class ChunkClient {
   private async getArea3DOp(area: ChunkArea3D, options: ChunkAreaReadOptions, raw: boolean, withSchema: boolean): Promise<{ entries: Array<ChunkAreaEntry3D | ChunkAreaRawEntry3D>; schemaVersion?: bigint }> {
     const table = this.tableOf(options), clause = areaClause3D(area);
     const scaled = areaScale(options), filter = whereClause(options.where, "GET AREA");
+    await this.requireWithin(area, "GET AREA");
     return this.withLayout(table, async (layout) => {
       if (layout.schema.dims !== 3) throw requestError(`table ${table} is not three-dimensional`, "GET AREA");
       const indexes = columnIndexes(layout, options.columns), names = indexes.map((index) => layout.schema.columns[index].name);
@@ -2952,6 +2962,7 @@ export class ChunkClient {
       ("radius" in selector ? "cz" in selector : "cz0" in selector) ? 3 : 2;
     const statement = `AGGREGATE ${aggregateSelector(selector)} FROM ${table} ${calls}${whereClause(options.where, "AGGREGATE")}${byChunk ? " BY CHUNK" : ""}`;
     const args = options.where?.args;
+    await this.requireWithin(selector, "AGGREGATE");
     const reply = args === undefined || args.length === 0
       ? await this.run(statement, [], "AGGREGATE")
       : await this.withLayout(table, async (layout) => await this.run(statement, encodeArgs(layout, args, "AGGREGATE"), "AGGREGATE"));
@@ -2961,6 +2972,7 @@ export class ChunkClient {
   private async getAreaOp(area: ChunkArea, options: ChunkAreaReadOptions): Promise<ChunkAreaEntry[]> {
     const table = this.tableOf(options);
     const clause = areaClause(area), scaled = areaScale(options), filter = whereClause(options.where, "GET AREA");
+    await this.requireWithin(area, "GET AREA");
     return await this.withLayout(table, async (layout) => {
       const indexes = columnIndexes(layout, options.columns);
       const names = indexes.map((index) => layout.schema.columns[index].name);
@@ -2980,11 +2992,12 @@ export class ChunkClient {
   private getAreaWithSchemaOp(area: ChunkArea, options: ChunkAreaReadOptions, raw: false): Promise<ChunkAreaMetadata<ChunkAreaEntry>>;
   private getAreaWithSchemaOp(area: ChunkArea, options: ChunkAreaReadOptions, raw: true): Promise<ChunkAreaMetadata<ChunkAreaRawEntry>>;
   private async getAreaWithSchemaOp(area: ChunkArea, options: ChunkAreaReadOptions, raw: boolean): Promise<ChunkAreaMetadata<ChunkAreaEntry | ChunkAreaRawEntry>> {
-    const table = this.tableOf(options), scaled = areaScale(options), filter = whereClause(options.where, "GET AREA");
+    const table = this.tableOf(options), clause = areaClause(area), scaled = areaScale(options), filter = whereClause(options.where, "GET AREA");
+    await this.requireWithin(area, "GET AREA");
     return this.withLayout(table, async (layout) => {
       const indexes = columnIndexes(layout, options.columns);
       const names = indexes.map((index) => layout.schema.columns[index].name);
-      const response = await this.runArea(`GET AREA ${areaClause(area)} FROM ${table}${columnsClause(names)} WITH SCHEMA${scaleClause(scaled)}${filter}`,
+      const response = await this.runArea(`GET AREA ${clause} FROM ${table}${columnsClause(names)} WITH SCHEMA${scaleClause(scaled)}${filter}`,
         "schemaRows", undefined, encodeArgs(layout, options.where?.args, "GET AREA"));
       return this.decodeAreaResponse(response, (reply, checkpoint) => {
         const items = itemsOf(reply, "GET AREA");
@@ -2999,10 +3012,11 @@ export class ChunkClient {
   }
 
   private async getAreaRawOp(area: ChunkArea, options: ChunkAreaReadOptions): Promise<ChunkAreaRawEntry[]> {
-    const table = this.tableOf(options), scaled = areaScale(options), filter = whereClause(options.where, "GET AREA");
+    const table = this.tableOf(options), clause = areaClause(area), scaled = areaScale(options), filter = whereClause(options.where, "GET AREA");
+    await this.requireWithin(area, "GET AREA");
     return this.withLayout(table, async (layout) => {
       const names = (options.columns ?? []).map((name) => checkName(name, "a column name"));
-      const response = await this.runArea(`GET AREA ${areaClause(area)} FROM ${table}${columnsClause(names)}${scaleClause(scaled)}${filter}`,
+      const response = await this.runArea(`GET AREA ${clause} FROM ${table}${columnsClause(names)}${scaleClause(scaled)}${filter}`,
         "rows", undefined, encodeArgs(layout, options.where?.args, "GET AREA"));
       return this.decodeAreaResponse(response, (reply, checkpoint) => this.areaEntries(reply, layout.schema.dims, checkpoint));
     });

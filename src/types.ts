@@ -961,20 +961,32 @@ export interface ChunkPoint3D { cx: ChunkAxis; cy: ChunkAxis; cz: ChunkAxis }
 export interface ChunkCoord3D { cx: bigint; cy: bigint; cz: bigint }
 export interface ChunkBox3D { cx0: ChunkAxis; cy0: ChunkAxis; cz0: ChunkAxis; cx1: ChunkAxis; cy1: ChunkAxis; cz1: ChunkAxis }
 
-/** An inclusive box or ball of three-dimensional chunk coordinates. */
+export interface ChunkBox2D { cx0: ChunkAxis; cy0: ChunkAxis; cx1: ChunkAxis; cy1: ChunkAxis }
+
+/**
+ * An inclusive box or ball of three-dimensional chunk coordinates. `within`
+ * keeps only the chunks of the ball inside a box, corners included. It needs
+ * the `area_within` feature.
+ */
 export type ChunkArea3D =
   | ChunkBox3D
-  | { cx: ChunkAxis; cy: ChunkAxis; cz: ChunkAxis; radius: ChunkAxis };
+  | { cx: ChunkAxis; cy: ChunkAxis; cz: ChunkAxis; radius: ChunkAxis; within?: ChunkBox3D };
 
 export interface ChunkAreaEntry3D extends ChunkCoord3D { chunk: ChunkState }
 export interface ChunkAreaRawEntry3D extends ChunkCoord3D { chunk: Buffer }
 
 /** An exact two-dimensional coordinate returned by GET AREA paging. */
 export interface ChunkCoordExact { cx: bigint; cy: bigint }
+/** `ChunkArea3D` with two axes. */
 export type ChunkArea2D =
-  | { cx0: ChunkAxis; cy0: ChunkAxis; cx1: ChunkAxis; cy1: ChunkAxis }
-  | { cx: ChunkAxis; cy: ChunkAxis; radius: ChunkAxis };
+  | ChunkBox2D
+  | { cx: ChunkAxis; cy: ChunkAxis; radius: ChunkAxis; within?: ChunkBox2D };
 export interface ChunkAreaReadOptions extends ChunkReadOptions, ChunkAreaScaleOptions { where?: ChunkCondition }
+/**
+ * `after` can lie outside the area on a server with the `area_within` feature.
+ * The page then starts at the first chunk of the area after it, so one cursor
+ * can continue several areas. An older server refuses such a cursor.
+ */
 export interface ChunkAreaPageOptions extends ChunkAreaReadOptions { limit?: number; after?: { cx: ChunkAxis; cy: ChunkAxis } }
 export interface ChunkAreaPageOptions3D extends ChunkAreaReadOptions { limit?: number; after?: ChunkPoint3D }
 export interface ChunkAreaPageEntry extends ChunkCoordExact { chunk: ChunkState }
@@ -985,10 +997,10 @@ export type ChunkAreaRawPage = ChunkPage<ChunkAreaRawPageEntry, ChunkCoordExact>
 export type ChunkAreaPage3D = ChunkPage<ChunkAreaEntry3D, ChunkCoord3D>;
 export type ChunkAreaRawPage3D = ChunkPage<ChunkAreaRawEntry3D, ChunkCoord3D>;
 
-/** A rectangle of chunks, corners included, or the chunks within `radius` of a chunk. */
+/** A rectangle of chunks, corners included, or the chunks within `radius` of a chunk, `within` a rectangle. */
 export type ChunkArea =
   | { cx0: number; cy0: number; cx1: number; cy1: number }
-  | { cx: number; cy: number; radius: number };
+  | { cx: number; cy: number; radius: number; within?: ChunkBox2D };
 
 export interface ChunkAreaEntry extends ChunkCoord {
   cz?: bigint;

@@ -23,6 +23,9 @@ for (const tls of [false, true]) for (const dims of [2, 3] as const) test(`confi
       assert.equal((await client.execute('GET AREA 0 0TO 5 0FROM space COLUMNS n LIMIT 1AFTER 4 0WITH SCHEMA')).type, "array");
       assert.equal((await client.execute('GET AREA-1-2 TO 0 0 FROM space LIMIT 1')).type, "map");
       assert.equal((await client.getAreaRawPage(area, { after: { cx: 5, cy: 0 } })).after, null);
+      const past = client.getAreaPage(area, { after: { cx: 6, cy: 0 } });
+      if (client.serverInfo()?.features?.includes("area_within")) assert.deepEqual([(await past).chunks, (await past).more], [[], false]);
+      else await assert.rejects(past, ChunkInvalidArgumentError);
       await client.transaction(async (tx) => { assert.equal((await tx.getAreaPage(area, { limit: 2 })).more, true); });
       await client.setBlock(0, 0, { n: 1 }); await client.setBlock(1, 0, { n: 2 });
       const short = await client.getAreaPage(area, { limit: 2 });
@@ -48,6 +51,33 @@ for (const tls of [false, true]) for (const dims of [2, 3] as const) test(`confi
       assert.deepEqual((await client.getAreaPage3D(area, { limit: 2, after: short.after! })).after, { cx: 2n, cy: 0n, cz: 0n });
       await assert.rejects(client.getArea3D(area), /area|chunk/i);
     }
+  } finally { await client.close(); await server.stop(); }
+});
+
+test("within divides a round area into two parts", async (t) => {
+  const server = await startServer();
+  const client = await connectUri(`${server.uri}field`);
+  try {
+    if (!client.serverInfo()?.features?.includes("area_within")) return t.skip("the server does not advertise area_within");
+    await client.createTable("field", { columns: [{ name: "n", type: "u8" }], chunk: { width: 2, height: 2 } });
+    await client.setArea({ blocks: [[-4, -4], [3, 3]] }, { n: 1 }, { where: { text: "NOT EXISTS" } });
+    const ball = { cx: 0, cy: 0, radius: 1 };
+    const left = { ...ball, within: { cx0: -9, cy0: -9, cx1: -1, cy1: 9 } }, right = { ...ball, within: { cx0: 0, cy0: -9, cx1: 9, cy1: 9 } };
+    const outside = { ...ball, within: { cx0: 1, cy0: 1, cx1: 9, cy1: 9 } };
+    for (const [area, blocks] of [[ball, 20n], [left, 4n], [right, 16n], [outside, 0n]] as const) {
+      assert.deepEqual(await client.aggregate(area, [{ fn: "count" }]), { "count(*)": blocks });
+    }
+    assert.deepEqual((await client.getArea(left)).map(({ cx, cy }) => [cx, cy]), [[-1, 0]]);
+    // One cursor continues both parts.
+    const page = await client.getAreaPage(right, { limit: 2, after: { cx: -1, cy: 0 } });
+    assert.deepEqual([page.chunks.length, page.after], [2, { cx: 0n, cy: 0n }]);
+    assert.deepEqual((await client.getAreaPage(left, { limit: 2, after: page.after! })).chunks, []);
+    assert.equal((await client.scanChunks({ area: right })).chunks.length, 4);
+    assert.deepEqual((await client.checkTable("field", left)).damaged, []);
+    assert.equal((await client.setArea(left, { n: 2 })).blocks, 4n);
+    // The position belongs to the corner of the whole ball.
+    assert.equal((await client.copyArea(left, [98, 98])).blocks, 4n);
+    assert.deepEqual(await client.getBlock(98, 100), { n: 2 });
   } finally { await client.close(); await server.stop(); }
 });
 
