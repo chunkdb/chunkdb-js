@@ -217,7 +217,7 @@ test("pool.execute rejects session and streaming statements before acquiring a c
   const pool = new ChunkPool({ port: server.port, maxConnections: 1 });
   try {
     for (const statement of ["BEGIN", " \tbegin read only", "COMMIT", "ROLLBACK", "WATCH t",
-      "WATCH CATALOG", "UNWATCH", "ACK 1", "HELLO 3", "AUTH $1", " replication\tHello 'g' 'm' 'a' 'b'", "REPLICATION FETCH 0 0"]) {
+      "WATCH CATALOG", "UNWATCH", "ACK 1", "HELLO 3", "AUTH $1", " replication\tHello 'g' 'm' 'a' $1", "REPLICATION FETCH SNAPSHOT 1 6"]) {
       await assert.rejects(pool.execute(statement), (error: unknown) => error instanceof ChunkProtocolError &&
         error.phase === "request");
     }
@@ -233,8 +233,8 @@ test("a lease cannot reserve a peer connection, even with schema privileges", as
   try {
     for (const schemaChanges of [false, true]) {
       await pool.withClient(async (client) => {
-        await assert.rejects(client.execute("REPLICATION HELLO 'g' 'm' 'a' 'b'"), /dedicated client/);
-        await assert.rejects(client.execute("replication\tfetch 0 0 OFFSET 3"), /dedicated client/);
+        await assert.rejects(client.execute("REPLICATION HELLO 'g' 'm' 'a' $1", [Buffer.alloc(1)]), /dedicated client/);
+        await assert.rejects(client.execute("replication\tfetch snapshot 1 6 OFFSET 3"), /dedicated client/);
       }, { schemaChanges });
       assert.equal(await pool.ping(), "PONG");
     }
@@ -670,12 +670,13 @@ test("ChunkClient clears stale buffered data after forced disconnect and can rec
 });
 
 test("raw peer admission and fragments stay on one dedicated connection and close releases it", async () => {
-  const hello = "REPLICATION HELLO 'g' 'm' 'genesis' 'digest'";
+  const hello = "REPLICATION HELLO 'g' 'identity' 'genesis' $1", member = Buffer.from("member record");
   let peer: Socket | undefined;
   let admitted = 0;
-  const server = await startFakeServer(({ line }, socket) => {
+  const server = await startFakeServer(({ line, frames }, socket) => {
     if (line === "HELLO 3") return FAKE_HELLO;
     if (line === hello) {
+      assert.deepEqual(frames, [member]);
       if (peer) return "-ERR INVALID_ARGUMENT reason=duplicate_peer already admitted\r\n";
       peer = socket;
       admitted++;
@@ -694,10 +695,10 @@ test("raw peer admission and fragments stay on one dedicated connection and clos
     for (let i = 0; i < 2; i++) {
       const client = new ChunkClient({ port: server.port });
       try {
-        await client.execute(hello);
-        await client.execute("REPLICATION FETCH 0 0");
-        await client.execute("REPLICATION FETCH 0 0 OFFSET 32768");
-        await assert.rejects(pool.withClient((lease) => lease.execute(hello)), /dedicated client/);
+        await client.execute(hello, [member]);
+        await client.execute("REPLICATION FETCH SNAPSHOT 1 6");
+        await client.execute("REPLICATION FETCH SNAPSHOT 1 6 OFFSET 32768");
+        await assert.rejects(pool.withClient((lease) => lease.execute(hello, [member])), /dedicated client/);
         assert.equal(await pool.ping(), "PONG");
       } finally { await client.close(); }
     }

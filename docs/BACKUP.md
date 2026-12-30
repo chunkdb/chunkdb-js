@@ -23,6 +23,9 @@ Choose a new destination name for each copy.
 The destination must be absent or empty.
 Use a relative name under `--backup-dir` with `/` separators, no absolute paths, backslashes or `..` components.
 The result contains `tables`, `files`, `bytes` and `cuts`.
+On a member of a [replication group](CONNECTIONS.md#managed-replication-groups) it also has `replication` with `groupId`, `memberId`, `term` and `index`: the last log entry that the backup holds.
+Compare it with `commitIndex` of `showReplicationGroup()` on the leader to see how old the copy is.
+With `managedGroup`, `backup` runs on the leader. Connect directly to a follower to back it up instead.
 
 A revision orders committed changes; an epoch identifies the table across dropping and recreating it.
 Each cut identifies a table's epoch and revision.

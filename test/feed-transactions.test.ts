@@ -104,18 +104,23 @@ test("a dropped slot is reported when a watch opens and when it ends", () => {
 });
 
 test("a group with synchronous writes reports its mode, durable positions and member progress", async () => {
-  const digest = bulk("b".repeat(64));
-  const show = map({ state: bulk("bootstrapped"), group_id: bulk(EPOCH), member_id: bulk("a"), genesis: digest, roster_digest: digest,
+  const own = "1".repeat(32), other = "2".repeat(32), fresh = "3".repeat(32);
+  const show = map({ state: bulk("bootstrapped"), group_id: bulk(EPOCH), member_id: bulk("a"), identity: bulk(own), genesis: bulk("b".repeat(64)), configuration_index: integer(6),
     writes_fenced: "#f\r\n", elections_fenced: "#f\r\n", term: integer(2), role: bulk("leader"), leader_id: bulk("a"), leader_endpoint: bulk("chunks://a.example:4242/"),
     mode: bulk("synchronous"), durable_index: integer(9), applied_durable_index: integer(8),
-    progress: array(map({ member_id: bulk("b"), matched_index: integer(7), needs_snapshot: "#t\r\n" })),
-    voters: array(map({ member_id: bulk("a"), endpoint: bulk("chunks://a.example:4242/"), peer_user: bulk("peer_a") })) });
+    progress: array(map({ member_id: bulk("b"), identity: bulk(other), connected: "#f\r\n", matched_index: integer(7), applied_index: integer(5), needs_snapshot: "#t\r\n" }),
+      map({ member_id: bulk("b"), identity: bulk(fresh), connected: "#t\r\n", matched_index: integer(9), applied_index: integer(8), needs_snapshot: "#f\r\n" })),
+    failures_tolerated: integer(0), voted_for: bulk(other),
+    voters: array(map({ member_id: bulk("a"), identity: bulk(own), endpoint: bulk("chunks://a.example:4242/") })) });
   const server = await startFakeServer(({ line }) => line === "HELLO 3" ? helloWith("quorum_failover") : show);
   const client = new ChunkClient({ port: server.port });
   try {
     const group = await client.showReplicationGroup();
     assert.ok(group.state === "bootstrapped");
-    assert.deepEqual([group.mode, group.durableIndex, group.appliedDurableIndex, group.progress],
-      ["synchronous", 9n, 8n, [{ memberId: "b", matchedIndex: 7n, needsSnapshot: true }]]);
+    assert.deepEqual([group.mode, group.durableIndex, group.appliedDurableIndex, group.failuresTolerated, group.votedFor], ["synchronous", 9n, 8n, 0, other]);
+    assert.deepEqual(group.progress, [
+      { memberId: "b", identity: other, connected: false, matchedIndex: 7n, appliedIndex: 5n, needsSnapshot: true },
+      { memberId: "b", identity: fresh, connected: true, matchedIndex: 9n, appliedIndex: 8n, needsSnapshot: false },
+    ]);
   } finally { await client.close(); await server.close(); }
 });

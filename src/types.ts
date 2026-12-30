@@ -129,10 +129,18 @@ export type ChunkReplicationGroupInfo =
   | { state: "standalone" }
   | { state: "bootstrap_required"; writesFenced: boolean; electionsFenced: boolean }
   | { state: "bootstrapped"; writesFenced: boolean; electionsFenced: boolean;
-      groupId: string; memberId: string; genesis: string; rosterDigest: string;
+      groupId: string; memberId: string;
+      /** Names the data directory of this member for good. A member with a new disk has another one. */
+      identity: string;
+      genesis: string;
+      /** Index of the last committed log entry that changed the members, or 1 for the members of the bootstrap. */
+      configurationIndex: bigint;
       /** Local persisted term. Can be ahead of the committed entry's `commitTerm`. */
       term?: bigint;
-      /** Present after the member enabled elections, with `leaderId` and `leaderEndpoint`. */
+      /**
+       * Present after the member enabled elections, with `leaderId` and `leaderEndpoint`.
+       * `removed` means that this member's log or another member says that it left the group.
+       */
       role?: "leader" | "follower" | "candidate" | "learner" | "removed" | "fenced";
       /** Advisory leader, empty while unknown. */
       leaderId?: string;
@@ -140,13 +148,27 @@ export type ChunkReplicationGroupInfo =
       /** `synchronous` when the leader also takes writes to tables, otherwise `membership`. */
       mode?: "membership" | "synchronous" };
 
+/** One member of a group. A member and the voter it replaces can share `memberId`, so tell them apart by `identity`. */
 export interface ChunkReplicationVoter {
   memberId: string;
+  identity: string;
   endpoint: string;
-  peerUser: string;
+  /** Identity of the voter whose vote this member takes. */
+  replaces?: string;
 }
 
-/** SHOW REPLICATION GROUP. Optional fields need log fetch, configured learners or elections on that server. */
+/** With synchronous writes, on the leader: how far another member is. */
+export interface ChunkReplicationProgress {
+  memberId: string;
+  identity: string;
+  connected: boolean;
+  matchedIndex: bigint;
+  /** The last entry that the tables of the member had in its last answer. */
+  appliedIndex: bigint;
+  needsSnapshot: boolean;
+}
+
+/** SHOW REPLICATION GROUP. Optional fields need configured learners or elections on that server. */
 export type ChunkReplicationGroup =
   | { state: "standalone" }
   | (Exclude<ChunkReplicationGroupInfo, { state: "standalone" }> & {
@@ -163,7 +185,10 @@ export type ChunkReplicationGroup =
       durableIndex?: bigint;
       appliedDurableIndex?: bigint;
       /** With synchronous writes, on the leader: how far each other member is. Empty elsewhere. */
-      progress?: Array<{ memberId: string; matchedIndex: bigint; needsSnapshot: boolean }>;
+      progress?: ChunkReplicationProgress[];
+      /** With synchronous writes, on the leader: how many voters can fail now before writes stop. */
+      failuresTolerated?: number;
+      /** Member ID, an empty string without a vote, or the identity of a member that has left the group. */
       votedFor?: string;
     });
 
@@ -1345,6 +1370,8 @@ export interface ChunkBackupResult {
   files: bigint;
   bytes: bigint;
   cuts: Array<{ table: string; epoch: string; revision: bigint }>;
+  /** On a member of a replication group: that member and the last log entry that the backup holds. */
+  replication?: { groupId: string; memberId: string; term: bigint; index: bigint };
   /** Present for BACKUP TO ... SKIP DAMAGED, even when no chunks were skipped. */
   skipped?: Array<ChunkDamage & { table: string }>;
 }

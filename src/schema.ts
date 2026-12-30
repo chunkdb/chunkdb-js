@@ -97,6 +97,13 @@ function groupFields(reply: ChunkReply, command: string): Map<string, ChunkReply
 export const MEMBER_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const GROUP_ROLES = ["leader", "follower", "candidate", "learner", "removed", "fenced"] as const;
 
+/** A group ID or member identity: 16 nonzero bytes in lowercase hex. */
+export function identityOf(fields: Map<string, ChunkReply>, key: string, command: string): string {
+  const id = textOf(field(fields, key, command), key, command);
+  if (!/^[0-9a-f]{32}$/.test(id) || /^0+$/.test(id)) throw malformed(`invalid ${key}`, command);
+  return id;
+}
+
 function groupInfo(fields: Map<string, ChunkReply>, command: string): ChunkReplicationGroupInfo {
   const text = (key: string) => textOf(field(fields, key, command), key, command);
   const state = text("state");
@@ -110,12 +117,13 @@ function groupInfo(fields: Map<string, ChunkReply>, command: string): ChunkRepli
     if (!fences.writesFenced || !fences.electionsFenced) throw malformed("invalid replication group fences", command);
     return { state, ...fences };
   }
-  const groupId = text("group_id"), memberId = text("member_id"), genesis = text("genesis"), rosterDigest = text("roster_digest");
-  if (!/^[0-9a-f]{32}$/.test(groupId) || /^0+$/.test(groupId) || !MEMBER_ID.test(memberId) ||
-      !/^[0-9a-f]{64}$/.test(genesis) || /^0+$/.test(genesis) || !/^[0-9a-f]{64}$/.test(rosterDigest)) {
+  const groupId = identityOf(fields, "group_id", command), identity = identityOf(fields, "identity", command);
+  const memberId = text("member_id"), genesis = text("genesis");
+  if (!MEMBER_ID.test(memberId) || !/^[0-9a-f]{64}$/.test(genesis) || /^0+$/.test(genesis)) {
     throw malformed("invalid replication group identity", command);
   }
-  const info: Extract<ChunkReplicationGroupInfo, { state: "bootstrapped" }> = { state, ...fences, groupId, memberId, genesis, rosterDigest };
+  const info: Extract<ChunkReplicationGroupInfo, { state: "bootstrapped" }> = { state, ...fences, groupId, memberId, identity, genesis,
+    configurationIndex: uint64Of(field(fields, "configuration_index", command), "configuration_index", command, false) };
   if (fields.has("term")) info.term = uint64Of(field(fields, "term", command), "term", command);
   if (fields.has("role")) {
     const name = text("role"), role = GROUP_ROLES.find((known) => known === name);
@@ -144,18 +152,17 @@ export function parseReplicationGroup(reply: ChunkReply): ChunkReplicationGroup 
   const info = groupInfo(fields, command);
   if (info.state === "standalone") return info;
   const members = (key: string): ChunkReplicationVoter[] => {
-    const roster = field(fields, key, command);
-    if (roster.type !== "array" || roster.items.length > 64) throw malformed(`invalid ${key}`, command);
+    const list = field(fields, key, command);
+    if (list.type !== "array" || list.items.length > 64) throw malformed(`invalid ${key}`, command);
     const seen = new Set<string>();
-    return roster.items.map((entry) => {
+    return list.items.map((entry) => {
       const member = groupFields(entry, command);
       const text = (name: string) => textOf(field(member, name, command), name, command);
-      const memberId = text("member_id"), endpoint = text("endpoint"), peerUser = text("peer_user");
-      if (!MEMBER_ID.test(memberId) || seen.has(memberId) || !/^[a-z_][a-z0-9_]{0,62}$/.test(peerUser)) {
-        throw malformed(`invalid member in ${key}`, command);
-      }
-      seen.add(memberId);
-      return { memberId, endpoint, peerUser };
+      const memberId = text("member_id"), identity = identityOf(member, "identity", command), endpoint = text("endpoint");
+      // A member and the voter it replaces can share the ID, never the identity.
+      if (!MEMBER_ID.test(memberId) || seen.has(identity)) throw malformed(`invalid member in ${key}`, command);
+      seen.add(identity);
+      return { memberId, identity, endpoint, ...(member.has("replaces") && { replaces: identityOf(member, "replaces", command) }) };
     });
   };
   const voters = members("voters");
@@ -176,13 +183,19 @@ export function parseReplicationGroup(reply: ChunkReply): ChunkReplicationGroup 
   for (const [name, key] of [["durable_index", "durableIndex"], ["applied_durable_index", "appliedDurableIndex"]] as const) {
     if (fields.has(name)) group[key] = uint64Of(field(fields, name, command), name, command);
   }
+  if (fields.has("failures_tolerated")) {
+    group.failuresTolerated = Number(uint64Of(field(fields, "failures_tolerated", command), "failures_tolerated", command));
+  }
   if (fields.has("progress")) {
     const list = field(fields, "progress", command);
     if (list.type !== "array" || list.items.length > 64) throw malformed("invalid progress", command);
     group.progress = list.items.map((item) => {
       const member = groupFields(item, command);
       return { memberId: textOf(field(member, "member_id", command), "member_id", command),
+        identity: identityOf(member, "identity", command),
+        connected: booleanOf(field(member, "connected", command), "connected", command),
         matchedIndex: uint64Of(field(member, "matched_index", command), "matched_index", command),
+        appliedIndex: uint64Of(field(member, "applied_index", command), "applied_index", command),
         needsSnapshot: booleanOf(field(member, "needs_snapshot", command), "needs_snapshot", command) };
     });
   }

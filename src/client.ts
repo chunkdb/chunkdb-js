@@ -823,7 +823,6 @@ export class ChunkClient {
   private connectAbort: (() => void) | null = null;
   private discovery: AbortController | null = null;
   private groupRoute: ChunkReadPreference;
-  private groupAddress?: Endpoint;
   private groupGeneration = 0;
   private groupReconnect = false;
   private groupLease = false;
@@ -1219,11 +1218,11 @@ export class ChunkClient {
       const group = this.options.managedGroup, hello = this.info?.replication?.group;
       try {
         const status = parseReplicationGroup(reply);
-        if (group && this.groupAddress && hello?.state === "bootstrapped") {
+        if (group && hello?.state === "bootstrapped") {
           if (status.state !== "bootstrapped") throw new ChunkProtocolError("managed session lost its group identity", {
             phase: "protocol", command: SHOW_GROUP,
           });
-          if (!group.observe(this.groupAddress, hello, status)) group.invalidate(this.groupGeneration);
+          if (!group.observe(hello, status)) group.invalidate(this.groupGeneration);
         }
         return status;
       } catch (error) {
@@ -3279,7 +3278,7 @@ export class ChunkClient {
         this.openCandidate(address, async (socket, info) => {
           const hello = info.replication?.group;
           if (!info.features?.includes("quorum_failover") || hello?.state !== "bootstrapped") return false;
-          group.observeIdentity(address, hello, "HELLO");
+          group.observeIdentity(hello, "HELLO");
           const reply = await this.handshake(socket, SHOW_GROUP, [], SHOW_GROUP);
           if (reply.type === "error") {
             const error = this.serverError(reply, SHOW_GROUP);
@@ -3296,15 +3295,14 @@ export class ChunkClient {
           });
           if (!inspect(hello, status)) return false;
           if (this.watchMember) {
-            this.watchMember.id ??= hello.memberId;
-            if (this.watchMember.id !== hello.memberId) {
-              throw new ChunkProtocolError(`WATCH member changed from ${this.watchMember.id} to ${hello.memberId}. Open a new watch`, {
+            this.watchMember.id ??= hello.identity;
+            if (this.watchMember.id !== hello.identity) {
+              throw new ChunkProtocolError(`WATCH member changed to ${hello.memberId} with identity ${hello.identity}. Open a new watch`, {
                 phase: "protocol", command: "WATCH",
               });
             }
           }
           this.groupGeneration = group.generation;
-          this.groupAddress = address;
           return true;
         }));
     } catch (error) {

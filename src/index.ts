@@ -144,6 +144,7 @@ export type {
   ChunkReplicationChunk,
   ChunkReplicationGroup,
   ChunkReplicationGroupInfo,
+  ChunkReplicationProgress,
   ChunkReplicationVoter,
   ChunkReplicationCollectEvent,
   ChunkReplicationCompactEvent,
