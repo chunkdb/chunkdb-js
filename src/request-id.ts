@@ -41,7 +41,7 @@ export function isUnknownOutcome(error: unknown): error is ChunkError {
 export function refusesNewId(error: unknown): boolean {
   if (!(error instanceof ChunkServerError)) return false;
   return ["VERSION_MISMATCH", "CONDITION_FAILED", "SCHEMA_MISMATCH", "CHECK_FAILED"].includes(error.serverCode) ||
-    ["id_reused", "id_result_too_large", "archive_enabled", "transaction_recovery"].includes(error.reason ?? "") ||
+    ["id_reused", "id_result_too_large", "transaction_recovery"].includes(error.reason ?? "") ||
     error.reason === "feature_disabled" && error.keys.feature === "commit_groups";
 }
 

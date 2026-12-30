@@ -69,7 +69,7 @@ console.log(commit?.txn, commit?.versions);
 
 `versions` holds the revision of each written table, with null for a table that did not change. `version` is null when several tables were written. `transaction()` resolves the highest of the revisions.
 `txn` identifies the commit in the server's data directory and appears in the [change feed](CHANGE_FEED.md#transactions-over-several-tables). Do not use it as a version.
-The directory needs the `commit_groups` feature and no WAL archiving. Otherwise COMMIT returns `INVALID_ARGUMENT` with `reason` `feature_disabled` or `archive_enabled`, and nothing is written.
+The directory needs the `commit_groups` feature. Otherwise COMMIT returns `INVALID_ARGUMENT` with `reason` `feature_disabled`, and nothing is written.
 
 ## Repeat after a lost reply
 
